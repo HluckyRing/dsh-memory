@@ -66,10 +66,18 @@
       origin: 'root',
       delegationDepth: 0,
     })
-    // 取不到来源信息时退回 agent 树：不在 roots 里 → 子代理
+    // 取不到来源信息且 roots 为空 → 按 root 处理（宁可多记，绝不静默丢根会话）
     const child = { id: 'agent-child' }
-    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({}, child, () => []).isRoot, true)
+    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, true)
+    // 只有"能正向确认在 roots 里"才被采信，其余一律 root
     assert.equal(t.resolveSessionOrigin({}, child, () => [child]).isRoot, true)
+    // 真实根会话形状：无 origin / 无 parentSession / depth 0
+    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).isRoot, true)
+    // 真实子代理形状：三项显式标记任一命中即 subagent
+    assert.equal(t.resolveSessionOrigin({ header: { origin: 'subagent' } }).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({ header: { parentSession: 'session-parent' } }).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 2 } }).isRoot, false)
     // 什么都不知道 → 按 root 处理，宁可多记也不静默丢
     assert.deepEqual(t.resolveSessionOrigin({}, undefined, () => []), {
       isRoot: true,
@@ -95,7 +103,9 @@
  *
  * Harness 的会话记录带 origin / parentSession / delegationDepth 三个字段
  * （见 session.v4.jsonl 首行），但不同版本挂载位置不同，所以两处都读。
- * 都取不到时退回 agent 树判定，再取不到按 root 处理——宁可多记，不静默丢。
+ * 拿不到显式的子代理标记时一律按 root 处理：真实根会话记录只有
+ * delegationDepth:0、既无 origin 也无 parentSession，全靠 agent 树推断会把根
+ * 会话误判成子代理，那是静默丢失记忆；判成 root 最多是噪音，看得见也能回滚。
  */
 function resolveSessionOrigin(session, agent, rootsOf) {
   const header = session?.header ?? {}
@@ -108,13 +118,14 @@ function resolveSessionOrigin(session, agent, rootsOf) {
   if (origin === 'root' || origin === 'main' || origin === 'session') {
     return { isRoot: true, origin: 'root', delegationDepth: 0 }
   }
+  // 只在能正向确认「这是 root」时才采信 agent 树；绝不用它推断 subagent。
+  // 真实根会话记录没有 origin/parentSession，若 roots() 瞬时返回空数组就据此
+  // 判成 subagent，会让根会话静默停止记录——失败方向不对称，宁可多记。
   if (typeof rootsOf === 'function' && agent !== undefined && agent !== null) {
     try {
       const roots = rootsOf()
-      if (Array.isArray(roots)) {
-        return roots.includes(agent)
-          ? { isRoot: true, origin: 'root', delegationDepth: 0 }
-          : { isRoot: false, origin: 'subagent', delegationDepth: depth }
+      if (Array.isArray(roots) && roots.length > 0 && roots.includes(agent)) {
+        return { isRoot: true, origin: 'root', delegationDepth: depth }
       }
     } catch {
       /* ignore */

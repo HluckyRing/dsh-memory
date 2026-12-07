@@ -806,10 +806,18 @@ try {
       origin: 'root',
       delegationDepth: 0,
     })
-    // 取不到来源信息时退回 agent 树：不在 roots 里 → 子代理
+    // 取不到来源信息且 roots 为空 → 按 root 处理（宁可多记，绝不静默丢根会话）
     const child = { id: 'agent-child' }
-    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({}, child, () => []).isRoot, true)
+    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, true)
+    // 只有"能正向确认在 roots 里"才被采信，其余一律 root
     assert.equal(t.resolveSessionOrigin({}, child, () => [child]).isRoot, true)
+    // 真实根会话形状：无 origin / 无 parentSession / depth 0
+    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).isRoot, true)
+    // 真实子代理形状：三项显式标记任一命中即 subagent
+    assert.equal(t.resolveSessionOrigin({ header: { origin: 'subagent' } }).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({ header: { parentSession: 'session-parent' } }).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 2 } }).isRoot, false)
     // 什么都不知道 → 按 root 处理，宁可多记也不静默丢
     assert.deepEqual(t.resolveSessionOrigin({}, undefined, () => []), {
       isRoot: true,
