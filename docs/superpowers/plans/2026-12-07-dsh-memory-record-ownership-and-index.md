@@ -295,7 +295,9 @@ git commit -m "feat(memory): 新增会话来源判定 resolveSessionOrigin"
 - [ ] **步骤 2：运行测试验证失败**
 
 运行：`node test/selftest.mjs`
-预期：FAIL `subagent sessions never write index, recap or todo snapshot`，第一条失败信息为 `subagent log must not be captured when captureSubagents is false`（当前 `agents.roots()` 返回 `[rootAgent]`，子代理被误判成 root 而落盘）
+预期：FAIL `subagent sessions never write index, recap or todo snapshot`，**最先红的是 `subagent must not own the workspace index`**。
+
+为什么不是 `subagent log must not be captured`：fake harness 的 `roots()` 返回 `[rootAgent]`，旧代码 `roots().includes(agent)` 在这里已经把子代理排除了，所以 ① 用例（`captureSubagents` 默认 false）本来就是绿的——它锁的是"别回退"；真正没被守住的是 ② 用例：`captureSubagents: true` 时子代理被捕获后，`appendTurn()` 完全无视 `isRoot` 照写 `index.md`、`finalizeRecap()` 照写 `recaps/`。（真实 Harness 里 `roots()` 会误判子代理为 root，那是 ① 在真实环境失效的原因，与 fake harness 的行为不同。）
 
 - [ ] **步骤 3：编写最少实现代码**
 
@@ -619,7 +621,11 @@ async function reconcileSessionIndex(dir, sessionFiles) {
 `updateIndexLine()` 整段替换为（保持签名向后兼容，新增第 4 参数）：
 
 ```javascript
-/** 把某个会话的索引行摘要换成带末轮/轮数/状态的版本；按完整 id 优先匹配。 */
+/**
+ * 把某个会话的索引行摘要换成带末轮/轮数/状态的版本；按完整 id 优先匹配。
+ * 注意：入参是**整份 index.md**（含表头），所以返回值也必须恰好带一份表头，
+ * 否则 finalizeRecap 会把表头重复写进文件。
+ */
 function updateIndexLine(text, slug, summary, sessionId = '') {
   const entries = parseIndexEntries(text)
   let found = false
@@ -635,10 +641,8 @@ function updateIndexLine(text, slug, summary, sessionId = '') {
       summary,
     }
   })
-  if (!found) {
-    return `${String(text ?? '').trimEnd()}\n${renderIndexEntry({ date: dayStamp(new Date()), slug, id: sessionId, summary })}\n`
-  }
-  return `${sessionIndexHeader()}${next.map(renderIndexEntry).join('\n')}\n`
+  if (!found) next.push({ date: dayStamp(new Date()), slug, id: sessionId, summary })
+  return `${sessionIndexHeader()}${next.length > 0 ? `${next.map(renderIndexEntry).join('\n')}\n` : ''}`
 }
 ```
 
