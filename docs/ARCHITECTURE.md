@@ -88,6 +88,12 @@ ctx.tools.register({
 
 轮次标题记录**该轮开始时间**（`turn/start` 事件的 `time`），格式 `YYYY-MM-DD HH:mm:ss`，跨天、跨重启都不会混淆。历史记录里只有 `HH:mm:ss` 的旧数据可以用 `scripts/repair-timestamps.mjs` 从 DSH 会话日志（`session.v4.jsonl.zstd`，按 zstd 帧逐帧解压）补全日期。
 
+### 会话归属与索引重建
+
+- **归属只认显式标记**：判定 root / subagent 只看会话记录里自带的 `origin`、`parentSession`、`delegationDepth`；`ctx.agents.roots()` 仅用于**正向确认** root。拿不到任何标记时一律按 root 处理 —— 失败方向故意不对称：把 root 误判成 subagent 会让该会话静默停止记录，比多记一份噪音严重得多。
+- **工作区级产物由 root 独占**：`index.md`、`recaps/`、`TODOS.md` 只允许 root 会话写；subagent 会话照常写自己的 `sessions/*.md`，但不碰这三类工作区级文件。
+- **`index.md` 幂等重建**：`reconcileSessionIndex()` 以**完整会话 id** 为键，扫描 `sessions/*.md` 后按**会话开始时间升序**重写整份索引（同一会话跨日多份日志只留一行，不重复、不漂移）；写入走按路径排队的串行锁，并发调用不会丢行或乱序。
+
 ## 状态与生命周期
 
 | 状态 | 存放 | 何时清理 |
@@ -105,10 +111,11 @@ ctx.tools.register({
 | --- | --- |
 | `listSessionFiles()` | 按 mtime 倒序列出 `sessions/*.md` |
 | `ensureRoot()` | 准备 `<工作区>/.dsh-memory/`（含 `.gitignore`、`README.md`、骨架），不可写则退回 `fallbackRoot()` |
+| `syncScaffoldFiles()` | 按 schema 标记原地升级 `README.md`，并把 `MEMORY.md` / `PROGRESS.md` 里 `>` 开头说明行的旧插件名换成 `dsh-memory`（正文条目不动） |
 | `applyEvent()` / `recoverBuffer()` | 事件 → 缓冲 → 轮次块 |
 | `buildTurnEntry()` | 一轮缓冲 → Markdown 块 |
-| `appendTurn()` | 轮次落盘（内存 `Set` 去重）+ 首轮写会话索引 |
-| `ensureSessionIndexFile()` / `appendIndexLine()` | 维护 `index.md`：老工作区回填、新会话首轮追加 |
+| `appendTurn()` | 轮次落盘（内存 `Set` 去重）+ 首轮触发一次索引重建（仅 root） |
+| `reconcileSessionIndex()` | 幂等重建 `index.md`：扫 `sessions/*.md`，以完整会话 id 为键、按会话开始时间升序重写（串行锁保护） |
 | `updateRecap()` / `finalizeRecap()` | 会话结束写 `recaps/<日期>_<会话>.md`，并把索引行升级成“首问 → 末问（N 轮，状态）” |
 | `writeTodoSnapshot()` | 收到 `todo/write` 时覆盖写 `TODOS.md`（仅 root 会话） |
 | `listArchiveFiles()` | 读取 `archiveDirs` 里按 mtime 最新的 Markdown（注入“最近归档”+ 供 `memory_search`） |

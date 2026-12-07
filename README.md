@@ -29,7 +29,7 @@ DSH 开新会话时，agent 对上一个会话聊了什么一无所知：为什�
 | 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里按关键字检索，返回 `文件:行号: 内容` |
 | 查看状态 | 模型调用 `memory_status` | 显示记忆目录、会话数、以及新会话将看到的确切注入内容 |
 | 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，同样的字符预算装更相关的内容 |
-| 会话索引 | 自动，写入该会话首轮时更新 `index.md` | 日期 + 会话短 id + 首条用户输入，让新会话发现超出扫描范围的更早历史 |
+| 会话索引 | 自动，幂等重建 `index.md`（会话首轮 + 会话结束） | 日期 + 会话 id（完整）+ 首条用户输入，让新会话发现超出扫描范围的更早历史；同一会话跨日多份日志只保留一行、按会话开始时间排序 |
 | 会话摘要 | 自动，会话结束（`agent/disposed`） | 轮数 / 首末问 / 最后结论 / 状态写入 `recaps/`，下次会话注入“上次会话摘要” |
 | 待办快照 | 自动，收到 `todo/write` | root 会话把最近待办写成 `TODOS.md`，开工就能看到“手上还有什么” |
 | 归档目录接入 | 自动，配置 `archiveDirs`（如 `["docs/session-log"]`） | 注入“最近归档”（文件名 + 标题），并让 `memory_search` 检索人工归档长文 |
@@ -71,10 +71,10 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 <工作区>/.dsh-memory/
 ├─ MEMORY.md              # 长期事实 / 决定 / 偏好（agent 通过 memory_note 主动写入）
 ├─ PROGRESS.md            # 任务进度 / 错误 / 待办（同样由 memory_note 写入）
-├─ index.md               # 会话索引：日期 + 会话短 id + 首条用户输入（自动维护）
+├─ index.md               # 会话索引：日期 + 会话 id（完整）+ 首条用户输入（自动维护）
 ├─ TODOS.md               # 最近一次 todo 快照（自动维护）
 ├─ recaps/                # 每次会话结束的确定性摘要（自动维护）
-├─ README.md              # 目录说明（首次自动创建）
+├─ README.md              # 目录说明（自动创建，schema 升级时原地重写）
 ├─ .gitignore             # 内容为 *，因此数据永远不会进 git
 └─ sessions/
    └─ 2026-10-25_ab12cd34.md   # 该会话每轮自动追加的记录

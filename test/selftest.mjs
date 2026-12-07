@@ -61,6 +61,32 @@ try {
     assert.ok((await stat(join(state.dir, 'sessions'))).isDirectory())
   })
 
+  await test('stale scaffold files are migrated to the current schema', async () => {
+    const cwd = join(root, 'stale-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    await writeFile(
+      join(dir, 'README.md'),
+      '# 工作区会话记忆（workspace-memory）\n\n本目录由 workspace-memory 插件维护。\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n> 由 workspace-memory 维护：跨会话的长期事实。\n> 工作区：D:\\old\n\n- 2026-10-01 [事实] 必须保留的旧条目\n',
+      'utf8',
+    )
+    await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    const readme = await readFile(join(dir, 'README.md'), 'utf8')
+    assert.match(readme, /dsh-memory:schema 2/u, 'README must carry the schema marker')
+    assert.match(readme, /`index\.md`/u, 'README must document index.md')
+    assert.match(readme, /`TODOS\.md`/u, 'README must document TODOS.md')
+    assert.match(readme, /`recaps\/\*\.md`/u, 'README must document recaps')
+    const memory = await readFile(join(dir, 'MEMORY.md'), 'utf8')
+    assert.doesNotMatch(memory, /workspace-memory/u, 'stale plugin name must be rewritten')
+    assert.match(memory, /由 dsh-memory 维护/u)
+    assert.match(memory, /必须保留的旧条目/u, 'note body must survive the migration')
+  })
+
   await test('skeleton-only docs add no context, but real entries do', async () => {
     const scoped = { ...state, cwd: join(root, 'scaffold-workspace') }
     scoped.dir = await t.ensureRoot(scoped, config)

@@ -31,6 +31,9 @@ const CONTEXT_NAME = 'dsh-memory'
 const INDEX_FILE = 'index.md'
 const RECAP_DIR = 'recaps'
 const TODOS_FILE = 'TODOS.md'
+/** 目录产物的 schema 版本：README 里埋标记，版本落后就整份重写说明（正文不动）。 */
+const SCHEMA_VERSION = 2
+const SCHEMA_MARKER = `<!-- dsh-memory:schema ${SCHEMA_VERSION} -->`
 /** 单条 memory_note 文本上限：超过就截断并标记，避免一条大 note 挤掉其他记忆 */
 const NOTE_TEXT_LIMIT = 2000
 
@@ -407,6 +410,7 @@ async function ensureRoot(state, config) {
       await writeFile(join(local, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(local, state, config)
+    await syncScaffoldFiles(local, config)
     await reconcileSessionIndex(local)
     return local
   } catch (error) {
@@ -420,6 +424,7 @@ async function ensureRoot(state, config) {
       await writeFile(join(fallback, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(fallback, state, config)
+    await syncScaffoldFiles(fallback, config)
     await reconcileSessionIndex(fallback)
     return fallback
   }
@@ -438,9 +443,42 @@ async function scaffoldDocs(dir, state, config) {
   }
 }
 
+/**
+ * 迁移陈旧产物：README 与记忆文件头由插件生成，但旧版只在"文件缺失"时写，
+ * 升级后永久陈旧（真实工作区里 README 还写着已废弃的 workspace-memory，
+ * 且缺 index.md / TODOS.md / recaps 三行）。这里按 schema 标记做原地升级，
+ * 只重写头部说明区块，正文条目一律不动。
+ */
+async function syncScaffoldFiles(dir, config) {
+  const readmePath = join(dir, 'README.md')
+  const readme = await readIfExists(readmePath)
+  if (!readme.includes(SCHEMA_MARKER)) {
+    await writeFile(readmePath, scaffoldReadme(config), 'utf8').catch((error) => {
+      warn(`重写记忆目录说明失败：${error instanceof Error ? error.message : error}`)
+    })
+  }
+  for (const target of ['MEMORY.md', 'PROGRESS.md']) {
+    const path = join(dir, target)
+    const text = await readIfExists(path)
+    if (text === '' || !text.includes('workspace-memory')) continue
+    // 只改 `>` 开头说明行：记忆条目正文里可能合法地提到旧插件名，
+    // 改写用户内容是不可接受的。
+    const migrated = text
+      .split(/\r?\n/u)
+      .map((line) => (line.trimStart().startsWith('>') ? line.replace(/workspace-memory/gu, 'dsh-memory') : line))
+      .join('\n')
+    if (migrated === text) continue
+    await writeFile(path, migrated, 'utf8').catch((error) => {
+      warn(`迁移记忆文件头失败（${target}）：${error instanceof Error ? error.message : error}`)
+    })
+  }
+}
+
 function scaffoldReadme(config) {
   return [
     '# 工作区会话记忆（dsh-memory）',
+    '',
+    SCHEMA_MARKER,
     '',
     '本目录由 DeepSeek Harness 的 `dsh-memory` 插件维护，全部是纯文本，可自由阅读、编辑、删除。',
     '',
@@ -448,7 +486,7 @@ function scaffoldReadme(config) {
     '| --- | --- |',
     '| `MEMORY.md` | 长期事实、决定、偏好（agent 通过 `memory_note` 主动写入） |',
     '| `PROGRESS.md` | 任务进度与错误（agent 通过 `memory_note` 主动写入） |',
-    '| `index.md` | 会话索引（日期 + 会话短 id + 首条用户输入摘要，自动维护） |',
+    '| `index.md` | 会话索引（日期 + 会话 id（完整）+ 首条用户输入摘要；同一会话跨日多份日志只保留一行、按会话开始时间排序） |',
     '| `TODOS.md` | 最近一次 `todo_write` 的待办快照（自动维护） |',
     '| `recaps/*.md` | 每次会话结束时的确定性摘要（自动维护） |',
     '| `sessions/*.md` | 每个会话每轮自动记录的关键信息（用户要点、助手结论、工具、错误、todo 进度） |',
@@ -1019,7 +1057,7 @@ async function buildDigest(state, config) {
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
       include.push(
-        `## 会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
+        `## 会话索引（日期 会话id：首条用户输入；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
       )
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
