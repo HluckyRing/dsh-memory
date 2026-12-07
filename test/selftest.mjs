@@ -776,7 +776,8 @@ try {
     await t.appendTurn(idxState, buffer, config)
     const indexText = await readFile(join(idxState.dir, 'index.md'), 'utf8')
     assert.match(indexText, /索引里的第一条用户输入/u)
-    assert.equal((indexText.match(new RegExp(` ${idxState.slug}：`, 'gu')) ?? []).length, 1)
+    assert.equal((indexText.match(new RegExp(` ${idxState.slug} `, 'gu')) ?? []).length, 1)
+    assert.match(indexText, new RegExp(` ${idxState.sessionId}：`, 'u'))
     const digest = await t.buildDigest(
       { ...idxState, sessionId: 'session-other-0002', slug: t.sessionSlug('session-other-0002') },
       config,
@@ -799,6 +800,74 @@ try {
     assert.match(indexText, /旧会话的回填关键字/u)
     const digest = await t.buildDigest({ ...state, cwd: backfillCwd, dir, sessionId: 'session-new-0003' }, config)
     assert.match(digest, /会话索引/u)
+  })
+
+  await test('reconcileSessionIndex backfills missing sessions idempotently', async () => {
+    const cwd = join(root, 'reconcile-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const logs = [
+      ['2026-10-01_aaaa0001.md', 'session-aaaa-0001', '第一个会话的问题'],
+      ['2026-10-02_bbbb0002.md', 'session-bbbb-0002', '第二个会话的问题'],
+      ['2026-10-03_cccc0003.md', 'session-cccc-0003', '第三个会话的问题'],
+    ]
+    for (const [name, id, ask] of logs) {
+      await writeFile(join(sessionsDir, name), `# 会话记录\n\n- 会话：${id}\n\n## 第 1 轮 · 10:00\n- 用户：${ask}\n`, 'utf8')
+    }
+    // 已有一行（旧格式、无完整 id）+ 一行重复
+    await writeFile(
+      join(dir, 'index.md'),
+      [
+        '# 会话索引',
+        '',
+        '> 由 dsh-memory 自动维护。',
+        '',
+        '- 2026-10-01 aaaa0001：旧的手写摘要',
+        '- 2026-10-01 aaaa0001：重复行',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const first = await readFile(join(dir, 'index.md'), 'utf8')
+    const entries = t.parseIndexEntries(first)
+    assert.equal(entries.length, 3, 'all three session logs must be indexed exactly once')
+    assert.deepEqual(
+      entries.map((entry) => entry.id),
+      ['session-aaaa-0001', 'session-bbbb-0002', 'session-cccc-0003'],
+    )
+    assert.match(first, /旧的手写摘要/u, 'existing hand written summary must be preserved')
+    assert.match(first, /第三个会话的问题/u, 'missing session must be backfilled')
+
+    // 幂等：再跑一次不增行、不改摘要
+    await t.reconcileSessionIndex(dir)
+    const second = await readFile(join(dir, 'index.md'), 'utf8')
+    assert.equal(second, first, 'reconcile must be idempotent')
+  })
+
+  await test('concurrent index writes never lose or duplicate lines', async () => {
+    const cwd = join(root, 'index-race-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    for (let i = 1; i <= 6; i += 1) {
+      const id = `session-race-000${i}`
+      await writeFile(
+        join(sessionsDir, `2026-11-0${i}_race000${i}.md`),
+        `# 会话记录\n\n- 会话：${id}\n\n## 第 1 轮 · 10:00\n- 用户：并发会话 ${i}\n`,
+        'utf8',
+      )
+    }
+    // 六个并发调用（模拟 6 个会话同时首次落盘）
+    await Promise.all(
+      Array.from({ length: 6 }, () => t.reconcileSessionIndex(dir)),
+    )
+    const text = await readFile(join(dir, 'index.md'), 'utf8')
+    const entries = t.parseIndexEntries(text)
+    assert.equal(entries.length, 6, 'every session must appear exactly once')
+    assert.equal(new Set(entries.map((entry) => entry.id)).size, 6, 'ids must be unique')
   })
 
   await test('subagent sessions never write index, recap or todo snapshot', async () => {

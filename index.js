@@ -407,7 +407,7 @@ async function ensureRoot(state, config) {
       await writeFile(join(local, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(local, state, config)
-    await ensureSessionIndexFile(local)
+    await reconcileSessionIndex(local)
     return local
   } catch (error) {
     warn(`工作区记忆目录不可写，改用备用目录：${error instanceof Error ? error.message : error}`)
@@ -420,7 +420,7 @@ async function ensureRoot(state, config) {
       await writeFile(join(fallback, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(fallback, state, config)
-    await ensureSessionIndexFile(fallback)
+    await reconcileSessionIndex(fallback)
     return fallback
   }
 }
@@ -477,40 +477,120 @@ function firstUserLine(text) {
   return match === null ? '' : match[1].trim()
 }
 
-/**
- * 为已有会话文件补建索引（只在 index.md 缺失时做一次，最多 200 个文件）。
- * 老工作区升级后不必等下一轮新会话才看到索引。
- */
-async function ensureSessionIndexFile(dir) {
-  const indexPath = join(dir, INDEX_FILE)
-  if (await exists(indexPath)) return
-  const files = (await listSessionFiles(join(dir, 'sessions'))).slice(0, 200)
-  if (files.length === 0) return
-  const lines = []
-  for (const file of files) {
-    const text = await readIfExists(file.path)
-    const excerpt = clip(collapse(firstUserLine(text)), 80) || '（无文本）'
-    const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
-    lines.push(`- ${file.name.slice(0, 10)} ${slug}：${excerpt}`)
+/** 索引行解析：`- <date> <slug>[ <fullSessionId>]：<summary>`（完整 id 可缺省，兼容旧文件）。 */
+function parseIndexEntries(text) {
+  const entries = []
+  for (const line of String(text ?? '').split(/\r?\n/u)) {
+    if (!line.startsWith('- ')) continue
+    const match = /^- (\d{4}-\d{2}-\d{2}) (\S+?)(?: ([0-9a-zA-Z-]{8,}))?：(.*)$/u.exec(line)
+    if (match === null) continue
+    entries.push({
+      date: match[1],
+      slug: match[2],
+      id: match[3] ?? '',
+      summary: match[4],
+    })
   }
-  try {
-    // listSessionFiles 是新→旧，索引用旧→新，后续 appendIndexLine 才能保持时间顺序。
-    await writeFile(indexPath, `${sessionIndexHeader()}${lines.reverse().join('\n')}\n`, 'utf8')
-  } catch (error) {
-    warn(`写入会话索引失败：${error instanceof Error ? error.message : error}`)
-  }
+  return entries
 }
 
-/** 会话第一次被记录时追加一行索引；同一个会话只写一次。 */
-async function appendIndexLine(state, buffer) {
-  const indexPath = join(state.dir, INDEX_FILE)
-  const slug = str(state.slug, sessionSlug(state.sessionId))
-  const existing = await readIfExists(indexPath)
-  if (existing.includes(` ${slug}：`)) return
-  const first = collapse(buffer.users[0] ?? '')
-  const line = `- ${dayStamp(new Date(state.startedAt))} ${slug}：${clip(first, 80) || '（无文本）'}\n`
-  if (existing.trim() === '') await writeFile(indexPath, sessionIndexHeader(), 'utf8')
-  await appendFile(indexPath, line, 'utf8')
+function renderIndexEntry(entry) {
+  const id = entry.id === '' ? '' : ` ${entry.id}`
+  return `- ${entry.date} ${entry.slug}${id}：${entry.summary}`
+}
+
+/**
+ * 索引写入串行锁：appendIndexLine（首轮）与 finalizeRecap（会话结束）过去各自
+ * 读-改-写 index.md，交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因。
+ * 现在所有写入都排进同一条按路径的 Promise 队列。
+ */
+const indexWriteChains = new Map()
+function withIndexLock(path, fn) {
+  const previous = indexWriteChains.get(path) ?? Promise.resolve()
+  const next = previous.then(fn, fn)
+  indexWriteChains.set(
+    path,
+    next.then(
+      () => {},
+      () => {},
+    ),
+  )
+  return next
+}
+
+/** 从会话日志头部取完整会话 id。 */
+function sessionIdOf(text) {
+  const match = /^- 会话：(.+?)\r?$/mu.exec(String(text ?? ''))
+  return match === null ? '' : match[1].trim()
+}
+
+/**
+ * 索引重建：以完整会话 id 为键，把 sessions/ 里所有日志合并进 index.md。
+ * 幂等——同样的输入跑一次和跑十次结果相同；老格式行（无完整 id）按 slug 匹配升级。
+ * 这替代了旧的两条路径：ensureSessionIndexFile（只在文件缺失时回填一次）与
+ * appendIndexLine（只追加不校验）。
+ */
+async function reconcileSessionIndex(dir, sessionFiles) {
+  const indexPath = join(dir, INDEX_FILE)
+  return withIndexLock(indexPath, async () => {
+    const previousText = await readIfExists(indexPath)
+    const existing = parseIndexEntries(previousText)
+    // 去重时保留**首次出现的那个对象引用**：下面的文件回填会原地升级它的 id，
+    // 输出顺序必须看到升级后的对象，否则升级结果会丢（老行永远补不上完整 id）。
+    const byKey = new Map()
+    const order = []
+    for (const entry of existing) {
+      const key = entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`
+      if (byKey.has(key)) continue
+      const kept = { ...entry }
+      byKey.set(key, kept)
+      order.push(kept)
+    }
+    // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
+    // 多个文件顺序不稳定，会让索引行顺序和测试断言都变成抽奖。
+    const files = (sessionFiles ?? (await listSessionFiles(join(dir, 'sessions'))))
+      .slice()
+      .sort((a, b) => a.name.localeCompare(b.name))
+    const appended = []
+    for (const file of files) {
+      const text = await readIfExists(file.path)
+      if (text.trim() === '') continue
+      const id = sessionIdOf(text)
+      const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
+      const byId = id === '' ? undefined : byKey.get(`id:${id}`)
+      const bySlug = byKey.get(`slug:${slug}`)
+      const hit = byId ?? bySlug
+      if (hit !== undefined) {
+        // 老行没有完整 id：补上，摘要保留（手写摘要比自动摘要更值钱）
+        if (hit.id === '' && id !== '') {
+          byKey.delete(`slug:${slug}`)
+          hit.id = id
+          byKey.set(`id:${id}`, hit)
+        }
+        continue
+      }
+      const entry = {
+        date: file.name.slice(0, 10),
+        slug,
+        id,
+        summary: clip(collapse(firstUserLine(text)), 80) || '（无文本）',
+      }
+      byKey.set(id === '' ? `slug:${slug}` : `id:${id}`, entry)
+      appended.push(entry)
+    }
+    const ordered = [...order, ...appended]
+    const lines = []
+    const seen = new Set()
+    for (const entry of ordered) {
+      const key = entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      lines.push(renderIndexEntry(entry))
+    }
+    const next = `${sessionIndexHeader()}${lines.length > 0 ? `${lines.join('\n')}\n` : ''}`
+    if (next !== previousText) await writeFile(indexPath, next, 'utf8')
+    return next
+  })
 }
 
 /* ────────────────────────────── 归档目录 / 会话摘要 / 待办快照 ────────────────────────────── */
@@ -589,20 +669,31 @@ function buildIndexSummary(recap) {
   const parts = []
   if (first !== '') parts.push(first)
   if (last !== '' && last !== first) parts.push(`→ ${last}`)
-  return `- ${recap.date} ${recap.slug}：${parts.join(' ') || '（无文本）'}（${recap.turns} 轮，${recap.lastStatus}）`
+  return `${parts.join(' ') || '（无文本）'}（${recap.turns} 轮，${recap.lastStatus}）`
 }
 
-/** 把索引里该会话的行替换成带末轮/轮数/状态的摘要。 */
-function updateIndexLine(text, slug, summary) {
-  const lines = String(text ?? '').split(/\r?\n/u)
+/**
+ * 把某个会话的索引行摘要换成带末轮/轮数/状态的版本；按完整 id 优先匹配。
+ * 注意：入参是**整份 index.md**（含表头），所以返回值也必须恰好带一份表头，
+ * 否则 finalizeRecap 会把表头重复写进文件。
+ */
+function updateIndexLine(text, slug, summary, sessionId = '') {
+  const entries = parseIndexEntries(text)
   let found = false
-  const next = lines.map((line) => {
-    if (found || !line.startsWith('- ') || !line.includes(` ${slug}：`)) return line
+  const next = entries.map((entry) => {
+    if (found) return entry
+    const matches = sessionId !== '' && entry.id !== '' ? entry.id === sessionId : entry.slug === slug
+    if (!matches) return entry
     found = true
-    return summary
+    return {
+      date: entry.date,
+      slug: entry.slug,
+      id: entry.id === '' ? sessionId : entry.id,
+      summary,
+    }
   })
-  if (!found) return `${String(text ?? '').trimEnd()}\n${summary}\n`
-  return `${next.join('\n').replace(/\n+$/u, '')}\n`
+  if (!found) next.push({ date: dayStamp(new Date()), slug, id: sessionId, summary })
+  return `${sessionIndexHeader()}${next.length > 0 ? `${next.map(renderIndexEntry).join('\n')}\n` : ''}`
 }
 
 /** 会话结束：写 recaps/<date>_<slug>.md，并把索引行升级成“首问 → 末问（N 轮，状态）”。 */
@@ -627,14 +718,12 @@ async function finalizeRecap(recap) {
   await writeFile(join(recapsDir, `${recap.date}_${recap.slug}.md`), lines.join('\n'), 'utf8')
 
   const indexPath = join(recap.dir, INDEX_FILE)
-  const indexText = await readIfExists(indexPath)
-  const summary = buildIndexSummary(recap)
-  if (indexText.trim() === '') {
-    await writeFile(indexPath, `${sessionIndexHeader()}${summary}\n`, 'utf8')
-  } else {
-    const updated = updateIndexLine(indexText, recap.slug, summary)
-    if (updated !== indexText) await writeFile(indexPath, updated, 'utf8')
-  }
+  await reconcileSessionIndex(recap.dir)
+  await withIndexLock(indexPath, async () => {
+    const text = await readIfExists(indexPath)
+    const updated = updateIndexLine(text, recap.slug, buildIndexSummary(recap), recap.sessionId)
+    if (updated !== text) await writeFile(indexPath, updated, 'utf8')
+  })
 }
 
 /** 待办快照：把最近一次 todo_write 写成 TODOS.md（每次更新覆盖）。 */
@@ -1174,7 +1263,7 @@ async function appendTurn(state, buffer, config) {
       // 用 `!== false` 而不是 `=== true`：自检里手工构造的 state 没有 isRoot 字段，
       // 旧语义必须继续可用。
       if (state.isRoot !== false && state.indexed !== true) {
-        await appendIndexLine(state, buffer)
+        await reconcileSessionIndex(state.dir)
         state.indexed = true
       }
     })
@@ -1832,5 +1921,7 @@ export const __test = {
   writeTodoSnapshot,
   renderTodoLines,
   updateIndexLine,
+  parseIndexEntries,
+  reconcileSessionIndex,
   NOTE_TEXT_LIMIT,
 }
