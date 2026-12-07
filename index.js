@@ -524,6 +524,12 @@ function sessionIdOf(text) {
   return match === null ? '' : match[1].trim()
 }
 
+/** 从会话日志头部取开始时间（`sessionHeader()` 写的是 `- 开始：YYYY-MM-DD HH:mm:ss`）。 */
+function sessionStartOf(text) {
+  const match = /^- 开始：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\r?$/mu.exec(String(text ?? ''))
+  return match === null ? '' : match[1]
+}
+
 /**
  * 索引重建：以完整会话 id 为键，把 sessions/ 里所有日志合并进 index.md。
  * 幂等——同样的输入跑一次和跑十次结果相同；老格式行（无完整 id）按 slug 匹配升级。
@@ -552,11 +558,26 @@ async function reconcileSessionIndex(dir, sessionFiles) {
       .slice()
       .sort((a, b) => a.name.localeCompare(b.name))
     const appended = []
+    // 索引顺序的契约是「按会话开始时间升序」，注入侧取尾部即最新。所以扫描时顺手记下
+    // 每份日志头部的开始时间（完整 id 为主键，slug 兜底）：文件名的日期是归档日，
+    // 不等于会话真正开始的时间，光靠文件名排不出正确的时序。
+    const starts = new Map()
+    const rememberStart = (key, value) => {
+      if (value === '') return
+      const previous = starts.get(key)
+      // 同一 session id 跨日落了两份文件时取最早的那次，和索引行里保留的 date 对齐。
+      if (previous === undefined || value < previous) starts.set(key, value)
+    }
     for (const file of files) {
       const text = await readIfExists(file.path)
       if (text.trim() === '') continue
       const id = sessionIdOf(text)
       const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
+      const started = sessionStartOf(text)
+      if (started !== '') {
+        if (id !== '') rememberStart(`id:${id}`, started)
+        rememberStart(`slug:${slug}`, started)
+      }
       const byId = id === '' ? undefined : byKey.get(`id:${id}`)
       const bySlug = byKey.get(`slug:${slug}`)
       const hit = byId ?? bySlug
@@ -578,7 +599,14 @@ async function reconcileSessionIndex(dir, sessionFiles) {
       byKey.set(id === '' ? `slug:${slug}` : `id:${id}`, entry)
       appended.push(entry)
     }
+    // 拿不到开始时间的老索引行（没有对应日志文件）退回自己的 date，相当于当天 00:00:00：
+    // `YYYY-MM-DD` 是 `YYYY-MM-DD HH:mm:ss` 的前缀，字符串比较天然排在同日带时刻之前。
+    const startKey = (entry) => starts.get(`id:${entry.id}`) ?? starts.get(`slug:${entry.slug}`) ?? entry.date
+    // 稳定升序：同键保持原有相对顺序（已有行在前、回填行在后），不靠 V8 的稳定性保证。
     const ordered = [...order, ...appended]
+      .map((entry, index) => ({ entry, index, key: startKey(entry) }))
+      .sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1))
+      .map((item) => item.entry)
     const lines = []
     const seen = new Set()
     for (const entry of ordered) {

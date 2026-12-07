@@ -870,6 +870,71 @@ try {
     assert.equal(new Set(entries.map((entry) => entry.id)).size, 6, 'ids must be unique')
   })
 
+  await test('index lines are ordered by session start time, not by write or file name order', async () => {
+    const cwd = join(root, 'index-order-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    // 写入顺序故意与时间顺序相反（listSessionFiles 按 mtime 倒序，最晚写的排最前）
+    const logs = [
+      ['2026-11-03_ccc0003.md', 'session-ccc-0003', '2026-11-03 09:00:00', '第三个问题'],
+      ['2026-11-01_aaa0001.md', 'session-aaa-0001', '2026-11-01 09:00:00', '第一个问题'],
+      ['2026-11-02_bbb0002.md', 'session-bbb-0002', '2026-11-02 09:00:00', '第二个问题'],
+    ]
+    for (const [name, id, started, ask] of logs) {
+      await writeFile(
+        join(sessionsDir, name),
+        `# 会话记录\n\n- 会话：${id}\n- 开始：${started}\n\n## 第 1 轮 · 10:00\n- 用户：${ask}\n`,
+        'utf8',
+      )
+    }
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.deepEqual(
+      entries.map((entry) => entry.date),
+      ['2026-11-01', '2026-11-02', '2026-11-03'],
+      'index must be time ascending regardless of file write order',
+    )
+    // 文件名日期最大、开始时间最早：只有「按开始时间排序」才会把它排到最前，
+    // 「按文件名排序」会把它排到最后，所以这条锁住的是真正的时序而不是文件名顺序。
+    await writeFile(
+      join(sessionsDir, '2026-11-04_ddd0004.md'),
+      '# 会话记录\n\n- 会话：session-ddd-0004\n- 开始：2026-10-31 08:00:00\n\n## 第 1 轮 · 10:00\n- 用户：最早开始的会话\n',
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const reordered = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.deepEqual(
+      reordered.map((entry) => entry.id),
+      ['session-ddd-0004', 'session-aaa-0001', 'session-bbb-0002', 'session-ccc-0003'],
+      'start time, not the file name date, decides the position',
+    )
+  })
+
+  await test('one session id split across two day files keeps a single index line', async () => {
+    const cwd = join(root, 'index-split-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const id = 'session-split-0001'
+    // 同一个会话跨日写了两个文件：文件名不同、开始时间不同、会话 id 相同
+    await writeFile(
+      join(sessionsDir, '2026-12-04_split0001b.md'),
+      `# 会话记录\n\n- 会话：${id}\n- 开始：2026-12-04 09:00:00\n\n## 第 1 轮 · 10:00\n- 用户：跨日的第二段\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(sessionsDir, '2026-12-03_split0001a.md'),
+      `# 会话记录\n\n- 会话：${id}\n- 开始：2026-12-03 09:00:00\n\n## 第 1 轮 · 10:00\n- 用户：跨日的第一段\n`,
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1, 'the same session id must not produce two index lines')
+    assert.equal(entries[0].id, id)
+    assert.equal(entries[0].date, '2026-12-03', 'the earliest day of the session is kept')
+  })
+
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
     const makeHarness = (rawConfig) => {
       const ownCwd = join(root, `sub-workspace-${Object.keys(rawConfig).join('')}`)

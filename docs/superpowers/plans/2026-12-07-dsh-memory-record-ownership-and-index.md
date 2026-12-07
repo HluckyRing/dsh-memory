@@ -470,6 +470,81 @@ git commit -m "fix(memory): 子代理不写工作区级产物，captureSubagents
   })
 ```
 
+- [ ] **步骤 3b：编写失败的测试（索引按开始时间正序）**
+
+紧接着插入。真实工作区演练暴露过：老索引行整体排前、回填行按文件名接后，最新的会话会落在中间。注入侧的契约是「索引时间正序，取尾部即最新」，所以这里用**文件名顺序与开始时间顺序相反**的数据锁住时序，再加一份「文件名日期最大但开始时间最早」的日志，确保排的是开始时间而不是文件名。
+
+```javascript
+  await test('index lines are ordered by session start time, not by write or file name order', async () => {
+    const cwd = join(root, 'index-order-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    // 写入顺序故意与时间顺序相反（listSessionFiles 按 mtime 倒序，最晚写的排最前）
+    const logs = [
+      ['2026-11-03_ccc0003.md', 'session-ccc-0003', '2026-11-03 09:00:00', '第三个问题'],
+      ['2026-11-01_aaa0001.md', 'session-aaa-0001', '2026-11-01 09:00:00', '第一个问题'],
+      ['2026-11-02_bbb0002.md', 'session-bbb-0002', '2026-11-02 09:00:00', '第二个问题'],
+    ]
+    for (const [name, id, started, ask] of logs) {
+      await writeFile(
+        join(sessionsDir, name),
+        `# 会话记录\n\n- 会话：${id}\n- 开始：${started}\n\n## 第 1 轮 · 10:00\n- 用户：${ask}\n`,
+        'utf8',
+      )
+    }
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.deepEqual(
+      entries.map((entry) => entry.date),
+      ['2026-11-01', '2026-11-02', '2026-11-03'],
+      'index must be time ascending regardless of file write order',
+    )
+    // 文件名日期最大、开始时间最早：只有「按开始时间排序」才会把它排到最前，
+    // 「按文件名排序」会把它排到最后，所以这条锁住的是真正的时序而不是文件名顺序。
+    await writeFile(
+      join(sessionsDir, '2026-11-04_ddd0004.md'),
+      '# 会话记录\n\n- 会话：session-ddd-0004\n- 开始：2026-10-31 08:00:00\n\n## 第 1 轮 · 10:00\n- 用户：最早开始的会话\n',
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const reordered = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.deepEqual(
+      reordered.map((entry) => entry.id),
+      ['session-ddd-0004', 'session-aaa-0001', 'session-bbb-0002', 'session-ccc-0003'],
+      'start time, not the file name date, decides the position',
+    )
+  })
+```
+
+- [ ] **步骤 3c：编写失败的测试（同一 session id 跨日两文件只留一条）**
+
+```javascript
+  await test('one session id split across two day files keeps a single index line', async () => {
+    const cwd = join(root, 'index-split-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const id = 'session-split-0001'
+    // 同一个会话跨日写了两个文件：文件名不同、开始时间不同、会话 id 相同
+    await writeFile(
+      join(sessionsDir, '2026-12-04_split0001b.md'),
+      `# 会话记录\n\n- 会话：${id}\n- 开始：2026-12-04 09:00:00\n\n## 第 1 轮 · 10:00\n- 用户：跨日的第二段\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(sessionsDir, '2026-12-03_split0001a.md'),
+      `# 会话记录\n\n- 会话：${id}\n- 开始：2026-12-03 09:00:00\n\n## 第 1 轮 · 10:00\n- 用户：跨日的第一段\n`,
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1, 'the same session id must not produce two index lines')
+    assert.equal(entries[0].id, id)
+    assert.equal(entries[0].date, '2026-12-03', 'the earliest day of the session is kept')
+  })
+```
+
 - [ ] **步骤 4：运行测试验证失败**
 
 运行：`node test/selftest.mjs`
@@ -527,6 +602,12 @@ function sessionIdOf(text) {
   return match === null ? '' : match[1].trim()
 }
 
+/** 从会话日志头部取开始时间（`sessionHeader()` 写的是 `- 开始：YYYY-MM-DD HH:mm:ss`）。 */
+function sessionStartOf(text) {
+  const match = /^- 开始：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\r?$/mu.exec(String(text ?? ''))
+  return match === null ? '' : match[1]
+}
+
 /**
  * 索引重建：以完整会话 id 为键，把 sessions/ 里所有日志合并进 index.md。
  * 幂等——同样的输入跑一次和跑十次结果相同；老格式行（无完整 id）按 slug 匹配升级。
@@ -538,10 +619,16 @@ async function reconcileSessionIndex(dir, sessionFiles) {
   return withIndexLock(indexPath, async () => {
     const previousText = await readIfExists(indexPath)
     const existing = parseIndexEntries(previousText)
+    // 去重时保留**首次出现的那个对象引用**：下面的文件回填会原地升级它的 id，
+    // 输出顺序必须看到升级后的对象，否则升级结果会丢（老行永远补不上完整 id）。
     const byKey = new Map()
+    const order = []
     for (const entry of existing) {
       const key = entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`
-      if (!byKey.has(key)) byKey.set(key, { ...entry })
+      if (byKey.has(key)) continue
+      const kept = { ...entry }
+      byKey.set(key, kept)
+      order.push(kept)
     }
     // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
     // 多个文件顺序不稳定，会让索引行顺序和测试断言都变成抽奖。
@@ -549,11 +636,26 @@ async function reconcileSessionIndex(dir, sessionFiles) {
       .slice()
       .sort((a, b) => a.name.localeCompare(b.name))
     const appended = []
+    // 索引顺序的契约是「按会话开始时间升序」，注入侧取尾部即最新。所以扫描时顺手记下
+    // 每份日志头部的开始时间（完整 id 为主键，slug 兜底）：文件名的日期是归档日，
+    // 不等于会话真正开始的时间，光靠文件名排不出正确的时序。
+    const starts = new Map()
+    const rememberStart = (key, value) => {
+      if (value === '') return
+      const previous = starts.get(key)
+      // 同一 session id 跨日落了两份文件时取最早的那次，和索引行里保留的 date 对齐。
+      if (previous === undefined || value < previous) starts.set(key, value)
+    }
     for (const file of files) {
       const text = await readIfExists(file.path)
       if (text.trim() === '') continue
       const id = sessionIdOf(text)
       const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
+      const started = sessionStartOf(text)
+      if (started !== '') {
+        if (id !== '') rememberStart(`id:${id}`, started)
+        rememberStart(`slug:${slug}`, started)
+      }
       const byId = id === '' ? undefined : byKey.get(`id:${id}`)
       const bySlug = byKey.get(`slug:${slug}`)
       const hit = byId ?? bySlug
@@ -575,7 +677,14 @@ async function reconcileSessionIndex(dir, sessionFiles) {
       byKey.set(id === '' ? `slug:${slug}` : `id:${id}`, entry)
       appended.push(entry)
     }
-    const ordered = [...existing.map((entry) => byKey.get(entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`) ?? entry), ...appended]
+    // 拿不到开始时间的老索引行（没有对应日志文件）退回自己的 date，相当于当天 00:00:00：
+    // `YYYY-MM-DD` 是 `YYYY-MM-DD HH:mm:ss` 的前缀，字符串比较天然排在同日带时刻之前。
+    const startKey = (entry) => starts.get(`id:${entry.id}`) ?? starts.get(`slug:${entry.slug}`) ?? entry.date
+    // 稳定升序：同键保持原有相对顺序（已有行在前、回填行在后），不靠 V8 的稳定性保证。
+    const ordered = [...order, ...appended]
+      .map((entry, index) => ({ entry, index, key: startKey(entry) }))
+      .sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1))
+      .map((item) => item.entry)
     const lines = []
     const seen = new Set()
     for (const entry of ordered) {
@@ -664,7 +773,7 @@ function updateIndexLine(text, slug, summary, sessionId = '') {
 - [ ] **步骤 9：运行测试验证通过**
 
 运行：`node test/selftest.mjs`
-预期：全部 PASS，包含新增两条与更新过的 "written once"
+预期：全部 PASS，包含新增四条（重建幂等、并发写不丢行、开始时间正序、同 id 跨日只留一条）与更新过的 "written once"
 
 - [ ] **步骤 10：在真实工作区做一次只读演练（可选但强烈建议）**
 
