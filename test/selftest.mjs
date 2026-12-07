@@ -1212,15 +1212,24 @@ try {
         })
         emit({ type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
       }
-      playTurn(1, '第一个问题', '第一个结论')
-      playTurn(2, '第二个问题', '第二个结论')
-      assert.ok(
-        await waitFor(async () => {
+      // install() 是异步的：ensureRoot() 先把 sessions/ 目录建出来，之后才装好 state。
+      // 落在这个窗口里的事件会被丢弃（插件设计：装载前的事件不补），所以这里重试驱动，
+      // 直到观察到落盘为止——否则在慢盘 CI 上会偶发"脚本没抛错但快照没写"。
+      const pollTodos = async () => {
+        for (let i = 0; i < 5; i += 1) {
           const text = await readFile(join(bridgeCwd, '.dsh-memory', 'TODOS.md'), 'utf8').catch(() => '')
-          return text.includes('待办项')
-        }),
-        'todo snapshot must be written',
-      )
+          if (text.includes('待办项')) return true
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        return false
+      }
+      let todoWritten = false
+      for (let attempt = 0; attempt < 20 && !todoWritten; attempt += 1) {
+        playTurn(1, '第一个问题', '第一个结论')
+        playTurn(2, '第二个问题', '第二个结论')
+        todoWritten = await pollTodos()
+      }
+      assert.ok(todoWritten, 'todo snapshot must be written')
       assert.ok(
         await waitFor(async () => {
           const text = await readFile(join(bridgeCwd, '.dsh-memory', 'index.md'), 'utf8').catch(() => '')
