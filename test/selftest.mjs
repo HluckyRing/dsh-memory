@@ -789,6 +789,35 @@ try {
     assert.match(digest, /会话索引/u)
   })
 
+  await test('resolveSessionOrigin distinguishes subagent sessions from roots', () => {
+    // Harness 会话记录的真实形状：origin / parentSession / delegationDepth
+    assert.deepEqual(t.resolveSessionOrigin({ header: { origin: 'subagent', delegationDepth: 1 } }), {
+      isRoot: false,
+      origin: 'subagent',
+      delegationDepth: 1,
+    })
+    assert.deepEqual(t.resolveSessionOrigin({ origin: 'subagent', parentSession: 'session-parent' }), {
+      isRoot: false,
+      origin: 'subagent',
+      delegationDepth: 0,
+    })
+    assert.deepEqual(t.resolveSessionOrigin({ header: { origin: 'root' } }), {
+      isRoot: true,
+      origin: 'root',
+      delegationDepth: 0,
+    })
+    // 取不到来源信息时退回 agent 树：不在 roots 里 → 子代理
+    const child = { id: 'agent-child' }
+    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, false)
+    assert.equal(t.resolveSessionOrigin({}, child, () => [child]).isRoot, true)
+    // 什么都不知道 → 按 root 处理，宁可多记也不静默丢
+    assert.deepEqual(t.resolveSessionOrigin({}, undefined, () => []), {
+      isRoot: true,
+      origin: 'unknown',
+      delegationDepth: 0,
+    })
+  })
+
   await test('injectRefresh defaults to turn and accepts session', () => {
     assert.equal(t.resolveConfig({}).injectRefresh, 'turn')
     assert.equal(t.resolveConfig({ injectRefresh: 'session' }).injectRefresh, 'session')

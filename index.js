@@ -277,6 +277,40 @@ function sessionSlug(sessionId) {
   return createHash('sha1').update(value).digest('hex').slice(0, 10)
 }
 
+/**
+ * 会话来源判定：子代理会话只落自己的 sessions/*.md，不写工作区级产物
+ * （index.md / recaps/ / TODOS.md）。
+ *
+ * Harness 的会话记录带 origin / parentSession / delegationDepth 三个字段
+ * （见 session.v4.jsonl 首行），但不同版本挂载位置不同，所以两处都读。
+ * 都取不到时退回 agent 树判定，再取不到按 root 处理——宁可多记，不静默丢。
+ */
+function resolveSessionOrigin(session, agent, rootsOf) {
+  const header = session?.header ?? {}
+  const origin = str(session?.origin, str(header.origin, '')).toLowerCase()
+  const parent = str(session?.parentSession, str(header.parentSession, ''))
+  const depth = Number(session?.delegationDepth ?? header.delegationDepth ?? 0) || 0
+  if (origin === 'subagent' || parent !== '' || depth > 0) {
+    return { isRoot: false, origin: 'subagent', delegationDepth: depth }
+  }
+  if (origin === 'root' || origin === 'main' || origin === 'session') {
+    return { isRoot: true, origin: 'root', delegationDepth: 0 }
+  }
+  if (typeof rootsOf === 'function' && agent !== undefined && agent !== null) {
+    try {
+      const roots = rootsOf()
+      if (Array.isArray(roots)) {
+        return roots.includes(agent)
+          ? { isRoot: true, origin: 'root', delegationDepth: 0 }
+          : { isRoot: false, origin: 'subagent', delegationDepth: depth }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { isRoot: true, origin: 'unknown', delegationDepth: depth }
+}
+
 /** 该会话文件是否属于当前会话（按头部完整会话 id 判断，不依赖文件名）。 */
 function isOwnSessionLog(text, sessionId) {
   const id = String(sessionId ?? '')
@@ -1764,6 +1798,7 @@ function docHeader(target, state) {
 export const __test = {
   resolveConfig,
   sessionSlug,
+  resolveSessionOrigin,
   buildDigest,
   buildTurnEntry,
   newBuffer,
