@@ -608,6 +608,7 @@ function updateIndexLine(text, slug, summary) {
 /** 会话结束：写 recaps/<date>_<slug>.md，并把索引行升级成“首问 → 末问（N 轮，状态）”。 */
 async function finalizeRecap(recap) {
   if (recap === null || recap === undefined || recap.human !== true) return
+  if (recap.isRoot === false) return
   const recapsDir = join(recap.dir, RECAP_DIR)
   await mkdir(recapsDir, { recursive: true })
   const tools = [...recap.tools.entries()]
@@ -1169,7 +1170,10 @@ async function appendTurn(state, buffer, config) {
       if (state.writtenTurns.has(buffer.turn)) return
       await appendFile(state.sessionFile, entry, 'utf8')
       state.writtenTurns.add(buffer.turn)
-      if (state.indexed !== true) {
+      // 索引是工作区级产物：子代理只留自己的 sessions/*.md，不拥有 index.md。
+      // 用 `!== false` 而不是 `=== true`：自检里手工构造的 state 没有 isRoot 字段，
+      // 旧语义必须继续可用。
+      if (state.isRoot !== false && state.indexed !== true) {
         await appendIndexLine(state, buffer)
         state.indexed = true
       }
@@ -1291,12 +1295,10 @@ export function apply(ctx, rawConfig) {
       const cwd = resolveCwd(agent)
       if (cwd === '') return
 
-      let isRoot = false
-      try {
-        isRoot = ctx.agents.roots().includes(agent)
-      } catch {
-        isRoot = true
-      }
+      // 归属判定只认会话记录里的显式标记（origin / parentSession / delegationDepth），
+      // ctx.agents.roots() 仅用于正向确认 root——实测该运行时对子代理也会返回 true。
+      const originInfo = resolveSessionOrigin(session, agent, () => ctx.agents.roots())
+      const isRoot = originInfo.isRoot
 
       const state = {
         agent,
@@ -1307,6 +1309,8 @@ export function apply(ctx, rawConfig) {
         slug: sessionSlug(session.id ?? agent.id),
         startedAt: Number(session.header?.createdAt) || Date.now(),
         isRoot,
+        origin: originInfo.origin,
+        delegationDepth: originInfo.delegationDepth,
         capture: config.capture && (isRoot || config.captureSubagents),
         digest: '',
         buffer: null,
@@ -1338,6 +1342,7 @@ export function apply(ctx, rawConfig) {
         turns: 0,
         errors: 0,
         tools: new Map(),
+        isRoot: state.isRoot,
         human: false,
       }
       recapsBySession.set(state.sessionId, state.recap)
@@ -1424,6 +1429,8 @@ export function apply(ctx, rawConfig) {
       const recap = recapsBySession.get(id)
       if (recap === undefined) return
       recapsBySession.delete(id)
+      // 摘要也是工作区级产物：子代理不写 recaps/。
+      if (recap.isRoot === false) return
       void finalizeRecap(recap).catch((error) =>
         warn(`写入会话摘要失败：${error instanceof Error ? error.message : error}`),
       )

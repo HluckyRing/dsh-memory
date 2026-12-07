@@ -671,7 +671,19 @@ try {
       }
       const agent = {
         id: 'agent-sub-0001',
-        session: { id: 'session-sub-0001', header: { cwd, createdAt: Date.now() }, snapshotEvents: () => [] },
+        session: {
+          id: 'session-sub-0001',
+          // 真实子代理记录形状：owner 判定只认这三项显式标记（见 resolveSessionOrigin）。
+          // 不再靠 roots() 为空来暗示"这是子代理"：任务 1 的契约是拿不到标记一律按 root。
+          header: {
+            cwd,
+            createdAt: Date.now(),
+            origin: 'subagent',
+            delegationDepth: 1,
+            parentSession: 'session-root-0001',
+          },
+          snapshotEvents: () => [],
+        },
         ctx: {
           on: () => () => {},
           effect: (fn) => {
@@ -787,6 +799,128 @@ try {
     assert.match(indexText, /旧会话的回填关键字/u)
     const digest = await t.buildDigest({ ...state, cwd: backfillCwd, dir, sessionId: 'session-new-0003' }, config)
     assert.match(digest, /会话索引/u)
+  })
+
+  await test('subagent sessions never write index, recap or todo snapshot', async () => {
+    const makeHarness = (rawConfig) => {
+      const ownCwd = join(root, `sub-workspace-${Object.keys(rawConfig).join('')}`)
+      const tools = new Map()
+      const listeners = new Map()
+      const rootAgent = {
+        id: 'agent-root-0001',
+        session: {
+          id: 'session-root-0001',
+          header: { cwd: ownCwd, createdAt: Date.now(), delegationDepth: 0 },
+          deriveMessages: () => [],
+        },
+        ctx: {
+          on: () => () => {},
+          effect: (fn) => {
+            fn()
+            return () => {}
+          },
+          get: (name) => (name === 'systemPrompt' ? { context: () => () => {} } : undefined),
+        },
+      }
+      const subAgent = {
+        id: 'agent-sub-0001',
+        session: {
+          id: 'session-sub-0001',
+          header: {
+            cwd: ownCwd,
+            createdAt: Date.now(),
+            origin: 'subagent',
+            delegationDepth: 1,
+            parentSession: 'session-root-0001',
+          },
+          deriveMessages: () => [],
+        },
+        ctx: rootAgent.ctx,
+      }
+      const fakeCtx = {
+        on: (event, listener) => {
+          listeners.set(event, listener)
+          return () => {}
+        },
+        get: () => undefined,
+        agents: { roots: () => [rootAgent], currentInitiator: () => undefined },
+        tools: {
+          register: (definition) => {
+            tools.set(definition.name, definition)
+            return () => {}
+          },
+        },
+      }
+      const dispose = mod.apply(fakeCtx, t.resolveConfig(rawConfig))
+      const waitFor = async (fn) => {
+        for (let i = 0; i < 120; i += 1) {
+          if (await fn()) return true
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+        return false
+      }
+      const playTurn = (agent, turn, userText) => {
+        listeners.get('session/event')(agent.session, { type: 'turn/start', data: { turn }, time: Date.now() })
+        listeners.get('session/event')(agent.session, {
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
+        })
+        listeners.get('session/event')(agent.session, {
+          type: 'todo/write',
+          data: { todos: [{ content: `${userText} 的待办`, status: 'pending' }] },
+        })
+        listeners.get('session/event')(agent.session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+      }
+      // install() 是异步的：agent/created 之后状态未必就绪，重复驱动同一轮即可
+      // （appendTurn 按轮次号去重，重复驱动不会写重复内容）。
+      const drive = async (agent, turn, userText, rounds = 20) => {
+        for (let i = 0; i < rounds; i += 1) {
+          playTurn(agent, turn, userText)
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+      }
+      return { ownCwd, listeners, rootAgent, subAgent, dispose, waitFor, playTurn, drive }
+    }
+
+    // ① captureSubagents 默认 false：子代理完全不留痕
+    const off = makeHarness({})
+    try {
+      await off.waitFor(() => exists(join(off.ownCwd, '.dsh-memory', 'sessions')))
+      off.listeners.get('agent/created')({ agent: off.subAgent })
+      await off.drive(off.rootAgent, 1, '根会话问题')
+      await off.drive(off.subAgent, 1, '子代理简报')
+      const names = await readdir(join(off.ownCwd, '.dsh-memory', 'sessions')).catch(() => [])
+      assert.equal(names.length, 1, 'subagent log must not be captured when captureSubagents is false')
+      assert.match(names[0], /^\d{4}-\d{2}-\d{2}_[0-9a-f]{10}\.md$/u, 'the captured log must be a session log file')
+      const indexText = await readFile(join(off.ownCwd, '.dsh-memory', 'index.md'), 'utf8').catch(() => '')
+      assert.match(indexText, /根会话问题/u)
+      assert.doesNotMatch(indexText, /子代理简报/u)
+      const todosText = await readFile(join(off.ownCwd, '.dsh-memory', 'TODOS.md'), 'utf8').catch(() => '')
+      assert.match(todosText, /根会话问题 的待办/u)
+      assert.doesNotMatch(todosText, /子代理简报 的待办/u)
+    } finally {
+      off.dispose()
+    }
+
+    // ② captureSubagents:true：子代理留 sessions/*.md，但仍不写 index / recap / TODOS
+    const on = makeHarness({ captureSubagents: true })
+    try {
+      await on.waitFor(() => exists(join(on.ownCwd, '.dsh-memory', 'sessions')))
+      on.listeners.get('agent/created')({ agent: on.subAgent })
+      await on.drive(on.subAgent, 1, '子代理简报')
+      const subNames = await readdir(join(on.ownCwd, '.dsh-memory', 'sessions')).catch(() => [])
+      assert.equal(subNames.length, 1, 'subagent log must be captured when captureSubagents is true')
+      const indexText = await readFile(join(on.ownCwd, '.dsh-memory', 'index.md'), 'utf8').catch(() => '')
+      assert.doesNotMatch(indexText, /子代理简报/u, 'subagent must not own the workspace index')
+      const todosText = await readFile(join(on.ownCwd, '.dsh-memory', 'TODOS.md'), 'utf8').catch(() => '')
+      assert.doesNotMatch(todosText, /子代理简报 的待办/u, 'subagent must not own the todo snapshot')
+      on.listeners.get('agent/disposed')({ agent: on.subAgent })
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      const recaps = await readdir(join(on.ownCwd, '.dsh-memory', 'recaps')).catch(() => [])
+      assert.equal(recaps.length, 0, 'subagent must not write a workspace recap')
+    } finally {
+      on.dispose()
+    }
   })
 
   await test('resolveSessionOrigin distinguishes subagent sessions from roots', () => {

@@ -25,7 +25,7 @@
 | `dirName` | string | `.dsh-memory` | 工作区内相对路径（可含子目录） | 记忆目录名，相对工作区根。绝对路径、盘符或含 `..` 的逃逸写法会被忽略并回退默认值。一般不需要改 |
 | `capture` | boolean | `true` | — | 是否逐轮自动记录。关掉后只剩工具与注入 |
 | `inject` | boolean | `true` | — | 是否把记忆注入会话上下文。关掉后只写不读 |
-| `captureSubagents` | boolean | `false` | — | 是否也把子代理会话单独记成文件（默认关，避免噪音） |
+| `captureSubagents` | boolean | `false` | — | 是否记录**子代理**会话的逐轮日志。子代理会话只写自己的 `sessions/*.md`，任何情况下都不写 `index.md` / `recaps/` / `TODOS.md`（工作区级产物由 root 会话独占）。判定依据是会话记录的 `origin`/`parentSession`/`delegationDepth`，取不到时退回 agent 树。 |
 | `injectSubagents` | boolean | `false` | — | 是否也向子代理会话注入记忆上下文（默认关，省 token；子代理默认也不记录） |
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
