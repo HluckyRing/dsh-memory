@@ -17,7 +17,7 @@
  * 只写文本，不引入任何第三方依赖，也不修改会话日志。
  */
 
-import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
@@ -439,12 +439,20 @@ function fallbackRoot(cwd, config) {
 }
 
 /**
- * 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。
- *
- * 索引重建按归属门控：子代理不拥有 index.md（见 appendTurn），装载路径上的重建也就不能
- * 由子代理触发——一个会话生命周期里子代理装载 3+ 次，每次都全量重扫 sessions/ 是白付。
+ * 装载路径上的索引重建。归属门控只有这一处：子代理不拥有 index.md（与 appendTurn 同一判据），
+ * 所以 local 与 fallback 两个分支共用它——一个会话生命周期里子代理装载 3+ 次，
+ * 每次都全量重扫 sessions/ 是白付。
  * 用 `state.isRoot !== false` 而不是 `=== true`：自检与旧调用点手工构造的 state 没有
  * isRoot 字段，缺标记一律按 root（与 resolveSessionOrigin 同一条“拿不到标记一律 root”）。
+ */
+async function reconcileIndexOnLoad(state, dir) {
+  if (state.isRoot === false) return
+  await reconcileSessionIndex(dir)
+}
+
+/**
+ * 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。
+ * 两个分支的索引重建都走 reconcileIndexOnLoad()（归属门控 + 水位判据）。
  */
 async function ensureRoot(state, config) {
   const { cwd } = state
@@ -458,7 +466,7 @@ async function ensureRoot(state, config) {
     }
     await scaffoldDocs(local, state, config)
     await syncScaffoldFiles(local, config)
-    if (state.isRoot !== false) await reconcileSessionIndex(local)
+    await reconcileIndexOnLoad(state, local)
     return local
   } catch (error) {
     warn(`工作区记忆目录不可写，改用备用目录：${error instanceof Error ? error.message : error}`)
@@ -472,7 +480,7 @@ async function ensureRoot(state, config) {
     }
     await scaffoldDocs(fallback, state, config)
     await syncScaffoldFiles(fallback, config)
-    if (state.isRoot !== false) await reconcileSessionIndex(fallback)
+    await reconcileIndexOnLoad(state, fallback)
     return fallback
   }
 }
@@ -660,21 +668,60 @@ function sessionStartOf(text) {
 }
 
 /**
- * 需要重建的三种情况：索引不存在 / 索引为空 / sessions/ 里存在比索引更新的日志。
- * 只做 readdir + mtime 比较，不读文件内容——重建本身是 O(所有日志)，不能每轮都付。
+ * 水位比较的容差（毫秒）。`utimes` 用「秒」这个数字参数写水位时能保住亚毫秒精度，
+ * 但文件系统与 double 的往返误差仍在 1e-4 ms 量级；判据用严格 `>` 比较时，这点误差
+ * 足以让"已经扫过的日志"永远比水位新一点点 → 又变成每次装载都重建。
+ * 容差只有 0.01 ms，比任何真实竞态窗口（一次重建是百毫秒级）小几个数量级。
+ */
+const INDEX_WATERMARK_SLACK_MS = 0.01
+
+/**
+ * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
+ * 判据（见 indexNeedsRebuild）只比较"有没有比水位更新的日志"，所以写盘这条路绝不能
+ * 把水位往前推到"现在"，否则两张账单：
+ *  ① 同一会话的后续轮次只 appendFile 推新日志、索引内容并不需要变（于是不写盘），
+ *     水位会一直停在第一次写盘的时刻 → 判据恒为真 → 每次装载都白扫一遍；
+ *  ② 扫描开始之后、写盘之前落盘的日志，会被一个比它更新的水位压在下面 → 永久进不了索引。
+ * 传数字秒（而不是 Date）是为了保住亚毫秒精度：`new Date(ms)` 只有毫秒分辨率，
+ * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
+ * 水位写失败（Windows 上文件被别的句柄占着时 utimes 会 EPERM/EBUSY）只退化成"下次再扫一遍"，
+ * 不该把调用方的写路径搞挂，所以这里重试几次后只 warn。
+ */
+async function stampIndexWatermark(path, mtimeMs) {
+  if (!(mtimeMs > 0)) return
+  const seconds = mtimeMs / 1000
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await utimes(path, seconds, seconds)
+      return
+    } catch (error) {
+      const code = error?.code
+      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      if (!transient || attempt >= ATOMIC_RENAME_ATTEMPTS - 1) {
+        warn(`索引水位更新失败（下次装载会重扫一次）：${error instanceof Error ? error.message : error}`)
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+    }
+  }
+}
+
+/**
+ * 需要重建的三种情况：索引不存在 / 索引为空 / sessions/ 里存在比**水位**更新的日志。
+ * 只看 stat（大小 + mtime）与 readdir，不读任何文件内容——重建本身是 O(所有日志)，不能每轮都付。
+ * 索引的 mtime 是水位而不是写盘时刻，语义见 stampIndexWatermark。
  */
 async function indexNeedsRebuild(dir) {
   const indexPath = join(dir, INDEX_FILE)
-  const indexText = await readIfExists(indexPath)
-  if (indexText.trim() === '') return true
-  let indexMtime = 0
+  let info
   try {
-    indexMtime = (await stat(indexPath)).mtimeMs
+    info = await stat(indexPath)
   } catch {
-    return true
+    return true // 索引不存在
   }
+  if (info.size === 0) return true // 索引为空（存在但一个字节都没有）
   const files = await listSessionFiles(join(dir, 'sessions'))
-  return files.some((file) => file.mtime > indexMtime)
+  return files.some((file) => file.mtime > info.mtimeMs + INDEX_WATERMARK_SLACK_MS)
 }
 
 /**
@@ -690,8 +737,10 @@ async function indexNeedsRebuild(dir) {
  */
 async function reconcileSessionIndex(dir) {
   const indexPath = join(dir, INDEX_FILE)
-  // 锁外先做廉价判断：索引比所有日志都新时重建拿不到新信息，而重建本身是 O(所有日志)。
-  // 判断只是省事，锁内照旧重读重算（并发下这几毫秒里索引可能已被别人改过）。
+  // 锁外的早退判断**承载正确性**，不是"只是省事"：水位（index.md 的 mtime，见
+  // stampIndexWatermark）之下的日志都已被上一次重建扫过，所以这里 false 就是
+  // "索引已含全部日志"的结论。索引文本在早退路径上只读一次；走重建时锁内会重读，
+  // 因为并发下这几毫秒里别的写者可能已经改过它。
   if (!(await indexNeedsRebuild(dir))) return readIfExists(indexPath)
   return withIndexLock(indexPath, async () => {
     const previousText = await readIfExists(indexPath)
@@ -779,6 +828,12 @@ async function reconcileSessionIndex(dir) {
     const next = `${sessionIndexHeader()}${lines.length > 0 ? `${lines.join('\n')}\n` : ''}`
     // 整份重写必须原子：并发读者要么看到旧索引、要么看到新索引，不能看到写了一半的文件。
     if (next !== previousText) await writeFileAtomic(indexPath, next)
+    // 水位 = 本次扫到的最大日志 mtime，而不是"内容最后变化时刻"：索引内容常常不变
+    // （同一会话后续轮次只追加日志），若只在写盘时更新 mtime，判据会恒为真、每次装载白扫。
+    // 顺带消掉"扫描窗口内落盘被漏掉"的竞态：扫描开始之后写入的日志 mtime 必然大于 maxSeen，
+    // 下一轮判据仍为真 → 自愈。
+    const maxSeen = files.reduce((newest, file) => Math.max(newest, file.mtime), 0)
+    await stampIndexWatermark(indexPath, maxSeen)
     return next
   })
 }
@@ -912,7 +967,13 @@ async function finalizeRecap(recap) {
   await withIndexLock(indexPath, async () => {
     const text = await readIfExists(indexPath)
     const updated = updateIndexLine(text, recap.slug, buildIndexSummary(recap), recap.sessionId)
-    if (updated !== text) await writeFileAtomic(indexPath, updated)
+    if (updated === text) return
+    // 这一笔只升级索引行，不重新扫日志，所以写盘后要把**水位放回原值**：水位是
+    // "已扫到的最晚日志 mtime"，被这笔写推到"现在"会把扫描窗口内落盘的日志永久埋掉
+    // （语义见 stampIndexWatermark）。
+    const watermark = await stat(indexPath).then((info) => info.mtimeMs).catch(() => 0)
+    await writeFileAtomic(indexPath, updated)
+    await stampIndexWatermark(indexPath, watermark)
   })
 }
 
@@ -941,7 +1002,9 @@ async function writeTodoSnapshot(state) {
     '',
   ].join('\n')
   state.todoChain = (state.todoChain ?? Promise.resolve())
-    .then(() => writeFile(join(state.dir, TODOS_FILE), body, 'utf8'))
+    // 整份快照重写 → 走原子写。这里**不需要**路径写锁：内容完全由本轮 todos 决定，
+    // 没有"读-改-写"，丢的只可能是同一会话里更旧的一次快照，而那本来就是要被覆盖的。
+    .then(() => writeFileAtomic(join(state.dir, TODOS_FILE), body))
     .catch((error) => warn(`写入待办快照失败：${error instanceof Error ? error.message : error}`))
   return state.todoChain
 }

@@ -877,7 +877,11 @@ try {
     assert.match(first, /旧的手写摘要/u, 'existing hand written summary must be preserved')
     assert.match(first, /第三个会话的问题/u, 'missing session must be backfilled')
 
-    // 幂等：再跑一次不增行、不改摘要
+    // 幂等：再跑一次不增行、不改摘要。
+    // 先把索引拨回"比日志旧"，否则第二次会走水位早退分支，等于只把文件重读了一遍——
+    // 那样这条幂等断言就没有牙齿了（T3 的水位判据让"重复调用"默认变廉价）。
+    await ageIndex(dir)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'the second run must really rebuild')
     await t.reconcileSessionIndex(dir)
     const second = await readFile(join(dir, 'index.md'), 'utf8')
     assert.equal(second, first, 'reconcile must be idempotent')
@@ -1163,7 +1167,16 @@ try {
     await ageIndex(dir)
 
     const outputs = []
-    for (let i = 0; i < 5; i += 1) outputs.push(await t.reconcileSessionIndex(dir))
+    for (let round = 0; round < 5; round += 1) {
+      // 每一轮都先把索引拨回"比日志旧"，确保这一轮真的走重建分支；否则水位判据会让
+      // 第 2..5 轮直接早退，assert.equal 退化成"再读一遍同一个文件"，等于没测。
+      const past = new Date(Date.now() - 60_000)
+      await utimes(join(dir, 'index.md'), past, past)
+      assert.equal(await t.indexNeedsRebuild(dir), true, `round ${round} must really rebuild`)
+      const out = await t.reconcileSessionIndex(dir)
+      assert.equal(out, outputs[0] ?? out, `round ${round} must be byte identical`)
+      outputs.push(out)
+    }
     for (const output of outputs) assert.equal(output, outputs[0], 'reconcile must be byte identical on every run')
     assert.equal(
       await readFile(join(dir, 'index.md'), 'utf8'),
@@ -1250,6 +1263,9 @@ try {
     assert.equal(first[0].id, 'session-root-quote01')
 
     // 连跑第二次：判定必须稳定，不能「第一次丢掉之后每次都丢」。
+    // 同 T1c：先把索引拨旧，逼这一轮真的重建（否则只是早退读回同一份文件）。
+    await ageIndex(dir)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'the second reconcile must really rebuild')
     await t.reconcileSessionIndex(dir)
     const second = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
     assert.equal(second.length, 1, 'the same judgement must hold on every reconcile')
@@ -1584,8 +1600,9 @@ try {
     const dir = join(cwd, '.dsh-memory')
     const sessionsDir = join(dir, 'sessions')
     await mkdir(sessionsDir, { recursive: true })
+    const logPath = join(sessionsDir, '2026-11-20_fresh001.md')
     await writeFile(
-      join(sessionsDir, '2026-11-20_fresh001.md'),
+      logPath,
       [
         '# 会话记录 · 2026-11-20',
         '',
@@ -1603,11 +1620,34 @@ try {
     await t.reconcileSessionIndex(dir)
     const indexPath = join(dir, 'index.md')
     assert.match(await readFile(indexPath, 'utf8'), /新鲜索引的第一个问题/u)
+
+    // ── 第一部分：稳态（这是本任务真正的回归场景）──
+    // 同一会话的第 2 轮只 appendFile 日志、索引内容并不需要变 → 重建不写盘。
+    // 如果水位取"最后写盘时刻"，它就会一直停在第一轮，判据恒为真、每次装载白扫一遍。
+    await appendFile(
+      logPath,
+      '## 第 2 轮 · 2026-11-20 09:05:00\n- 用户：新鲜索引的第二个问题，只追加日志不改索引\n\n',
+      'utf8',
+    )
+    await utimes(logPath, new Date(Date.now() + 1000), new Date(Date.now() + 1000))
+    await t.reconcileSessionIndex(dir)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      false,
+      'the watermark must advance to the newest scanned log even when the index content does not change',
+    )
+    const steadyMtime = (await stat(indexPath)).mtimeMs
+    const steadyText = await readFile(indexPath, 'utf8')
+    for (let i = 0; i < 3; i += 1) await t.reconcileSessionIndex(dir)
+    assert.equal((await stat(indexPath)).mtimeMs, steadyMtime, 'the steady state must not be rewritten')
+    assert.equal(await readFile(indexPath, 'utf8'), steadyText, 'the steady state must stay byte identical')
+
+    // ── 第二部分：索引确实比所有日志新时，一个字节都不许动 ──
     // 手写进索引的一行备注：重建会把它当非索引行丢掉，所以它活着就是"文件没被重写"的证据。
     const remark = '- 备注：用户手写在索引里的备注'
     await appendFile(indexPath, `${remark}\n`, 'utf8')
-    // 索引必须明确比日志新；推到未来 1 秒，顺带避开"同一毫秒 mtime 相等"的抖动。
-    const fresh = new Date(Date.now() + 1000)
+    // 索引必须明确比日志新；推到未来 2 秒，顺带避开"同一毫秒 mtime 相等"的抖动。
+    const fresh = new Date(Date.now() + 2000)
     await utimes(indexPath, fresh, fresh)
     const beforeText = await readFile(indexPath, 'utf8')
     const beforeMtime = (await stat(indexPath)).mtimeMs
@@ -1767,6 +1807,134 @@ try {
     } finally {
       dispose()
     }
+  })
+
+  await test('T3d 扫描窗口内落盘的日志不会永久缺席', async () => {
+    // 竞态：A 的重建扫完日志、还没写盘时，B 落了新日志。若水位被写成"写盘时刻"（比 B 的日志新），
+    // B 自己的首轮 reconcile 会直接早退，那一行就永久缺席（直到再有一份更新的日志出现）。
+    // 水位必须是"已扫到的最晚日志 mtime"，这样窗口内落盘的日志永远在水位之上 → 下一轮自愈。
+    const cwd = join(root, 'index-t3d-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const base = Date.parse('2026-11-25T00:00:00Z')
+    const log = (id, start, ask) =>
+      [
+        '# 会话记录 · 2026-11-25',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        `- 开始：${start}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-25 00:00:05',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+
+    // 50 个日志，mtime 逐毫秒递增（模拟真实写入顺序），整体落在过去。
+    for (let i = 0; i < 50; i += 1) {
+      const path = join(sessionsDir, `2026-11-25_scan${String(i).padStart(4, '0')}.md`)
+      await writeFile(path, log(`session-t3d-${String(i).padStart(4, '0')}`, '2026-11-25 00:00:00', `扫描前的问题 ${i}`), 'utf8')
+      const when = new Date(base + i)
+      await utimes(path, when, when)
+    }
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    const watermark = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      Math.abs(watermark - (base + 49)) < 2,
+      `index.md mtime must be the newest scanned log mtime (watermark), not the write time: ${watermark} vs ${base + 49}`,
+    )
+
+    // 扫描快照之后立刻落盘的一份新日志：mtime 在水位之上、但在"现在"之前。
+    const latePath = join(sessionsDir, '2026-11-26_late0001.md')
+    await writeFile(
+      latePath,
+      log('session-t3d-late-0001', '2026-11-26 00:00:00', '扫描窗口内落盘的问题'),
+      'utf8',
+    )
+    const lateWhen = new Date(base + 50)
+    await utimes(latePath, lateWhen, lateWhen)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'a log past the watermark must ask for a rebuild')
+    await t.reconcileSessionIndex(dir)
+    assert.match(await readFile(indexPath, 'utf8'), /扫描窗口内落盘的问题/u, 'the late log must reach the index')
+    const advanced = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      Math.abs(advanced - (base + 50)) < 2,
+      `the watermark must advance to the newest scanned log: ${advanced} vs ${base + 50}`,
+    )
+
+    // 再落一份更晚的日志，同样不 reconcile：判据仍为真 → 自愈链路成立（不会永久缺席）。
+    const lastPath = join(sessionsDir, '2026-11-26_late0002.md')
+    await writeFile(
+      lastPath,
+      log('session-t3d-late-0002', '2026-11-26 00:01:00', '第二份迟到的问题'),
+      'utf8',
+    )
+    const lastWhen = new Date(base + 51)
+    await utimes(lastPath, lastWhen, lastWhen)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'every log past the watermark stays visible to the predicate')
+    await t.reconcileSessionIndex(dir)
+    assert.match(await readFile(indexPath, 'utf8'), /第二份迟到的问题/u, 'the second late log must reach the index too')
+  })
+
+  await test('T3e fallback 分支同样按归属门控', async () => {
+    // ensureRoot 的 fallback 分支是复制来的第二处门控：删掉它必须有人变红。
+    // 构造：把 工作区/.dsh-memory 建成普通文件 → local 分支 mkdir 必抛 ENOTDIR → 走 fallback。
+    const cwd = join(root, 'fallback-gate-workspace')
+    await mkdir(cwd, { recursive: true })
+    await writeFile(join(cwd, '.dsh-memory'), 'not a directory\n', 'utf8')
+    const fallbackBase = join(root, 'fallback-gate-base')
+    const fallbackConfig = t.resolveConfig({ fallbackDir: fallbackBase })
+
+    // 先用子代理 state 装载一次，让 fallback 目录被建出来（此时还没有索引，重建也无事可做）。
+    const subState = { cwd, dir: '', isRoot: false, sessionId: 'session-t3e-sub-0001', startedAt: Date.now() }
+    const fallback = await t.ensureRoot(subState, fallbackConfig)
+    assert.ok(fallback.startsWith(fallbackBase), `the fallback root must live under fallbackDir: ${fallback}`)
+
+    // 造一份"陈旧索引 + 更新日志"：真发生重建的话索引必变。
+    const indexPath = join(fallback, 'index.md')
+    await writeFile(indexPath, '# 会话索引\n\n> 由 dsh-memory 自动维护。\n\n', 'utf8')
+    const past = new Date('2026-01-01T00:00:00Z')
+    await utimes(indexPath, past, past)
+    const rootLog = join(fallback, 'sessions', '2026-11-27_fallback01.md')
+    await writeFile(
+      rootLog,
+      [
+        '# 会话记录 · 2026-11-27',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-t3e-root-0001',
+        '- 开始：2026-11-27 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-27 09:00:05',
+        '- 用户：备用目录里的根会话问题',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const future = new Date(Date.now() + 2000)
+    await utimes(rootLog, future, future)
+    const beforeText = await readFile(indexPath, 'utf8')
+    const beforeMtime = (await stat(indexPath)).mtimeMs
+    assert.equal(await t.indexNeedsRebuild(fallback), true, 'the fallback index must look stale so a rebuild is visible')
+
+    // 子代理装载：fallback 分支同样不许重建。
+    await t.ensureRoot(subState, fallbackConfig)
+    assert.equal((await stat(indexPath)).mtimeMs, beforeMtime, 'a subagent load must not rebuild the fallback index either')
+    assert.equal(await readFile(indexPath, 'utf8'), beforeText, 'a subagent load must not touch the fallback index content')
+
+    // root 装载：同一个 fallback 目录必须重建（否则上面的"没变"可能只是因为重建写不动）。
+    const rootState = { cwd, dir: '', isRoot: true, sessionId: 'session-t3e-root-0001', startedAt: Date.now() }
+    const fallbackAgain = await t.ensureRoot(rootState, fallbackConfig)
+    assert.equal(fallbackAgain, fallback, 'the fallback root must be stable across loads')
+    assert.match(
+      await readFile(indexPath, 'utf8'),
+      /备用目录里的根会话问题/u,
+      'a root load must rebuild the fallback index',
+    )
   })
 
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
