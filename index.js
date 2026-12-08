@@ -438,7 +438,14 @@ function fallbackRoot(cwd, config) {
   return join(base, `${basename(cwd) || 'workspace'}-${hash}`)
 }
 
-/** 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。 */
+/**
+ * 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。
+ *
+ * 索引重建按归属门控：子代理不拥有 index.md（见 appendTurn），装载路径上的重建也就不能
+ * 由子代理触发——一个会话生命周期里子代理装载 3+ 次，每次都全量重扫 sessions/ 是白付。
+ * 用 `state.isRoot !== false` 而不是 `=== true`：自检与旧调用点手工构造的 state 没有
+ * isRoot 字段，缺标记一律按 root（与 resolveSessionOrigin 同一条“拿不到标记一律 root”）。
+ */
 async function ensureRoot(state, config) {
   const { cwd } = state
   const local = join(cwd, config.dirName)
@@ -451,7 +458,7 @@ async function ensureRoot(state, config) {
     }
     await scaffoldDocs(local, state, config)
     await syncScaffoldFiles(local, config)
-    await reconcileSessionIndex(local)
+    if (state.isRoot !== false) await reconcileSessionIndex(local)
     return local
   } catch (error) {
     warn(`工作区记忆目录不可写，改用备用目录：${error instanceof Error ? error.message : error}`)
@@ -465,7 +472,7 @@ async function ensureRoot(state, config) {
     }
     await scaffoldDocs(fallback, state, config)
     await syncScaffoldFiles(fallback, config)
-    await reconcileSessionIndex(fallback)
+    if (state.isRoot !== false) await reconcileSessionIndex(fallback)
     return fallback
   }
 }
@@ -653,6 +660,24 @@ function sessionStartOf(text) {
 }
 
 /**
+ * 需要重建的三种情况：索引不存在 / 索引为空 / sessions/ 里存在比索引更新的日志。
+ * 只做 readdir + mtime 比较，不读文件内容——重建本身是 O(所有日志)，不能每轮都付。
+ */
+async function indexNeedsRebuild(dir) {
+  const indexPath = join(dir, INDEX_FILE)
+  const indexText = await readIfExists(indexPath)
+  if (indexText.trim() === '') return true
+  let indexMtime = 0
+  try {
+    indexMtime = (await stat(indexPath)).mtimeMs
+  } catch {
+    return true
+  }
+  const files = await listSessionFiles(join(dir, 'sessions'))
+  return files.some((file) => file.mtime > indexMtime)
+}
+
+/**
  * 索引重建：以**完整会话 id** 为唯一主键，把 sessions/ 里所有日志合并进 index.md。
  *
  * 两阶段：①先扫全部日志，得到 slug → {id, start, isSubagent, firstUser}；
@@ -665,6 +690,9 @@ function sessionStartOf(text) {
  */
 async function reconcileSessionIndex(dir) {
   const indexPath = join(dir, INDEX_FILE)
+  // 锁外先做廉价判断：索引比所有日志都新时重建拿不到新信息，而重建本身是 O(所有日志)。
+  // 判断只是省事，锁内照旧重读重算（并发下这几毫秒里索引可能已被别人改过）。
+  if (!(await indexNeedsRebuild(dir))) return readIfExists(indexPath)
   return withIndexLock(indexPath, async () => {
     const previousText = await readIfExists(indexPath)
     // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
@@ -749,7 +777,8 @@ async function reconcileSessionIndex(dir) {
     })
     const lines = ordered.map(renderIndexEntry)
     const next = `${sessionIndexHeader()}${lines.length > 0 ? `${lines.join('\n')}\n` : ''}`
-    if (next !== previousText) await writeFile(indexPath, next, 'utf8')
+    // 整份重写必须原子：并发读者要么看到旧索引、要么看到新索引，不能看到写了一半的文件。
+    if (next !== previousText) await writeFileAtomic(indexPath, next)
     return next
   })
 }
@@ -883,7 +912,7 @@ async function finalizeRecap(recap) {
   await withIndexLock(indexPath, async () => {
     const text = await readIfExists(indexPath)
     const updated = updateIndexLine(text, recap.slug, buildIndexSummary(recap), recap.sessionId)
-    if (updated !== text) await writeFile(indexPath, updated, 'utf8')
+    if (updated !== text) await writeFileAtomic(indexPath, updated)
   })
 }
 
@@ -2096,6 +2125,7 @@ export const __test = {
   renderTodoLines,
   updateIndexLine,
   parseIndexEntries,
+  indexNeedsRebuild,
   reconcileSessionIndex,
   sessionHeader,
   NOTE_TEXT_LIMIT,

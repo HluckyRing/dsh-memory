@@ -17,6 +17,15 @@ const exists = async (path) => {
     return false
   }
 }
+/**
+ * 把预置的 index.md 显式调成"比所有日志都旧"。
+ * T3 起 reconcileSessionIndex 只在「存在比索引更新的日志」时才重建，所以凡是手工造
+ * 「陈旧索引 → 期望被归并/清理」的场景，夹具必须先真的陈旧，否则跑的是跳过分支。
+ */
+const ageIndex = async (dir, iso = '2020-01-01T00:00:00Z') => {
+  const when = new Date(iso)
+  await utimes(join(dir, 'index.md'), when, when)
+}
 let failures = 0
 const test = async (label, fn) => {
   try {
@@ -855,6 +864,7 @@ try {
       ].join('\n'),
       'utf8',
     )
+    await ageIndex(dir)
 
     await t.reconcileSessionIndex(dir)
     const first = await readFile(join(dir, 'index.md'), 'utf8')
@@ -923,11 +933,16 @@ try {
     )
     // 文件名日期最大、开始时间最早：只有「按开始时间排序」才会把它排到最前，
     // 「按文件名排序」会把它排到最后，所以这条锁住的是真正的时序而不是文件名顺序。
+    const dddLog = join(sessionsDir, '2026-11-04_ddd0004.md')
     await writeFile(
-      join(sessionsDir, '2026-11-04_ddd0004.md'),
+      dddLog,
       '# 会话记录\n\n- 会话：session-ddd-0004\n- 开始：2026-10-31 08:00:00\n\n## 第 1 轮 · 10:00\n- 用户：最早开始的会话\n',
       'utf8',
     )
+    // T3 起重建要求「日志比索引新」。同一毫秒里先后写 index.md 和这份日志时 mtime 可能相等，
+    // 判据就成了抽奖；显式把日志 mtime 推到未来，锁住的是排序语义而不是文件系统时钟分辨率。
+    const newer = new Date(Date.now() + 2000)
+    await utimes(dddLog, newer, newer)
     await t.reconcileSessionIndex(dir)
     const reordered = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
     assert.deepEqual(
@@ -1032,6 +1047,7 @@ try {
       ].join('\n'),
       'utf8',
     )
+    await ageIndex(dir)
 
     await t.reconcileSessionIndex(dir)
     const text = await readFile(join(dir, 'index.md'), 'utf8')
@@ -1102,6 +1118,7 @@ try {
       ].join('\n'),
       'utf8',
     )
+    await ageIndex(dir)
 
     await t.reconcileSessionIndex(dir)
     const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
@@ -1143,6 +1160,7 @@ try {
       ['# 会话索引', '', '- 2026-11-08 6de9bb05：这是自己创造的记忆插件，有需要提升的吗', ''].join('\n'),
       'utf8',
     )
+    await ageIndex(dir)
 
     const outputs = []
     for (let i = 0; i < 5; i += 1) outputs.push(await t.reconcileSessionIndex(dir))
@@ -1250,6 +1268,28 @@ try {
       const dir = join(cwd, '.dsh-memory')
       await mkdir(join(dir, 'sessions'), { recursive: true })
       await writeFile(join(dir, 'index.md'), ['# 会话索引', '', ...rows, ''].join('\n'), 'utf8')
+      await ageIndex(dir)
+      // T3 起归并只在「存在比索引更新的日志」时才跑：补一份同 id 的新日志，
+      // 这才是真实形状（索引是旧的，日志是新的），也才走得到归并分支。
+      const logPath = join(dir, 'sessions', '2026-11-09_order0001.md')
+      await writeFile(
+        logPath,
+        [
+          '# 会话记录 · 2026-11-09',
+          '',
+          '- 工作区：D:\\ws',
+          `- 会话：${id}`,
+          '- 开始：2026-11-09 09:00:00',
+          '- 说明：dsh-memory 每轮自动记录关键信息。',
+          '',
+          '## 第 1 轮 · 2026-11-09 09:00:05',
+          '- 用户：归并触发用的日志',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const newer = new Date(Date.now() + 2000)
+      await utimes(logPath, newer, newer)
       await t.reconcileSessionIndex(dir)
       const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
       assert.equal(entries.length, 1, `rows must merge into one line (${name})`)
@@ -1278,6 +1318,27 @@ try {
       ['# 会话索引', '', `- 2026-11-08 6de9bb05 ${id}：${longManual}`, `- 2026-11-08 36c2af6a77 ${id}：${shortRecap}`, ''].join('\n'),
       'utf8',
     )
+    await ageIndex(dir)
+    // 归并分支只在「有新日志」时才跑（同 T1f）：补一份同 id 的新日志，保持真实形状。
+    const logPath = join(dir, 'sessions', '2026-11-09_recap0001.md')
+    await writeFile(
+      logPath,
+      [
+        '# 会话记录 · 2026-11-09',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        '- 开始：2026-11-09 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-09 09:00:05',
+        '- 用户：摘要判优触发用的日志',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const newer = new Date(Date.now() + 2000)
+    await utimes(logPath, newer, newer)
 
     await t.reconcileSessionIndex(dir)
     const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
@@ -1513,6 +1574,199 @@ try {
       ['a-start', 'b-start', 'a-end'],
       'different paths must not block each other',
     )
+  })
+
+  await test('T3a 索引新鲜时不重建', async () => {
+    // 装载路径上每次 reconcile 都是 O(所有日志)：800 个会话 / 2.3 MB 时单次 216 ms，
+    // 而且挂在 install() 的 await 上。索引比所有日志都新时，重建拿不到任何新信息，
+    // 只该付一次 readdir + mtime 比较就返回。
+    const cwd = join(root, 'index-t3a-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    await writeFile(
+      join(sessionsDir, '2026-11-20_fresh001.md'),
+      [
+        '# 会话记录 · 2026-11-20',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-t3a-0001',
+        '- 开始：2026-11-20 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-20 09:00:05',
+        '- 用户：新鲜索引的第一个问题',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    assert.match(await readFile(indexPath, 'utf8'), /新鲜索引的第一个问题/u)
+    // 手写进索引的一行备注：重建会把它当非索引行丢掉，所以它活着就是"文件没被重写"的证据。
+    const remark = '- 备注：用户手写在索引里的备注'
+    await appendFile(indexPath, `${remark}\n`, 'utf8')
+    // 索引必须明确比日志新；推到未来 1 秒，顺带避开"同一毫秒 mtime 相等"的抖动。
+    const fresh = new Date(Date.now() + 1000)
+    await utimes(indexPath, fresh, fresh)
+    const beforeText = await readFile(indexPath, 'utf8')
+    const beforeMtime = (await stat(indexPath)).mtimeMs
+    assert.equal(await t.indexNeedsRebuild(dir), false, 'a fresh index must not ask for a rebuild')
+
+    for (let i = 0; i < 3; i += 1) await t.reconcileSessionIndex(dir)
+
+    assert.equal((await stat(indexPath)).mtimeMs, beforeMtime, 'a fresh index must not be rewritten')
+    assert.equal(await readFile(indexPath, 'utf8'), beforeText, 'a fresh index must stay byte identical')
+    assert.match(
+      await readFile(indexPath, 'utf8'),
+      /用户手写在索引里的备注/u,
+      'a hand written remark must survive while the index is fresh',
+    )
+  })
+
+  await test('T3b 新增日志后重建', async () => {
+    const cwd = join(root, 'index-t3b-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const log = (name, id, start, ask) =>
+      [
+        '# 会话记录 · 2026-11-21',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        `- 开始：${start}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-21 10:00:05',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+    const firstLog = join(sessionsDir, '2026-11-21_first001.md')
+    await writeFile(firstLog, log('2026-11-21_first001.md', 'session-t3b-old-0001', '2026-11-21 10:00:00', '旧会话的问题'), 'utf8')
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    const before = await readFile(indexPath, 'utf8')
+    assert.match(before, /旧会话的问题/u)
+    assert.doesNotMatch(before, /新会话的问题/u)
+
+    // 新日志落盘：mtime 必须晚于索引，判据才为真。同一毫秒内写两个文件在 Windows 上是可能的，
+    // 所以把 mtime 显式推到未来 1 秒，模拟真实场景里"日志刚写完就装载"。
+    const secondLog = join(sessionsDir, '2026-11-22_second002.md')
+    await writeFile(secondLog, log('2026-11-22_second002.md', 'session-t3b-new-0002', '2026-11-22 11:00:00', '新会话的问题'), 'utf8')
+    const future = new Date(Date.now() + 1000)
+    await utimes(secondLog, future, future)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'a log newer than the index must ask for a rebuild')
+
+    await t.reconcileSessionIndex(dir)
+    const after = await readFile(indexPath, 'utf8')
+    assert.match(after, /新会话的问题/u, 'the new session must be indexed')
+    assert.match(after, /session-t3b-new-0002/u, 'the new line must carry the full session id')
+    assert.match(after, /旧会话的问题/u, 'existing lines must survive the rebuild')
+    // 真实场景里日志不会比索引还新（上面推到未来 1 秒只为避开"同毫秒 mtime 相等"）。
+    // 把 mtime 归位后索引应当重新变成"新鲜"，下一次装载不再重建。
+    const settled = new Date(Date.now() - 1000)
+    await utimes(secondLog, settled, settled)
+    assert.equal(await t.indexNeedsRebuild(dir), false, 'the rebuilt index is fresh again once no log is newer')
+  })
+
+  await test('T3c 子代理装载不触发重建', async () => {
+    // 一个会话生命周期里子代理装载 3+ 次。子代理本来就不拥有 index.md（appendTurn 只让
+    // isRoot !== false 重建），装载路径必须同样按归属门控，否则每次装载都白付一次全量扫描。
+    const cwd = join(root, 'index-t3c-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const rootLog = join(sessionsDir, '2026-11-23_root0001.md')
+    await writeFile(
+      rootLog,
+      [
+        '# 会话记录 · 2026-11-23',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-t3c-root-0001',
+        '- 开始：2026-11-23 08:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-23 08:00:05',
+        '- 用户：子代理装载不能触发重建',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // 预置一份"陈旧"索引：只有表头，且 mtime 早于日志。
+    const indexPath = join(dir, 'index.md')
+    await writeFile(indexPath, '# 会话索引\n\n> 由 dsh-memory 自动维护。\n\n', 'utf8')
+    const past = new Date('2026-01-01T00:00:00Z')
+    await utimes(indexPath, past, past)
+    const future = new Date(Date.now() + 2000)
+    await utimes(rootLog, future, future)
+
+    const beforeText = await readFile(indexPath, 'utf8')
+    const beforeMtime = (await stat(indexPath)).mtimeMs
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'the preset index must look stale so a rebuild would be visible')
+
+    const tools = new Map()
+    // 子代理会话：header 里显式 origin: 'subagent'，这是 resolveSessionOrigin 认的唯一正向证据。
+    const subAgent = {
+      id: 'agent-t3c-sub',
+      session: {
+        id: 'session-t3c-sub-0001',
+        header: {
+          cwd,
+          createdAt: Date.now(),
+          origin: 'subagent',
+          delegationDepth: 1,
+          parentSession: 'session-t3c-root-0001',
+        },
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      let installed = false
+      for (let i = 0; i < 200 && !installed; i += 1) {
+        try {
+          const status = await tools.get('memory_status').execute({}, { agent: subAgent })
+          installed = status.dir === dir
+        } catch {
+          /* 工具还没装好 state：稍等重试 */
+        }
+        if (!installed) await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      assert.ok(installed, 'the subagent install must settle')
+
+      assert.equal((await stat(indexPath)).mtimeMs, beforeMtime, 'a subagent install must not rewrite index.md')
+      assert.equal(await readFile(indexPath, 'utf8'), beforeText, 'a subagent install must not touch index content')
+      assert.equal(await t.indexNeedsRebuild(dir), true, 'the index must still be stale: nothing rebuilt it')
+
+      // 对照：真触发一次重建时这份索引确实会变，证明上面的"没变"不是因为重建本来就写不动。
+      await t.reconcileSessionIndex(dir)
+      const rebuilt = await readFile(indexPath, 'utf8')
+      assert.notEqual(rebuilt, beforeText, 'a real rebuild must change the stale index')
+      assert.match(rebuilt, /子代理装载不能触发重建/u, 'the root session must be backfilled by that rebuild')
+    } finally {
+      dispose()
+    }
   })
 
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
