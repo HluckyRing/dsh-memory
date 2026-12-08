@@ -2382,8 +2382,16 @@ try {
       assert.match(recapText, /首问：第一个问题/u)
       assert.match(recapText, /末问：第二个问题/u)
       assert.match(recapText, /最后结论：第二个结论/u)
-      const indexText = await readFile(join(bridgeCwd, '.dsh-memory', 'index.md'), 'utf8')
-      assert.match(indexText, /第一个问题 → 第二个问题（2 轮，完成）/u)
+      // recap 文件落盘在前，索引行的升级（finalizeRecap 里 reconcile → 锁内改写）在后，
+      // 中间天然有毫秒级窗口。"读完立刻断言"等于赌自己的读延迟跑赢那个窗口，
+      // 所以这里等的是**索引行本身**，正则与原来的断言逐字相同（语义不变，只是重试）。
+      assert.ok(
+        await waitFor(async () => {
+          const text = await readFile(join(bridgeCwd, '.dsh-memory', 'index.md'), 'utf8').catch(() => '')
+          return /第一个问题 → 第二个问题（2 轮，完成）/u.test(text)
+        }),
+        'recap must upgrade the index line',
+      )
       const todosText = await readFile(join(bridgeCwd, '.dsh-memory', 'TODOS.md'), 'utf8')
       assert.match(todosText, /- \[x\] 已完成项/u)
       assert.match(todosText, /- \[~\] 进行中项（进行中）/u)

@@ -679,19 +679,6 @@ function sessionStartOf(text) {
 const INDEX_WATERMARK_SLACK_MS = 0.01
 
 /**
- * 墙钟毫秒，只用来兜住水位（水位绝不允许超前于"现在"）。
- * 取 `Date.now()` 与 `performance` 单调时钟里的**较大者**，两边各有一个坑：
- *  - `Date.now()` 只有毫秒分辨率，同一个毫秒内写下的日志 mtime 会比它大不到 1 ms，
- *    单用它当上限会把水位压到"刚扫过的日志"之下、白多扫一轮（能自愈，但没必要）；
- *  - `performance.timeOrigin + performance.now()` 有亚毫秒精度，但它是进程启动时对表后
- *    单调推进的，进程长跑而系统时钟被向前步进时它会落后——那种情况下退回 `Date.now()`，
- *    否则水位永远滞后，每次装载都要重扫。
- */
-function wallClockMs() {
-  return Math.max(Date.now(), performance.timeOrigin + performance.now())
-}
-
-/**
  * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
  * 判据（见 indexNeedsRebuild）只比较"有没有比水位更新的日志"，所以写盘这条路绝不能
  * 把水位往前推到"现在"，否则两张账单：
@@ -702,13 +689,18 @@ function wallClockMs() {
  * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
  * 水位**不能落到未来**：日志 mtime 会因时钟回拨、快照恢复、共享盘时钟偏差而超前于墙钟，
  * 若把它原样写成水位，之后所有正常时钟写入的日志都会被压在下面 → 永久漏索引。
- * 所以这里统一 clamp 到墙钟：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
+ * 所以这里统一 clamp 到 `Date.now() + 1`：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
+ * `+1` 正好抵消 `Date.now()` 的向下截断（同一毫秒内写下的日志 mtime 会比它大不到 1 ms），
+ * 上界因此仍是"同一毫秒内"，不会放大成可观测的漏索引窗口。
+ * 刻意不引入任何时钟全局（`performance` 之类）：那是裸全局，一旦运行时没有或异常，
+ * 错误会穿透 reconcile、被 ensureRoot 的 catch 误判成"目录不可写"而把整个工作区的记忆
+ * 悄悄搬到 fallback 目录（P2 级降级）。
  * 水位写失败（Windows 上文件被别的句柄占着时 utimes 会 EPERM/EBUSY）只退化成"下次再扫一遍"，
  * 不该把调用方的写路径搞挂，所以这里重试几次后只 warn。
  */
 async function stampIndexWatermark(path, mtimeMs) {
   if (!(mtimeMs > 0)) return
-  const seconds = Math.min(mtimeMs, wallClockMs()) / 1000
+  const seconds = Math.min(mtimeMs, Date.now() + 1) / 1000
   for (let attempt = 0; ; attempt += 1) {
     try {
       await utimes(path, seconds, seconds)
