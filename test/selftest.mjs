@@ -3,7 +3,7 @@
  * 运行：node test/selftest.mjs
  */
 import assert from 'node:assert/strict'
-import { appendFile, link, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
+import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1188,6 +1188,38 @@ try {
       ['session-ddd-0004', 'session-aaa-0001', 'session-bbb-0002', 'session-ccc-0003'],
       'start time, not the file name date, decides the position',
     )
+
+    // F6：同一会话有多份日志时，排序键必须取**最早**那次开始时间。
+    // 会话 A 有 12-01 与 12-03 两份、会话 B 只有 12-02 一份：正确顺序 A → B；
+    // 若把「最早」写成「最晚」，A 的键变成 12-03，顺序翻转成 B → A。
+    const earliestCwd = join(root, 'index-order-earliest-workspace')
+    const earliestDir = join(earliestCwd, '.dsh-memory')
+    const earliestSessions = join(earliestDir, 'sessions')
+    await mkdir(earliestSessions, { recursive: true })
+    const splitLog = (id, started, ask) =>
+      [
+        '# 会话记录',
+        '',
+        `- 会话：${id}`,
+        `- 开始：${started}`,
+        '',
+        '## 第 1 轮 · 10:00',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+    await writeFile(join(earliestSessions, '2026-12-01_aaaa0001.md'), splitLog('session-earliest-a', '2026-12-01 09:00:00', '会话 A 的第一次'), 'utf8')
+    await writeFile(join(earliestSessions, '2026-12-03_aaaa0002.md'), splitLog('session-earliest-a', '2026-12-03 09:00:00', '会话 A 的第三次'), 'utf8')
+    await writeFile(join(earliestSessions, '2026-12-02_bbbb0002.md'), splitLog('session-earliest-b', '2026-12-02 09:00:00', '会话 B 的第一次'), 'utf8')
+    await t.reconcileSessionIndex(earliestDir)
+    const earliest = t.parseIndexEntries(await readFile(join(earliestDir, 'index.md'), 'utf8'))
+    assert.deepEqual(
+      earliest.map((entry) => entry.id),
+      ['session-earliest-a', 'session-earliest-b'],
+      'a session with several logs must be ordered by its EARLIEST start time, not its latest',
+    )
+    assert.equal(earliest.length, 2, 'the two logs of session A must not add a second line')
+    assert.equal(earliest[0].date, '2026-12-01', 'the earliest day of session A is kept')
+    assert.match(earliest[0].summary, /会话 A 的第一次/u, 'the summary comes from the earliest log')
   })
 
   await test('one session id split across two day files keeps a single index line', async () => {
@@ -1212,6 +1244,49 @@ try {
     assert.equal(entries.length, 1, 'the same session id must not produce two index lines')
     assert.equal(entries[0].id, id)
     assert.equal(entries[0].date, '2026-12-03', 'the earliest day of the session is kept')
+  })
+
+  await test('F3 冷重建的首问取开始时间最早那份日志', async () => {
+    // 逃生口"删掉 index.md"触发的冷重建：同一会话 id 有两份日志（插件换过 slug 算法），
+    // 文件名排序把 `36c2af6a77`（第 10 轮，开始更晚）排在 `6de9bb05`（第 1 轮）之前。
+    // 若补行时按扫描顺序取 firstUser，索引摘要会变成第 10 轮的输入、真首问永久丢失。
+    const cwd = join(root, 'index-firstask-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const id = 'session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05'
+    const log = (started, turn, ask) =>
+      [
+        '# 会话记录 · 2026-11-08',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        `- 开始：${started}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        `## 第 ${turn} 轮 · ${started}`,
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+    // 两个文件同名日期：`36c2af6a77` 的 localeCompare 更小，扫描时先到；但它是第 10 轮。
+    await writeFile(join(sessionsDir, '2026-11-08_36c2af6a77.md'), log('2026-11-10 20:15:29', 10, '完成p2'), 'utf8')
+    await writeFile(
+      join(sessionsDir, '2026-11-08_6de9bb05.md'),
+      log('2026-11-08 19:43:03', 1, '这是自己创造的记忆插件，有需要提升的吗'),
+      'utf8',
+    )
+    // 逃生口：index.md 直接不存在 → 冷重建。
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1, 'two alias logs of one session must still yield one line')
+    assert.equal(entries[0].id, id)
+    assert.match(
+      entries[0].summary,
+      /这是自己创造的记忆插件/u,
+      `the rebuild must keep the first ask of the earliest log: ${entries[0].summary}`,
+    )
+    assert.doesNotMatch(entries[0].summary, /完成p2/u, 'the 10th turn must not become the first ask')
+    assert.equal(entries[0].date, '2026-11-08', 'the line keeps the earliest log date')
   })
 
   await test('T1a 子代理日志永不进入索引，且既有行会被清掉', async () => {
@@ -1612,6 +1687,36 @@ try {
     assert.equal(noted[0].id, 'session-root-note01', 'the root line must survive a half-line marker in the header block')
   })
 
+  await test('F7 没有轮次块的日志不会把整份正文当头部', async () => {
+    // 头部块原先是"第一个 `## 第 ` 之前的部分"：日志还没有轮次块时（刚创建、或手改坏了）
+    // 整份正文都被当成头部，正文里一整行 `- 归属：subagent` 就能让 root 会话从索引里消失。
+    // 边界必须再收一步：第一条 `- 用户：` 之前。
+    const cwd = join(root, 'index-noblock-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    await writeFile(
+      join(sessionsDir, '2026-11-15_noblock01.md'),
+      [
+        '# 会话记录 · 2026-11-15',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-noblock-0001',
+        '- 开始：2026-11-15 10:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '- 用户：没有轮次块时正文里的整行标记也只是正文',
+        '- 归属：subagent',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1, 'a body marker in a log without a turn block must not hide the root session')
+    assert.equal(entries[0].id, 'session-noblock-0001')
+  })
+
   await test('T1f 日期合并与行序无关', async () => {
     // 同一会话两行：一条 recap 摘要（较短、带「N 轮，」）、一条更长的手写摘要。
     // 摘要谁胜出可以变，但「保留较早那天」必须与上一版 index.md 的行序无关。
@@ -1753,6 +1858,42 @@ try {
     const emptyEntries = t.parseIndexEntries(fromEmpty)
     assert.equal(emptyEntries.length, 1, 'an empty input must yield exactly one row')
     assert.equal(emptyEntries[0].id, 'session-ddd-00000004')
+  })
+
+  await test('F4 索引行不假设 id 形状：渲染 → 解析往返 + 重渲染不丢行', async () => {
+    // 文件名侧已用 sha1 兜住"不假设会话 id 形状"，索引侧同样不能假设：真实 id 里有
+    // `_` / `:` / `/`。id 字符集过窄时这种行解析成 0 行，而 updateIndexLine 按解析结果
+    // **整份重渲染** → 行被删；日志已删时就是永久丢行。
+    const exoticIds = ['ses_abc123def456', 'id:1234/5678', 'session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05']
+    for (const id of exoticIds) {
+      const summary = `摘要 ${id}`
+      const rendered = t.updateIndexLine('', 'slug000001', summary, id)
+      const parsed = t.parseIndexEntries(rendered)
+      assert.equal(parsed.length, 1, `an id with punctuation must survive render → parse: ${id}`)
+      assert.equal(parsed[0].id, id, `the full id must round-trip unchanged: ${id}`)
+      assert.equal(parsed[0].slug, 'slug000001')
+      assert.equal(parsed[0].summary, summary, `the summary must not be swallowed by the id group: ${id}`)
+    }
+
+    // 真正的丢行场景：这三行日志已经删了（只剩索引），另一次 updateIndexLine 重渲染时
+    // 它们必须原样活着——旧正则会把前两行解析成 0 行，整份重写后就消失了。
+    const survivors = [
+      '- 2026-12-01 aaaaaaaaaa ses_abc123def456：日志已删、只剩索引的会话',
+      '- 2026-12-02 bbbbbbbbbb id:1234/5678：冒号与斜杠 id 的会话',
+      '- 2026-12-03 cccccccccc session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05：长 id 的会话',
+    ].join('\n')
+    const rewritten = t.updateIndexLine(survivors, 'dddddddddd', '新会话的摘要（1 轮，完成）', 'session-new-0001')
+    const rewrittenEntries = t.parseIndexEntries(rewritten)
+    assert.deepEqual(
+      rewrittenEntries.map((entry) => [entry.id, entry.summary]),
+      [
+        ['ses_abc123def456', '日志已删、只剩索引的会话'],
+        ['id:1234/5678', '冒号与斜杠 id 的会话'],
+        ['session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05', '长 id 的会话'],
+        ['session-new-0001', '新会话的摘要（1 轮，完成）'],
+      ],
+      'a rewrite must keep every existing row whose id is not [0-9a-zA-Z-]',
+    )
   })
 
   await test('finalizeRecap 自己拒绝子代理会话（isRoot === false 守卫）', async () => {
@@ -2456,6 +2597,166 @@ try {
       /备用目录里的根会话问题/u,
       'a root load must rebuild the fallback index',
     )
+  })
+
+  await test('F1 索引维护失败不得把工作区记忆降级到 fallback', async () => {
+    // 索引读写会抛 EISDIR / EPERM（`index.md` 被换成目录、文件只读导致 rename 重试耗尽）。
+    // 这些错误过去会冒到 ensureRoot 的 catch，被误判成"工作区记忆目录不可写" → 整个工作区
+    // 的记忆搬去 fallback 并在进程内缓存，注入里再也看不到本工作区历史。索引维护失败只能
+    // 退化成"这次没重建"。
+    const fallbackBase = join(root, 'f1-fallback-base')
+    const f1Config = t.resolveConfig({ fallbackDir: fallbackBase })
+    const log = (id, started, ask) =>
+      [
+        '# 会话记录',
+        '',
+        `- 会话：${id}`,
+        `- 开始：${started}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 10:00',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+
+    // ── 夹具一：`index.md` 被换成目录 → 读它是 EISDIR、rename 到目录上必失败 ──
+    const dirCwd = join(root, 'f1-index-is-dir-workspace')
+    const dirMem = join(dirCwd, '.dsh-memory')
+    await mkdir(join(dirMem, 'index.md'), { recursive: true })
+    await mkdir(join(dirMem, 'sessions'), { recursive: true })
+    await writeFile(join(dirMem, 'sessions', '2026-12-01_dir00001.md'), log('session-f1-dir', '2026-12-01 09:00:00', '目录索引下的问题'), 'utf8')
+    const dirRoot = await t.ensureRoot({ cwd: dirCwd, dir: '', sessionId: 'session-f1-dir', startedAt: Date.now() }, f1Config)
+    assert.equal(dirRoot, dirMem, 'index.md being a directory must not move the memory root')
+    assert.ok(!dirRoot.startsWith(fallbackBase), `the memory root must stay inside the workspace: ${dirRoot}`)
+    assert.equal(
+      await exists(fallbackBase),
+      false,
+      'a failed index maintenance must never create (or use) the fallback root',
+    )
+
+    // ── 夹具二：`index.md` 只读 + 内容陈旧 → 原子替换（rename）在 Windows 上是 EPERM ──
+    const roCwd = join(root, 'f1-readonly-index-workspace')
+    const roMem = join(roCwd, '.dsh-memory')
+    const roIndex = join(roMem, 'index.md')
+    await mkdir(join(roMem, 'sessions'), { recursive: true })
+    await writeFile(join(roMem, 'sessions', '2026-12-02_ro000001.md'), log('session-f1-ro', '2026-12-02 09:00:00', '只读索引下的问题'), 'utf8')
+    await writeFile(roIndex, '# 会话索引\n\n- 2026-01-01 stale0001：陈旧索引行\n', 'utf8')
+    await ageIndex(roMem)
+    await chmod(roIndex, 0o444)
+    try {
+      const roRoot = await t.ensureRoot({ cwd: roCwd, dir: '', sessionId: 'session-f1-ro', startedAt: Date.now() }, f1Config)
+      assert.equal(roRoot, roMem, 'a read-only index.md must not move the memory root')
+      assert.ok(!roRoot.startsWith(fallbackBase), `the memory root must stay inside the workspace: ${roRoot}`)
+      assert.equal(await exists(fallbackBase), false, 'a read-only index must not create the fallback root either')
+    } finally {
+      await chmod(roIndex, 0o666).catch(() => {})
+    }
+
+    // ── 夹具三：`README.md` 是目录 → syncScaffoldFiles 的失败同样不许冒到 ensureRoot 的 catch ──
+    const readmeCwd = join(root, 'f1-readme-is-dir-workspace')
+    const readmeMem = join(readmeCwd, '.dsh-memory')
+    await mkdir(join(readmeMem, 'README.md'), { recursive: true })
+    const readmeRoot = await t.ensureRoot({ cwd: readmeCwd, dir: '', sessionId: 'session-f1-readme', startedAt: Date.now() }, f1Config)
+    assert.equal(readmeRoot, readmeMem, 'a README.md directory must not move the memory root')
+    assert.equal(await exists(fallbackBase), false, 'scaffold sync failure must not create the fallback root')
+  })
+
+  await test('F5 子代理落盘不重建索引，root 落盘才重建', async () => {
+    // appendTurn 的归属门控（`state.isRoot !== false`）是可观测的：删掉 index.md 后只有
+    // 子代理落盘时它必须仍然不存在；root 落盘才重建。少了这条断言，把门控改成恒真也全绿。
+    const cwd = join(root, 'index-gate-workspace')
+    const memDir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(memDir, 'sessions')
+    const indexPath = join(memDir, 'index.md')
+    const tools = new Map()
+    const listeners = new Map()
+    const agentCtx = {
+      on: () => () => {},
+      effect: (fn) => {
+        fn()
+        return () => {}
+      },
+      get: () => undefined,
+    }
+    const rootAgent = {
+      id: 'agent-f5-root',
+      session: { id: 'session-f5-root-0001', header: { cwd, createdAt: Date.now(), delegationDepth: 0 }, deriveMessages: () => [] },
+      ctx: agentCtx,
+    }
+    const subAgent = {
+      id: 'agent-f5-sub',
+      session: {
+        id: 'session-f5-sub-0001',
+        header: { cwd, createdAt: Date.now(), origin: 'subagent', delegationDepth: 1, parentSession: 'session-f5-root-0001' },
+        deriveMessages: () => [],
+      },
+      ctx: agentCtx,
+    }
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      // roots() 故意留空：apply() 启动时会立刻 install 它们，root 的装载重建会先把
+      // index.md 造出来，夹具就不再是"只有子代理落盘"了。
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({ captureSubagents: true }))
+    const playTurn = (agent, turn, text) => {
+      listeners.get('session/event')(agent.session, { type: 'turn/start', data: { turn }, time: Date.now() })
+      listeners.get('session/event')(agent.session, {
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text }] },
+      })
+      listeners.get('session/event')(agent.session, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } })
+    }
+    const drive = async (agent, turn, text) => {
+      for (let i = 0; i < 40; i += 1) {
+        playTurn(agent, turn, text)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+    }
+    const install = async (agent) => {
+      for (let i = 0; i < 200; i += 1) {
+        const status = await tools.get('memory_status').execute({}, { agent })
+        if (status.dir === memDir) return status
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      throw new Error('the install must settle')
+    }
+    // appendTurn 是 void 派发的，落盘完成时刻未必与最后一轮事件同步：只对"应该发生"的事等待，
+    // "不该发生"的（子代理落盘后索引仍不存在）保持直接断言。
+    const waitFor = async (fn) => {
+      for (let i = 0; i < 200; i += 1) {
+        if (await fn()) return true
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      return false
+    }
+    try {
+      await install(subAgent)
+      await drive(subAgent, 1, '子代理的首轮')
+      const subFiles = await readdir(sessionsDir).catch(() => [])
+      assert.equal(subFiles.length, 1, 'the subagent log must really land before we assert on index.md')
+      assert.equal(await exists(indexPath), false, 'a subagent landing must not create (or rebuild) index.md')
+
+      // root 落盘：同一个工作区的索引必须被重建出来。
+      await install(rootAgent)
+      await drive(rootAgent, 1, 'root 的首轮')
+      assert.equal(await waitFor(() => exists(indexPath)), true, 'a root landing must create index.md')
+      const indexText = await readFile(indexPath, 'utf8')
+      assert.match(indexText, /root 的首轮/u, 'the root session must be indexed')
+      assert.doesNotMatch(indexText, /子代理的首轮/u, 'the subagent log must stay out of the index')
+    } finally {
+      dispose()
+    }
   })
 
   await test('T3f 未来 mtime 的日志不会永久压制后续重建', async () => {

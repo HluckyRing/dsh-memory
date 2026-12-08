@@ -450,7 +450,16 @@ function fallbackRoot(cwd, config) {
  */
 async function reconcileIndexOnLoad(state, dir) {
   if (state.isRoot === false) return
-  await reconcileSessionIndex(dir)
+  // 索引维护失败只允许退化成"这次没重建"。ensureRoot 的 catch 是给"工作区记忆目录
+  // 不可写"用的，而索引读写会抛 EPERM/EACCES/EISDIR（rename 重试耗尽、`index.md`
+  // 被换成目录、文件只读……）。这些错误一旦冒到那层 catch，整个工作区的记忆会被搬去
+  // fallback 并缓存到进程结束：新会话的 MEMORY/PROGRESS/日志全写到别处，注入里再也
+  // 看不到本工作区历史，`.dsh-memory/index.md` 就此冻结。所以在这里自行兜住。
+  try {
+    await reconcileSessionIndex(dir)
+  } catch (error) {
+    warn(`索引重建失败（这次跳过，下次装载再试）：${error instanceof Error ? error.message : error}`)
+  }
 }
 
 /**
@@ -518,10 +527,15 @@ function isGeneratedHeaderLine(line) {
 /**
  * 迁移陈旧产物：README 与记忆文件头由插件生成，但旧版只在"文件缺失"时写，
  * 升级后永久陈旧（真实工作区里 README 还写着已废弃的 workspace-memory，
- * 且缺 index.md / TODOS.md / recaps 三行）。这里按 schema 标记做原地升级，
- * 只重写头部说明区块，正文条目一律不动。
+ * 且缺 index.md / TODOS.md / recaps 三行）。这里按 schema 标记升级。
  *
- * 两处写都是**整份重写**，因此必须与 memory_note 的追加共用同一把路径写锁，
+ * 两种写的覆盖面不一样，别混：
+ *  · `README.md` 是**整份重写**——用户写在该文件里的自定义段落会丢失（文件已带 schema
+ *    标记时不动它）；
+ *  · `MEMORY.md` / `PROGRESS.md` 只把插件自己生成的那行 `> 由 … 维护：` 里的旧插件名
+ *    换掉，正文条目一律不动。
+ *
+ * 两处写都是整份重写，因此必须与 memory_note 的追加共用同一把路径写锁，
  * 并且在锁内**重读**：锁外读到的内容可能已经被别的写入改过，
  * 拿旧内容算迁移文本再整份写回，等于把这段时间追加的行静默抹掉。
  */
@@ -597,12 +611,17 @@ function firstUserLine(text) {
   return match === null ? '' : match[1].trim()
 }
 
-/** 索引行解析：`- <date> <slug>[ <fullSessionId>]：<summary>`（完整 id 可缺省，兼容旧文件）。 */
+/**
+ * 索引行解析：`- <date> <slug>[ <fullSessionId>]：<summary>`（完整 id 可缺省，兼容旧文件）。
+ * id 组只排除空白与全角冒号（行格式的分隔符），**不假设 id 的字符集**：真实 id 里有
+ * `_` / `:` / `/`，窄字符集会让这种行解析成 0 行，而 updateIndexLine 按解析结果整份
+ * 重渲染 → 日志已删的行就此永久消失（文件名侧已用 sha1 兜住，索引侧同样不该假设形状）。
+ */
 function parseIndexEntries(text) {
   const entries = []
   for (const line of String(text ?? '').split(/\r?\n/u)) {
     if (!line.startsWith('- ')) continue
-    const match = /^- (\d{4}-\d{2}-\d{2}) (\S+?)(?: ([0-9a-zA-Z-]{8,}))?：(.*)$/u.exec(line)
+    const match = /^- (\d{4}-\d{2}-\d{2}) (\S+?)(?: ([^\s：]{8,}))?：(.*)$/u.exec(line)
     if (match === null) continue
     entries.push({
       date: match[1],
@@ -669,13 +688,15 @@ function sessionIdOf(text) {
 }
 
 /**
- * 会话日志的**头部块**：第一个 `## 第 ` 之前的部分。
- * 归属只在这一块里有意义——正文是用户/助手的原话，手改或粘贴进来的日志片段里
- * 完全可能出现一整行 `- 归属：subagent`，那不是"这个会话是子代理"的证据。
+ * 会话日志的**头部块**：第一个 `## 第 ` 轮次块之前的部分；日志还没有轮次块时再退一步，
+ * 在第一条 `- 用户：` 之前结束（正文从这里开始）。
+ * 边界必须收紧：归属只在这几行里有意义——正文是用户/助手的原话，手改或粘贴进来的
+ * 日志片段里完全可能出现一整行 `- 归属：subagent`，那不是"这个会话是子代理"的证据。
+ * 只按 `## 第 ` 切的话，**没有轮次块**的日志会把整份正文都当头部，这条证据就漏进来了。
  */
 function headerBlockOf(text) {
   const value = String(text ?? '')
-  const cut = value.search(/^## 第 /mu)
+  const cut = value.search(/^## 第 |^- 用户：/mu)
   return cut === -1 ? value : value.slice(0, cut)
 }
 
@@ -779,14 +800,17 @@ async function reconcileSessionIndex(dir) {
     // 阶段一：扫日志，建立 slug/id/开始时间/归属 的映射
     const scanned = []
     const slugToId = new Map()
-    const startedAt = new Map()
     const subagentKeys = new Set()
-    // 同一 session id 跨日落了两份文件时取**最早**的那次开始时间：索引行里保留的 date
-    // 也是较早那天，两者必须对齐，否则行里写 12-03、却按 12-04 排队。
-    const rememberStart = (key, value) => {
+    // 同一 session id 跨日落了两份文件、或插件换过 slug 算法落下两份日志时，索引行取
+    // **开始时间最早**那份的 date 与 firstUser：`- 开始：` 更早的才是第 1 轮，文件名排序
+    // 只是扫描顺序、不代表时序（`36c2af6a77`（第 10 轮）会排在 `6de9bb05`（第 1 轮）前面）。
+    // 索引行里保留的 date 也是较早那天，两者必须对齐，否则行里写 12-03、却按 12-04 排队。
+    const sessionMeta = new Map()
+    const rememberStart = (key, value, firstUser, date) => {
       if (value === '') return
-      const previous = startedAt.get(key)
-      if (previous === undefined || value < previous) startedAt.set(key, value)
+      const previous = sessionMeta.get(key)
+      if (previous !== undefined && value >= previous.start) return
+      sessionMeta.set(key, { start: value, firstUser, date })
     }
     for (const file of files) {
       const text = await readIfExists(file.path).catch(() => '')
@@ -806,8 +830,11 @@ async function reconcileSessionIndex(dir) {
         if (id !== '') subagentKeys.add(`id:${id}`)
         subagentKeys.add(`slug:${slug}`)
       } else {
-        rememberStart(`slug:${slug}`, sessionStartOf(text))
-        if (id !== '') rememberStart(`id:${id}`, sessionStartOf(text))
+        const start = sessionStartOf(text)
+        const firstUser = firstUserLine(text)
+        const date = file.name.slice(0, 10)
+        rememberStart(`slug:${slug}`, start, firstUser, date)
+        if (id !== '') rememberStart(`id:${id}`, start, firstUser, date)
       }
     }
 
@@ -833,24 +860,27 @@ async function reconcileSessionIndex(dir) {
       }
     }
 
-    // 补齐日志里有、索引里没有的会话
+    // 补齐日志里有、索引里没有的会话。日期与首问取**开始时间最早**那份日志的：
+    // scanned 里先出现的是文件名排序靠前的那份，未必是第 1 轮（见 rememberStart）。
     for (const item of scanned) {
       if (item.isSubagent) continue
       const key = item.id === '' ? `slug:${item.slug}` : `id:${item.id}`
       if (merged.has(key)) continue
+      const meta = sessionMeta.get(key)
+      const firstUser = meta?.firstUser || item.firstUser
       merged.set(key, {
-        date: item.date,
+        date: meta?.date ?? item.date,
         slug: item.slug,
         id: item.id,
-        summary: clip(collapse(item.firstUser), 80) || '（无文本）',
+        summary: clip(collapse(firstUser), 80) || '（无文本）',
       })
     }
 
     // 渲染：按开始时间升序（拿不到开始时间就用 date，字符串前缀比较天然同日靠前）。
     // 键相同返回 0，靠 Array.prototype.sort 的稳定性保持 merged 的插入顺序。
     const ordered = [...merged.values()].sort((a, b) => {
-      const ka = startedAt.get(a.id === '' ? `slug:${a.slug}` : `id:${a.id}`) || a.date
-      const kb = startedAt.get(b.id === '' ? `slug:${b.slug}` : `id:${b.id}`) || b.date
+      const ka = sessionMeta.get(a.id === '' ? `slug:${a.slug}` : `id:${a.id}`)?.start || a.date
+      const kb = sessionMeta.get(b.id === '' ? `slug:${b.slug}` : `id:${b.id}`)?.start || b.date
       return ka === kb ? 0 : ka < kb ? -1 : 1
     })
     const lines = ordered.map(renderIndexEntry)
@@ -1639,8 +1669,10 @@ export function apply(ctx, rawConfig) {
       }
       if (event.type === 'todo/write' && Array.isArray(event.data?.todos)) {
         // 待办快照只由 root 会话代表整个工作区写，避免子代理覆盖。
+        // 用 `!== false` 而不是 truthy 判断：手搓 state 缺 isRoot 字段时按 root（与本文件
+        // 其余两处门控同一口径；`if (state.isRoot)` 会把这类 state 静默当成子代理）。
         state.lastTodos = event.data.todos
-        if (state.isRoot) void writeTodoSnapshot(state)
+        if (state.isRoot !== false) void writeTodoSnapshot(state)
       }
       if (state.buffer === null || state.buffer === undefined) {
         // 中途装载：turn/start 之前的事件不补，turn/end 时统一 recoverBuffer。
