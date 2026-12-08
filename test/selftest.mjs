@@ -2540,7 +2540,18 @@ try {
     //    完整 id 才是主键。同时没有 200 条回填上限。
     assert.match(configDoc, /完整会话 id/u, 'CONFIG must document the full session id in the index line')
     assert.match(configDoc, /slug/u, 'CONFIG must document the slug field of the index line')
-    assert.doesNotMatch(configDoc, /日期 \+ 会话短 id \+/u, 'CONFIG must not reduce the index line to 短 id + summary')
+    // 两段式写法（date + 短 id，缺 slug/完整 id）必须被抓住，不管有没有加粗。
+    // 只对 `指 index.md 的那一行`做判断：整篇 grep 会撞上正文里合法的其它表述，也会被加粗/换行绕开。
+    const twoPartRow = configDoc
+      .split(/\r?\n/u)
+      .filter((line) => line.includes('`index.md`'))
+      .join('\n')
+    assert.ok(twoPartRow !== '', 'CONFIG must have a line that documents index.md')
+    assert.doesNotMatch(
+      twoPartRow,
+      /日期 \+ \*{0,2}会话短 ?id\*{0,2} \+/u,
+      'CONFIG must not reduce the index line to 短 id + summary (bold or not)',
+    )
     assert.doesNotMatch(configDoc, /最多 ?200/u, 'CONFIG must not mention a 200-session backfill cap')
 
     // ③ 用户真正会读到的那行表头说明（index.md 首部）必须声明完整行格式
@@ -2563,8 +2574,9 @@ try {
       // 判据是 size === 0，不是"没有索引行"：只有表头的索引不重建
       assert.match(text, /零字节/u, `${name} must describe the empty-index condition as zero bytes`)
       assert.match(text, /删掉 `?index\.md`?/u, `${name} must document the delete-index.md escape hatch`)
-      // 逃生口的触发时机：首次落盘 / 会话结束，而不是"下次装载"
+      // 逃生口的触发时机：root 会话的首次落盘 / 会话结束，而不是"下次装载"、也不是任意会话
       assert.match(text, /turn\/end|首次落盘/u, `${name} must state the escape hatch rebuilds on the first turn/end`)
+      assert.match(text, /下一次 root 会话/u, `${name} must scope the escape-hatch trigger to a root session`)
       assert.match(text, /第一个/u, `${name} must state that the load path only rebuilds for the workspace's first session`)
       // 生成型 README 的升级重写也要写明（否则用户手改说明后升级会莫名被覆盖）
       assert.match(text, /schema 升级时/u, `${name} must say the memory-dir README.md is rewritten on schema upgrade`)
