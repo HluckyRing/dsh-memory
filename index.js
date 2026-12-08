@@ -582,7 +582,8 @@ function sessionIndexHeader() {
   return [
     '# 会话索引',
     '',
-    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id：首条用户输入摘要）。',
+    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话 id：首条用户输入摘要）。',
+    '> 本文件由插件整份重建，手工添加的行会被丢弃（内容陈旧时删掉本文件即会重扫重建）。',
     '> 用于让新会话发现更早的历史；细节用 memory_search 检索。',
     '',
   ].join('\n')
@@ -2048,6 +2049,8 @@ export function apply(ctx, rawConfig) {
           'eventCount',
           'injectMode',
           'query',
+          'origin',
+          'delegationDepth',
         ],
         properties: {
           dir: { type: 'string' },
@@ -2064,6 +2067,9 @@ export function apply(ctx, rawConfig) {
           eventCount: { type: 'integer' },
           injectMode: { type: 'string' },
           query: { type: 'string' },
+          // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
+          origin: { type: 'string' },
+          delegationDepth: { type: 'integer' },
         },
       },
       render: (_args, value) => [
@@ -2076,6 +2082,7 @@ export function apply(ctx, rawConfig) {
             `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
             `注入上下文：${value.digestChars} 字符`,
             `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
+            `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
             `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
             '—— 注入内容 ——',
             value.digest,
@@ -2107,6 +2114,8 @@ export function apply(ctx, rawConfig) {
         eventCount: state.eventCount ?? 0,
         injectMode: config.injectMode,
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
+        origin: state.origin ?? 'unknown',
+        delegationDepth: state.delegationDepth ?? 0,
       }
     },
     presentCall: () => ({ card: 'generic', title: '查看工作区记忆', kind: 'read' }),

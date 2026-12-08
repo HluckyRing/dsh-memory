@@ -2421,6 +2421,152 @@ try {
     }
   })
 
+  await test('T4a memory_status reports session ownership', async () => {
+    // 归属判定结果（origin / delegationDepth）只写进 state 却没人读，等于排查
+    // “我这个会话为什么被当成子代理”时只能去翻日志。memory_status 是运行时唯一能
+    // 看到该判定的出口，所以它必须报出来 —— 而且两个字段要同时出现在 output.schema
+    // 的 properties 与 required 里：那张 schema 是 additionalProperties: false，
+    // 漏一处就是工具调用直接校验失败，比没有这个字段更糟。
+    const cwd = join(root, 'index-t4a-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const tools = new Map()
+    const makeAgent = (id, header) => ({
+      id: `agent-${id}`,
+      session: { id, header: { cwd, createdAt: Date.now(), ...header }, deriveMessages: () => [] },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    })
+    const subAgent = makeAgent('session-t4a-sub-0001', {
+      origin: 'subagent',
+      delegationDepth: 1,
+      parentSession: 'session-t4a-root-0001',
+    })
+    const explicitRoot = makeAgent('session-t4a-root-0001', { origin: 'root' })
+    // 真实根会话记录没有 origin / parentSession / delegationDepth —— 缺标记必须按 root 报。
+    const bareAgent = makeAgent('session-t4a-bare-0001', {})
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      // apply() 对已存在 agent 是异步 install，等它把 state 装好再调工具。
+      const statusOf = async (agent) => {
+        let status
+        for (let i = 0; i < 200; i += 1) {
+          try {
+            status = await tools.get('memory_status').execute({}, { agent })
+            if (status.dir === dir) return status
+          } catch {
+            /* 工具还没装好 state：稍等重试 */
+          }
+          await new Promise((resolve) => setTimeout(resolve, 25))
+        }
+        return status
+      }
+
+      const sub = await statusOf(subAgent)
+      assert.equal(sub?.origin, 'subagent', 'a subagent session must report origin=subagent')
+      assert.equal(sub.delegationDepth, 1, 'delegationDepth must be reported, not just stored')
+
+      const root = await statusOf(explicitRoot)
+      assert.equal(root.origin, 'root')
+      assert.equal(root.delegationDepth, 0)
+
+      const bare = await statusOf(bareAgent)
+      assert.equal(bare.origin, 'unknown', 'no explicit marker must never be guessed as subagent')
+      assert.equal(bare.delegationDepth, 0)
+
+      const schema = tools.get('memory_status').output.schema
+      for (const field of ['origin', 'delegationDepth']) {
+        assert.ok(field in schema.properties, `${field} must be declared in output.schema.properties`)
+        assert.ok(schema.required.includes(field), `${field} must be listed in output.schema.required`)
+      }
+      assert.equal(schema.additionalProperties, false)
+      assert.equal(schema.properties.origin.type, 'string')
+      assert.equal(schema.properties.delegationDepth.type, 'integer')
+      // 两个方向都锁死：返回值不能少声明，也不能多出 schema 没写的字段。
+      assert.deepEqual(
+        Object.keys(sub).sort(),
+        Object.keys(schema.properties).sort(),
+        'execute must return exactly the fields declared in output.schema',
+      )
+      for (const field of schema.required) assert.ok(field in sub, `${field} must be returned by execute`)
+
+      // 展示层也带上，否则模型读到 render 文本仍然看不到归属。
+      const rendered = tools
+        .get('memory_status')
+        .output.render({}, sub)
+        .map((part) => part.text)
+        .join('\n')
+      assert.match(rendered, /subagent/u, 'the rendered status must show the ownership')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('T4b docs do not contradict the implementation', async () => {
+    // 文档与实现漂移是本批问题的重灾区：CONFIG 里那两句（“任何情况下都不写”“取不到时
+    // 退回 agent 树”）与实际判据正好相反，用户照着排查会被带偏。这类矛盾只能靠
+    // 断言锁住，否则下一次改实现必然再飘一次。
+    const readRepo = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8')
+    const [configDoc, readmeDoc, architectureDoc, indexSource] = await Promise.all([
+      readRepo('docs/CONFIG.md'),
+      readRepo('README.md'),
+      readRepo('docs/ARCHITECTURE.md'),
+      readRepo('index.js'),
+    ])
+
+    // ① 归属：直写与重建两条路径都不写工作区级产物；拿不到标记按 root（不是“退回 agent 树”）
+    assert.doesNotMatch(configDoc, /任何情况下都不写/u, 'CONFIG must not claim an absolute never-write rule')
+    assert.doesNotMatch(configDoc, /退回 agent 树/u, 'CONFIG must not describe the removed roots() fallback')
+
+    // ② 索引行是完整会话 id，且没有 200 条回填上限
+    assert.doesNotMatch(configDoc, /会话短/u, 'CONFIG must not say 会话短 id')
+    assert.doesNotMatch(configDoc, /最多 ?200/u, 'CONFIG must not mention a 200-session backfill cap')
+
+    // ③ 用户真正会读到的那行表头说明（index.md 首部）也不能再说“短 id”
+    const headerStart = indexSource.indexOf('function sessionIndexHeader')
+    assert.ok(headerStart > 0, 'sessionIndexHeader() must exist in index.js')
+    const headerFn = indexSource.slice(headerStart, indexSource.indexOf('\n}', headerStart))
+    assert.doesNotMatch(headerFn, /会话短 ?id/u, 'sessionIndexHeader() must not say 会话短 id')
+    assert.match(headerFn, /日期 会话 id/u, 'sessionIndexHeader() must say 日期 会话 id')
+
+    // ④ 新鲜度语义 + 逃生口必须写在两份面向用户的文档里
+    for (const [name, text] of [
+      ['README.md', readmeDoc],
+      ['docs/CONFIG.md', configDoc],
+    ]) {
+      assert.match(text, /整份重建/u, `${name} must state that index.md is rebuilt wholesale`)
+      assert.match(text, /比所有会话日志/u, `${name} must document the "index is fresh → skip" rule`)
+      assert.match(text, /删掉 `?index\.md`?/u, `${name} must document the delete-index.md escape hatch`)
+      // 生成型 README 的升级重写也要写明（否则用户手改说明后升级会莫名被覆盖）
+      assert.match(text, /schema 升级时/u, `${name} must say the memory-dir README.md is rewritten on schema upgrade`)
+    }
+
+    // ⑤ 会话日志格式示例要说明这两行只出现在子代理日志里
+    assert.match(readmeDoc, /- 归属：subagent/u, 'README must document the subagent marker line')
+    assert.match(readmeDoc, /- 父会话：/u, 'README must document the parent-session line')
+
+    // ⑥ ARCHITECTURE 要写清两阶段合并 / 归属过滤 / 水位语义
+    assert.match(architectureDoc, /两阶段/u, 'ARCHITECTURE must document the two-phase merge')
+    assert.match(architectureDoc, /- 归属：subagent/u, 'ARCHITECTURE must document marker-based filtering')
+    assert.match(architectureDoc, /水位/u, 'ARCHITECTURE must document the watermark semantics')
+  })
+
   await test('digest is capped by maxInjectChars', async () => {
     const tiny = { ...config, maxInjectChars: 1000 }
     const digest = await t.buildDigest({ ...state, sessionId: 'session-gamma-7777', slug: 'gamma777' }, tiny)

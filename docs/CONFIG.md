@@ -25,7 +25,7 @@
 | `dirName` | string | `.dsh-memory` | 工作区内相对路径（可含子目录） | 记忆目录名，相对工作区根。绝对路径、盘符或含 `..` 的逃逸写法会被忽略并回退默认值。一般不需要改 |
 | `capture` | boolean | `true` | — | 是否逐轮自动记录。关掉后只剩工具与注入 |
 | `inject` | boolean | `true` | — | 是否把记忆注入会话上下文。关掉后只写不读 |
-| `captureSubagents` | boolean | `false` | — | 是否记录**子代理**会话的逐轮日志。子代理会话只写自己的 `sessions/*.md`，任何情况下都不写 `index.md` / `recaps/` / `TODOS.md`（工作区级产物由 root 会话独占）。判定依据是会话记录的 `origin`/`parentSession`/`delegationDepth`，取不到时退回 agent 树。 |
+| `captureSubagents` | boolean | `false` | — | 是否记录**子代理**会话的逐轮日志。子代理会话只写自己的 `sessions/*.md`：直写路径（逐轮记录 / 会话摘要 / 待办快照）与重建路径**都不会**写入 `index.md` / `recaps/` / `TODOS.md`（重建时按日志头部的 `- 归属：subagent` 标记跳过该文件，并清掉索引里已有的旧行），这三类工作区级产物由 root 会话独占。判定只认会话记录里自带的 `origin` / `parentSession` / `delegationDepth`；拿不到显式标记时一律按 root（失败方向故意不对称：宁可多记噪音，不静默丢根会话）。 |
 | `injectSubagents` | boolean | `false` | — | 是否也向子代理会话注入记忆上下文（默认关，省 token；子代理默认也不记录） |
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
@@ -112,16 +112,23 @@
 | --- | --- | --- |
 | `MEMORY.md` | 长期事实 / 决定 / 偏好 | `memory_note`（`kind` = note/fact/decision/preference）或人手改 |
 | `PROGRESS.md` | 任务进度 / 错误 / 待办 | `memory_note`（`kind` = progress/error/todo）或人手改 |
-| `index.md` | 会话索引（日期 + 会话短 id + 首条用户输入摘要） | 插件自动维护；老工作区首次加载时自动回填（最多 200 个旧会话） |
+| `index.md` | 会话索引（日期 + **完整**会话 id + 首条用户输入摘要）。**整份由插件重建**：以完整会话 id 为键、按会话开始时间升序重写，手工加进去的行会被丢弃 | 插件自动维护（装载 / 首轮落盘 / 会话结束时按需重建；没有条数上限，也不再只回填 200 个旧会话） |
 | `TODOS.md` | 最近一次 `todo_write` 的待办快照 | 插件自动（仅 root 会话写入；每次 todo 更新覆盖） |
 | `recaps/<日期>_<会话>.md` | 会话结束时的确定性摘要（轮数 / 首末问 / 最后结论 / 状态 / 错误） | 插件自动（`agent/disposed` 时写入，下一次会话注入“上次会话摘要”） |
 | `sessions/<日期>_<会话id>.md` | 每轮记录 | 插件自动 |
-| `README.md` | 目录说明 | 首次自动创建 |
+| `README.md` | 目录说明 | 插件生成：首次自动创建，schema 升级时**整份重写**该文件（升级会覆盖你对这段说明的修改） |
 | `.gitignore` | 内容为 `*` | 首次自动创建，保证数据不进 git |
 
 `memory_note` 单条文本上限为 2000 字符，超出会截断并在工具返回值里标记 `truncated: true`，避免一条超长 note 长期占满注入预算。fallback 目录同样会写 `.gitignore`（内容 `*`）与 `README.md`；工具与检索结果里的路径在工作区内是相对路径（`.dsh-memory/...`），在 fallback 目录下则返回绝对路径。
 
 只有 Markdown 正文（去掉 `#` 标题行与 `>` 说明行后仍非空）才会被注入；空的骨架模板不会占上下文。
+
+### `index.md` 的新鲜度语义与逃生口
+
+- **整份重建**：`index.md` 每次都由插件按 `sessions/*.md` **整份重写**（原子替换），你手工加的行、改的顺序、调的格式都会在下次重建时丢失。想留自定义笔记请写 `MEMORY.md` / `PROGRESS.md`——那两份以追加为主，不会被整份重建。
+- **重建有"是否需要"判据**：判据只看 `stat` / `readdir`，不读任何文件内容 —— 索引不存在、内容为空，或 `sessions/` 里存在比索引 mtime 更新的日志时才重建；**索引比所有会话日志都新时不重建**，省掉一次全量扫描（这是子代理反复装载也不会白扫的原因之一）。
+- **索引 mtime 是水位**：`index.md` 的 mtime 不是"最后写盘时刻"，而是"上一次扫到的最晚日志时间"（并 clamp 到墙钟）。所以同一会话后续轮次只追加日志、索引内容不变时，判据不会恒为真。
+- **逃生口（唯一需要记住的一条）**：若索引内容陈旧 —— 例如手工删过日志、或从备份恢复了更旧的日志 —— **删掉 `index.md` 即可**，下次装载（`agent/created`）或下一次会话结束时会按现有 `sessions/*.md` 重建它。删掉不会丢任何会话记录，日志本体在 `sessions/` 里。
 
 ## 隐私相关
 

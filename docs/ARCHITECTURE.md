@@ -91,8 +91,12 @@ ctx.tools.register({
 ### 会话归属与索引重建
 
 - **归属只认显式标记**：判定 root / subagent 只看会话记录里自带的 `origin`、`parentSession`、`delegationDepth`；`ctx.agents.roots()` 仅用于**正向确认** root。拿不到任何标记时一律按 root 处理 —— 失败方向故意不对称：把 root 误判成 subagent 会让该会话静默停止记录，比多记一份噪音严重得多。
-- **工作区级产物由 root 独占**：`index.md`、`recaps/`、`TODOS.md` 只允许 root 会话写；subagent 会话照常写自己的 `sessions/*.md`，但不碰这三类工作区级文件。
-- **`index.md` 幂等重建**：`reconcileSessionIndex()` 以**完整会话 id** 为键，扫描 `sessions/*.md` 后按**会话开始时间升序**重写整份索引（同一会话跨日多份日志只留一行，不重复、不漂移）；写入走按路径排队的串行锁，并发调用不会丢行或乱序。
+- **工作区级产物由 root 独占**：`index.md`、`recaps/`、`TODOS.md` 只允许 root 会话写；subagent 会话照常写自己的 `sessions/*.md`，但不碰这三类工作区级文件。直写路径与重建路径共用同一个判据（`state.isRoot === false` 一律跳过）。
+- **两阶段合并**（`reconcileSessionIndex()`）：①先扫 `sessions/*.md`，建出 `slug → {完整会话 id, 开始时间, 是否子代理, 首问}` 的映射；②再按**完整会话 id 单一主键**归并既有 `index.md` 的每一行 —— 老格式（无 id）的行用 slug 反查补齐 id，同一会话两份不同 slug 的日志并成一行，最后按会话开始时间升序渲染、整份原子写回。slug 只当**别名**，绝不当第二主键（否则插件换过 slug 算法后，同一会话会永久留两行）。
+- **归属标记参与重建**：会话日志头部带 `- 归属：subagent`（紧跟 `- 父会话：<父会话 id>`，仅子代理日志才有）时，重建跳过该文件，并把索引里它残留的旧行清掉（按 id 与 slug 双份匹配，无 id 的老行也能清）。标记判定是**行锚定**的：正文里用户引用 / 助手复述这句话只是子串，不会被当成归属证据。
+- **水位语义**：`index.md` 的 mtime 不是"最后写盘时刻"，而是**已扫到的最晚日志 mtime（clamp 到墙钟 `Date.now() + 1`）**。重建判据只看 `stat`/`readdir`：索引不存在、为空、或存在比水位更新的日志才重建，**索引比所有日志新时直接跳过**（省掉全量扫描，子代理反复装载也不会白扫）。水位不能推到 `now`：①同一会话后续轮次只追加日志、索引内容不变时，判据会恒为真；②扫描开始之后、写盘之前落盘的新日志会被一个更新的水位压在下面，永久漏索引。clamp 让"日志 mtime 超前墙钟"（时钟回拨 / 快照恢复 / 共享盘偏差）只退化成多扫几次，而不是漏行。
+- **重建判据是廉价的**：`indexNeedsRebuild()` 只做 `stat` + `readdir`，不读任何文件内容；重建本身是 O(所有日志)，所以判据必须能在装载路径上每会话都跑。
+- **写入串行化 + 原子替换**：`index.md` 的读-改-写走按路径排队的串行锁（`withIndexLock` → `withPathLock`），落盘走临时文件 + rename 的原子写；并发调用不会丢行、乱序，读者也看不到写了一半的文件。
 
 ## 状态与生命周期
 
@@ -115,7 +119,8 @@ ctx.tools.register({
 | `applyEvent()` / `recoverBuffer()` | 事件 → 缓冲 → 轮次块 |
 | `buildTurnEntry()` | 一轮缓冲 → Markdown 块 |
 | `appendTurn()` | 轮次落盘（内存 `Set` 去重）+ 首轮触发一次索引重建（仅 root） |
-| `reconcileSessionIndex()` | 幂等重建 `index.md`：扫 `sessions/*.md`，以完整会话 id 为键、按会话开始时间升序重写（串行锁保护） |
+| `indexNeedsRebuild()` | 廉价的"是否需要重建"判据：索引缺失 / 为空 / 存在比水位更新的日志 |
+| `reconcileSessionIndex()` | 两阶段幂等重建 `index.md`：扫 `sessions/*.md`（按 `- 归属：subagent` 过滤子代理并清旧行），以完整会话 id 为键、按会话开始时间升序整份重写（串行锁 + 原子写 + 水位 stamp） |
 | `updateRecap()` / `finalizeRecap()` | 会话结束写 `recaps/<日期>_<会话>.md`，并把索引行升级成“首问 → 末问（N 轮，状态）” |
 | `writeTodoSnapshot()` | 收到 `todo/write` 时覆盖写 `TODOS.md`（仅 root 会话） |
 | `listArchiveFiles()` | 读取 `archiveDirs` 里按 mtime 最新的 Markdown（注入“最近归档”+ 供 `memory_search`） |
@@ -138,7 +143,7 @@ npm run check     # 语法 + 全量密钥扫描 + 自检
 - 不做语义检索：`memory_search` 是大小写不敏感的子串匹配。
 - 不做跨工作区聚合：记忆严格跟着 `cwd` 走；工作区不可写时才回落到全局目录。
 - 注入的是「历史摘要」而不是完整对话：单条文本与每会话块都截断，细节靠 `memory_search` 检索原始 `sessions/*.md`。
-- 会话索引只回填最近 200 个旧会话；更早的文件仍在 `sessions/` 里，可用 `memory_search` 检索。
+- 会话索引不设条数上限：`sessions/*.md` 里除子代理日志外的会话全部并入；代价是每次重建 O(日志数)，由"是否需要重建"的水位判据摊薄（索引比所有日志新时不扫）。索引内容陈旧（手工删过日志 / 从备份恢复旧日志）时，删掉 `index.md` 即会在下次装载时重建。
 - 归档目录只扫描 `archiveDirs` 的**一层** `.md` 文件（不递归）；只注入文件名/标题，不复制内容。
 - 会话摘要只在 `agent/disposed` 正常触发时写入；进程被强杀会丢当次摘要，下次会话只能靠索引与历史轮次。
 - 待办快照只由 root 会话写，子代理的 todo 不覆盖工作区 `TODOS.md`；无 todo 事件时不会创建该文件。
