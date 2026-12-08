@@ -77,3 +77,6 @@ yarn-error.log*
 # 插件不写这些东西；如果不小心手改了，先自查再提交。
 # 例：C:\Users\<你的用户名>\...
 # 提交前一定先跑：node .githooks/check-secrets.mjs
+
+# subagent-driven-development 的 ledger/报告目录（本机过程产物，不入库）
+.superpowers/
