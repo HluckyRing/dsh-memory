@@ -565,7 +565,7 @@ function scaffoldReadme(config) {
     '| --- | --- |',
     '| `MEMORY.md` | 长期事实、决定、偏好（agent 通过 `memory_note` 主动写入） |',
     '| `PROGRESS.md` | 任务进度与错误（agent 通过 `memory_note` 主动写入） |',
-    '| `index.md` | 会话索引（日期 + 会话 id（完整）+ 首条用户输入摘要；同一会话跨日多份日志只保留一行、按会话开始时间排序） |',
+    '| `index.md` | 会话索引（日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识；同一会话跨日多份日志只保留一行、按会话开始时间排序） |',
     '| `TODOS.md` | 最近一次 `todo_write` 的待办快照（自动维护） |',
     '| `recaps/*.md` | 每次会话结束时的确定性摘要（自动维护） |',
     '| `sessions/*.md` | 每个会话每轮自动记录的关键信息（用户要点、助手结论、工具、错误、todo 进度） |',
@@ -582,9 +582,10 @@ function sessionIndexHeader() {
   return [
     '# 会话索引',
     '',
-    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话 id：首条用户输入摘要）。',
-    '> 本文件由插件整份重建，手工添加的行会被丢弃（内容陈旧时删掉本文件即会重扫重建）。',
+    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id（slug） 完整会话 id：首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识）。',
+    '> 本文件由插件整份重建，手工添加的行会被丢弃（删掉本文件后，下一次会话首次落盘或会话结束时会重扫重建）。',
     '> 用于让新会话发现更早的历史；细节用 memory_search 检索。',
+    '',
     '',
   ].join('\n')
 }
@@ -612,6 +613,7 @@ function parseIndexEntries(text) {
   return entries
 }
 
+/** 索引行渲染：`- <日期> <会话短 id（slug）>[ <完整会话 id>]：<摘要>`（完整 id 才是主键）。 */
 function renderIndexEntry(entry) {
   const id = entry.id === '' ? '' : ` ${entry.id}`
   return `- ${entry.date} ${entry.slug}${id}：${entry.summary}`

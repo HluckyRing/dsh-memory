@@ -2533,26 +2533,39 @@ try {
     // ① 归属：直写与重建两条路径都不写工作区级产物；拿不到标记按 root（不是“退回 agent 树”）
     assert.doesNotMatch(configDoc, /任何情况下都不写/u, 'CONFIG must not claim an absolute never-write rule')
     assert.doesNotMatch(configDoc, /退回 agent 树/u, 'CONFIG must not describe the removed roots() fallback')
+    // 子代理 install() 同样走 ensureRoot()，全新工作区的骨架仍可能由它创建 —— 文档不能写成"子代理只写 sessions"
+    assert.match(configDoc, /骨架仍可能由首次装载创建/u, 'CONFIG must admit the scaffold can be created on first load')
 
-    // ② 索引行是完整会话 id，且没有 200 条回填上限
-    assert.doesNotMatch(configDoc, /会话短/u, 'CONFIG must not say 会话短 id')
+    // ② 索引行格式：日期 + 会话短 id（slug）+ 完整会话 id —— 少写 slug 就会让照文档写的解析器少解析一个字段；
+    //    完整 id 才是主键。同时没有 200 条回填上限。
+    assert.match(configDoc, /完整会话 id/u, 'CONFIG must document the full session id in the index line')
+    assert.match(configDoc, /slug/u, 'CONFIG must document the slug field of the index line')
+    assert.doesNotMatch(configDoc, /日期 \+ 会话短 id \+/u, 'CONFIG must not reduce the index line to 短 id + summary')
     assert.doesNotMatch(configDoc, /最多 ?200/u, 'CONFIG must not mention a 200-session backfill cap')
 
-    // ③ 用户真正会读到的那行表头说明（index.md 首部）也不能再说“短 id”
+    // ③ 用户真正会读到的那行表头说明（index.md 首部）必须声明完整行格式
     const headerStart = indexSource.indexOf('function sessionIndexHeader')
     assert.ok(headerStart > 0, 'sessionIndexHeader() must exist in index.js')
     const headerFn = indexSource.slice(headerStart, indexSource.indexOf('\n}', headerStart))
-    assert.doesNotMatch(headerFn, /会话短 ?id/u, 'sessionIndexHeader() must not say 会话短 id')
-    assert.match(headerFn, /日期 会话 id/u, 'sessionIndexHeader() must say 日期 会话 id')
+    assert.match(headerFn, /会话短 id（slug）/u, 'sessionIndexHeader() must name the slug field')
+    assert.match(headerFn, /完整会话 id/u, 'sessionIndexHeader() must name the full session id')
+    assert.doesNotMatch(headerFn, /每行一个会话（日期 会话短 id：/u, 'sessionIndexHeader() must not reduce the line to 短 id')
+    // 表头与第一条索引行之间要有空行：函数末尾必须是两个空串元素
+    assert.match(headerFn, /\n\s*'',\n\s*'',\n\s*\]/u, 'sessionIndexHeader() must end with a blank line before entries')
 
-    // ④ 新鲜度语义 + 逃生口必须写在两份面向用户的文档里
+    // ④ 新鲜度语义 + 逃生口必须写在两份面向用户的文档里，且重建**时机**要符合实现
     for (const [name, text] of [
       ['README.md', readmeDoc],
       ['docs/CONFIG.md', configDoc],
     ]) {
       assert.match(text, /整份重建/u, `${name} must state that index.md is rebuilt wholesale`)
       assert.match(text, /比所有会话日志/u, `${name} must document the "index is fresh → skip" rule`)
+      // 判据是 size === 0，不是"没有索引行"：只有表头的索引不重建
+      assert.match(text, /零字节/u, `${name} must describe the empty-index condition as zero bytes`)
       assert.match(text, /删掉 `?index\.md`?/u, `${name} must document the delete-index.md escape hatch`)
+      // 逃生口的触发时机：首次落盘 / 会话结束，而不是"下次装载"
+      assert.match(text, /turn\/end|首次落盘/u, `${name} must state the escape hatch rebuilds on the first turn/end`)
+      assert.match(text, /第一个/u, `${name} must state that the load path only rebuilds for the workspace's first session`)
       // 生成型 README 的升级重写也要写明（否则用户手改说明后升级会莫名被覆盖）
       assert.match(text, /schema 升级时/u, `${name} must say the memory-dir README.md is rewritten on schema upgrade`)
     }
@@ -2561,10 +2574,15 @@ try {
     assert.match(readmeDoc, /- 归属：subagent/u, 'README must document the subagent marker line')
     assert.match(readmeDoc, /- 父会话：/u, 'README must document the parent-session line')
 
-    // ⑥ ARCHITECTURE 要写清两阶段合并 / 归属过滤 / 水位语义
+    // ⑥ memory_status 的新输出（归属判定）要写进 README 的工具表
+    assert.match(readmeDoc, /delegationDepth/u, 'README must document the new memory_status fields')
+
+    // ⑦ ARCHITECTURE 要写清两阶段合并 / 归属过滤 / 水位语义 / 三个重建触发点
     assert.match(architectureDoc, /两阶段/u, 'ARCHITECTURE must document the two-phase merge')
     assert.match(architectureDoc, /- 归属：subagent/u, 'ARCHITECTURE must document marker-based filtering')
     assert.match(architectureDoc, /水位/u, 'ARCHITECTURE must document the watermark semantics')
+    assert.match(architectureDoc, /零字节/u, 'ARCHITECTURE must describe the empty-index condition as zero bytes')
+    assert.match(architectureDoc, /memoryRootCache/u, 'ARCHITECTURE must name the per-process root cache behind the load-path trigger')
   })
 
   await test('digest is capped by maxInjectChars', async () => {
