@@ -36,6 +36,8 @@ const SCHEMA_VERSION = 2
 const SCHEMA_MARKER = `<!-- dsh-memory:schema ${SCHEMA_VERSION} -->`
 /** 单条 memory_note 文本上限：超过就截断并标记，避免一条大 note 挤掉其他记忆 */
 const NOTE_TEXT_LIMIT = 2000
+/** 会话日志里的归属标记：只有明确带这行才判定为子代理，绝不靠内容猜测。 */
+const SUBAGENT_MARKER = '- 归属：subagent'
 
 const DEFAULTS = {
   /** 工作区内存目录名（相对工作区根） */
@@ -537,6 +539,24 @@ function renderIndexEntry(entry) {
   return `- ${entry.date} ${entry.slug}${id}：${entry.summary}`
 }
 
+/** 摘要"信息量"排序：带 recap 升级的（`（N 轮，状态）`）优先，其次更长的那条。 */
+function preferSummary(candidate, current) {
+  if (current === undefined || current === '') return true
+  const upgraded = /（\d+ 轮，/u
+  if (upgraded.test(candidate) !== upgraded.test(current)) return upgraded.test(candidate)
+  return String(candidate).length > String(current).length
+}
+
+/** 两条摘要里信息量更大的那条（不修改入参）。 */
+function pickSummary(candidate, current) {
+  return preferSummary(candidate, current) ? candidate : current
+}
+
+/** 同一会话合并多行时保留较早的日期：`YYYY-MM-DD` 直接字符串比较即可。 */
+function earlierDate(a, b) {
+  return String(a) <= String(b) ? a : b
+}
+
 /**
  * 索引写入串行锁：appendIndexLine（首轮）与 finalizeRecap（会话结束）过去各自
  * 读-改-写 index.md，交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因。
@@ -569,90 +589,97 @@ function sessionStartOf(text) {
 }
 
 /**
- * 索引重建：以完整会话 id 为键，把 sessions/ 里所有日志合并进 index.md。
- * 幂等——同样的输入跑一次和跑十次结果相同；老格式行（无完整 id）按 slug 匹配升级。
- * 这替代了旧的两条路径：ensureSessionIndexFile（只在文件缺失时回填一次）与
- * appendIndexLine（只追加不校验）。
+ * 索引重建：以**完整会话 id** 为唯一主键，把 sessions/ 里所有日志合并进 index.md。
+ *
+ * 两阶段：①先扫全部日志，得到 slug → {id, start, isSubagent, firstUser}；
+ * ②再按 id 归并既有行（老格式无 id 的行用 slug 反查 id 补齐），最后按开始时间升序渲染。
+ *
+ * 三个已知坑（都被真实数据踩过）：
+ *  - 子代理日志也曾被扫进索引 → 有 SUBAGENT_MARKER 的文件跳过，并清掉它已在索引里的行；
+ *  - 插件换过 slug 算法，同一会话会有两份不同 slug 的日志 → 只按 id 归并，slug 只作别名；
+ *  - 老格式行没有 id → 用 slug→id 映射就地补齐，而不是留在文件里当第二行。
  */
-async function reconcileSessionIndex(dir, sessionFiles) {
+async function reconcileSessionIndex(dir) {
   const indexPath = join(dir, INDEX_FILE)
   return withIndexLock(indexPath, async () => {
     const previousText = await readIfExists(indexPath)
-    const existing = parseIndexEntries(previousText)
-    // 去重时保留**首次出现的那个对象引用**：下面的文件回填会原地升级它的 id，
-    // 输出顺序必须看到升级后的对象，否则升级结果会丢（老行永远补不上完整 id）。
-    const byKey = new Map()
-    const order = []
-    for (const entry of existing) {
-      const key = entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`
-      if (byKey.has(key)) continue
-      const kept = { ...entry }
-      byKey.set(key, kept)
-      order.push(kept)
-    }
     // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
     // 多个文件顺序不稳定，会让索引行顺序和测试断言都变成抽奖。
-    const files = (sessionFiles ?? (await listSessionFiles(join(dir, 'sessions'))))
+    const files = (await listSessionFiles(join(dir, 'sessions')))
       .slice()
       .sort((a, b) => a.name.localeCompare(b.name))
-    const appended = []
-    // 索引顺序的契约是「按会话开始时间升序」，注入侧取尾部即最新。所以扫描时顺手记下
-    // 每份日志头部的开始时间（完整 id 为主键，slug 兜底）：文件名的日期是归档日，
-    // 不等于会话真正开始的时间，光靠文件名排不出正确的时序。
-    const starts = new Map()
+
+    // 阶段一：扫日志，建立 slug/id/开始时间/归属 的映射
+    const scanned = []
+    const slugToId = new Map()
+    const startedAt = new Map()
+    const subagentKeys = new Set()
+    // 同一 session id 跨日落了两份文件时取**最早**的那次开始时间：索引行里保留的 date
+    // 也是较早那天，两者必须对齐，否则行里写 12-03、却按 12-04 排队。
     const rememberStart = (key, value) => {
       if (value === '') return
-      const previous = starts.get(key)
-      // 同一 session id 跨日落了两份文件时取最早的那次，和索引行里保留的 date 对齐。
-      if (previous === undefined || value < previous) starts.set(key, value)
+      const previous = startedAt.get(key)
+      if (previous === undefined || value < previous) startedAt.set(key, value)
     }
     for (const file of files) {
-      const text = await readIfExists(file.path)
+      const text = await readIfExists(file.path).catch(() => '')
       if (text.trim() === '') continue
       const id = sessionIdOf(text)
       const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
-      const started = sessionStartOf(text)
-      if (started !== '') {
-        if (id !== '') rememberStart(`id:${id}`, started)
-        rememberStart(`slug:${slug}`, started)
+      const isSubagent = text.includes(SUBAGENT_MARKER)
+      scanned.push({ id, slug, isSubagent, firstUser: firstUserLine(text), date: file.name.slice(0, 10) })
+      if (id !== '') slugToId.set(slug, id)
+      if (isSubagent) {
+        // 子代理行一律不进索引：按 id 与 slug 双份记账，老格式（无 id）的行也能被清掉。
+        if (id !== '') subagentKeys.add(`id:${id}`)
+        subagentKeys.add(`slug:${slug}`)
+      } else {
+        rememberStart(`slug:${slug}`, sessionStartOf(text))
+        if (id !== '') rememberStart(`id:${id}`, sessionStartOf(text))
       }
-      const byId = id === '' ? undefined : byKey.get(`id:${id}`)
-      const bySlug = byKey.get(`slug:${slug}`)
-      const hit = byId ?? bySlug
-      if (hit !== undefined) {
-        // 老行没有完整 id：补上，摘要保留（手写摘要比自动摘要更值钱）
-        if (hit.id === '' && id !== '') {
-          byKey.delete(`slug:${slug}`)
-          hit.id = id
-          byKey.set(`id:${id}`, hit)
-        }
-        continue
-      }
-      const entry = {
-        date: file.name.slice(0, 10),
-        slug,
-        id,
-        summary: clip(collapse(firstUserLine(text)), 80) || '（无文本）',
-      }
-      byKey.set(id === '' ? `slug:${slug}` : `id:${id}`, entry)
-      appended.push(entry)
     }
-    // 拿不到开始时间的老索引行（没有对应日志文件）退回自己的 date，相当于当天 00:00:00：
-    // `YYYY-MM-DD` 是 `YYYY-MM-DD HH:mm:ss` 的前缀，字符串比较天然排在同日带时刻之前。
-    const startKey = (entry) => starts.get(`id:${entry.id}`) ?? starts.get(`slug:${entry.slug}`) ?? entry.date
-    // 稳定升序：同键保持原有相对顺序（已有行在前、回填行在后），不靠 V8 的稳定性保证。
-    const ordered = [...order, ...appended]
-      .map((entry, index) => ({ entry, index, key: startKey(entry) }))
-      .sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1))
-      .map((item) => item.entry)
-    const lines = []
-    const seen = new Set()
-    for (const entry of ordered) {
-      const key = entry.id === '' ? `slug:${entry.slug}` : `id:${entry.id}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      lines.push(renderIndexEntry(entry))
+
+    // 阶段二：把既有行按 id 归并（无 id 的用 slug 反查）
+    const merged = new Map()
+    for (const entry of parseIndexEntries(previousText)) {
+      const resolvedId = entry.id !== '' ? entry.id : (slugToId.get(entry.slug) ?? '')
+      if (resolvedId !== '' && subagentKeys.has(`id:${resolvedId}`)) continue
+      if (resolvedId === '' && subagentKeys.has(`slug:${entry.slug}`)) continue
+      const key = resolvedId === '' ? `slug:${entry.slug}` : `id:${resolvedId}`
+      const existing = merged.get(key)
+      // 同一会话多行时保留"信息更全"的那条：带 recap 升级摘要的（含「N 轮，」）优先，
+      // 否则保留手写摘要（更长的那条）。
+      if (existing === undefined || preferSummary(entry.summary, existing.summary)) {
+        merged.set(key, {
+          date: existing === undefined ? entry.date : earlierDate(existing.date, entry.date),
+          slug: entry.slug,
+          id: resolvedId,
+          summary: existing === undefined ? entry.summary : pickSummary(entry.summary, existing.summary),
+        })
+      }
     }
+
+    // 补齐日志里有、索引里没有的会话
+    for (const item of scanned) {
+      if (item.isSubagent) continue
+      const key = item.id === '' ? `slug:${item.slug}` : `id:${item.id}`
+      if (merged.has(key)) continue
+      merged.set(key, {
+        date: item.date,
+        slug: item.slug,
+        id: item.id,
+        summary: clip(collapse(item.firstUser), 80) || '（无文本）',
+      })
+    }
+
+    // 渲染：按开始时间升序（拿不到开始时间就用 date，字符串前缀比较天然同日靠前）。
+    // 键相同返回 0，靠 Array.prototype.sort 的稳定性保持 merged 的插入顺序。
+    const ordered = [...merged.values()].sort((a, b) => {
+      const ka = startedAt.get(a.id === '' ? `slug:${a.slug}` : `id:${a.id}`) || a.date
+      const kb = startedAt.get(b.id === '' ? `slug:${b.slug}` : `id:${b.id}`) || b.date
+      return ka === kb ? 0 : ka < kb ? -1 : 1
+    })
+    const lines = ordered.map(renderIndexEntry)
     const next = `${sessionIndexHeader()}${lines.length > 0 ? `${lines.join('\n')}\n` : ''}`
     if (next !== previousText) await writeFile(indexPath, next, 'utf8')
     return next
@@ -1279,16 +1306,21 @@ function buildTurnEntry(buffer, config) {
 }
 
 function sessionHeader(state) {
-  return [
+  const lines = [
     `# 会话记录 · ${dayStamp(new Date(state.startedAt))}`,
     '',
     `- 工作区：${state.cwd}`,
     `- 会话：${state.sessionId}`,
     `- 开始：${stamp(new Date(state.startedAt))}`,
-    '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
-    '',
-    '',
-  ].join('\n')
+  ]
+  // 归属标记：索引重建靠它把子代理日志排除在外（见 SUBAGENT_MARKER），所以只有能
+  // 明确判定为子代理（isRoot === false）时才写。缺失标记的旧日志按 root 处理。
+  if (state.isRoot === false) {
+    lines.push(SUBAGENT_MARKER)
+    if (state.parentSession !== '') lines.push(`- 父会话：${state.parentSession}`)
+  }
+  lines.push('- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。', '', '')
+  return lines.join('\n')
 }
 
 /** 从已有会话文件恢复「已写轮次」：本次运行只需读一次文件，之后走内存 Set。 */
@@ -1466,6 +1498,7 @@ export function apply(ctx, rawConfig) {
         isRoot,
         origin: originInfo.origin,
         delegationDepth: originInfo.delegationDepth,
+        parentSession: str(session?.parentSession, str(session?.header?.parentSession, '')),
         capture: config.capture && (isRoot || config.captureSubagents),
         digest: '',
         buffer: null,
@@ -1989,5 +2022,6 @@ export const __test = {
   updateIndexLine,
   parseIndexEntries,
   reconcileSessionIndex,
+  sessionHeader,
   NOTE_TEXT_LIMIT,
 }

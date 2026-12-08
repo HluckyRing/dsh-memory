@@ -961,6 +961,212 @@ try {
     assert.equal(entries[0].date, '2026-12-03', 'the earliest day of the session is kept')
   })
 
+  await test('T1a 子代理日志永不进入索引，且既有行会被清掉', async () => {
+    const cwd = join(root, 'index-t1a-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    // 根会话日志：没有归属标记
+    await writeFile(
+      join(sessionsDir, '2026-11-09_root000001.md'),
+      [
+        '# 会话记录 · 2026-11-09',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-root-0a1b2c3d',
+        '- 开始：2026-11-09 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-09 09:01:00',
+        '- 用户：根会话的唯一问题',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // 子代理日志：明确带归属标记（只在 captureSubagents:true 时才会存在）
+    await writeFile(
+      join(sessionsDir, '2026-11-09_sub0000001.md'),
+      [
+        '# 会话记录 · 2026-11-09',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-sub-9f8e7d6c',
+        '- 开始：2026-11-09 09:05:00',
+        '- 归属：subagent',
+        '- 父会话：session-root-0a1b2c3d',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-09 09:06:00',
+        '- 用户：子代理的简报文本',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // 索引里已经躺着一条该子代理的旧行：重建必须把它清掉，而不是幂等地留着。
+    await writeFile(
+      join(dir, 'index.md'),
+      [
+        '# 会话索引',
+        '',
+        '- 2026-11-09 sub0000001 session-sub-9f8e7d6c：子代理的简报文本',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const text = await readFile(join(dir, 'index.md'), 'utf8')
+    const entries = t.parseIndexEntries(text)
+    assert.equal(entries.length, 1, '只有根会话该留在索引里')
+    assert.ok(
+      !entries.some((entry) => entry.id === 'session-sub-9f8e7d6c'),
+      'subagent session id must never own an index line',
+    )
+    assert.doesNotMatch(text, /子代理的简报文本/u, 'subagent first ask must not leak into the index')
+    assert.match(text, /根会话的唯一问题/u, 'root session must stay indexed')
+    assert.match(text, /session-root-0a1b2c3d/u)
+  })
+
+  await test('T1b 同一会话的别名行合并成一行', async () => {
+    const cwd = join(root, 'index-t1b-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    // 插件换过 slug 算法：同一会话落了两份日志，slug 不同、开始时间也不同。
+    const id = 'session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05'
+    await writeFile(
+      join(sessionsDir, '2026-11-08_6de9bb05.md'),
+      [
+        '# 会话记录 · 2026-11-08',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        '- 开始：2026-11-08 19:43:03',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-08 19:43:47',
+        '- 用户：别名会话的第一段',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(sessionsDir, '2026-11-08_36c2af6a77.md'),
+      [
+        '# 会话记录 · 2026-11-08',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        '- 开始：2026-11-10 20:15:29',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 10 轮 · 2026-11-10 20:15:29',
+        '- 用户：别名会话的第二段',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // 老格式行（无完整 id）+ 新格式行（有完整 id），日期与摘要都不同。
+    await writeFile(
+      join(dir, 'index.md'),
+      [
+        '# 会话索引',
+        '',
+        '- 2026-11-07 6de9bb05：手动摘要',
+        `- 2026-11-08 36c2af6a77 ${id}：别名会话的第一段 → 别名会话的第二段（2 轮，完成）`,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1, 'alias rows of one session must merge into exactly one line')
+    assert.equal(entries[0].id, id, 'the merged line must carry the full session id')
+    assert.equal(entries[0].date, '2026-11-07', 'the merged line keeps the earlier date')
+    // 信息量更大的摘要胜出：带 recap 升级标记（`（N 轮，…）`）的那条压过更短的手写摘要。
+    assert.match(entries[0].summary, /（2 轮，完成）/u, `summary must be the richer one: ${entries[0].summary}`)
+  })
+
+  await test('T1c 重建对真实形状幂等', async () => {
+    // 复刻仓库自身 .dsh-memory 的形状：同一会话 id 两份不同 slug 的日志 + 一条无 id 的老行。
+    const cwd = join(root, 'index-t1c-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const id = 'session-55d1d06f-7e3d-4214-8a00-bbc66de9bb05'
+    const header = (started) => [
+      '# 会话记录 · 2026-11-08',
+      '',
+      '- 工作区：D:\\vibe-coding\\plugin\\dsh-memory',
+      `- 会话：${id}`,
+      `- 开始：${started}`,
+      '- 说明：dsh-memory 每轮自动记录关键信息。',
+      '',
+    ]
+    await writeFile(
+      join(sessionsDir, '2026-11-08_6de9bb05.md'),
+      [...header('2026-11-08 19:43:03'), '## 第 1 轮 · 2026-11-08 19:43:47', '- 用户：这是自己创造的记忆插件，有需要提升的吗', ''].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(sessionsDir, '2026-11-08_36c2af6a77.md'),
+      [...header('2026-11-08 19:43:03'), '## 第 10 轮 · 2026-11-10 20:15:29', '- 用户：完成p2', ''].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'index.md'),
+      ['# 会话索引', '', '- 2026-11-08 6de9bb05：这是自己创造的记忆插件，有需要提升的吗', ''].join('\n'),
+      'utf8',
+    )
+
+    const outputs = []
+    for (let i = 0; i < 5; i += 1) outputs.push(await t.reconcileSessionIndex(dir))
+    for (const output of outputs) assert.equal(output, outputs[0], 'reconcile must be byte identical on every run')
+    assert.equal(
+      await readFile(join(dir, 'index.md'), 'utf8'),
+      outputs[0],
+      'the file on disk must match what the last run produced',
+    )
+    const entries = t.parseIndexEntries(outputs[0])
+    assert.equal(entries.filter((entry) => entry.id === id).length, 1, 'one session id must own exactly one line')
+    assert.equal(entries.length, 1, 'the alias log must not add a second line')
+  })
+
+  await test('T1d 会话日志的归属标记只写在子代理日志头部', async () => {
+    // 索引过滤靠的是日志里这行显式标记，所以它必须真的被写进子代理日志。
+    const sub = t.sessionHeader({
+      cwd: 'D:\\ws',
+      sessionId: 'session-sub-9f8e7d6c',
+      startedAt: Date.parse('2026-11-09T09:05:00Z'),
+      isRoot: false,
+      parentSession: 'session-root-0a1b2c3d',
+    })
+    assert.match(sub, /^- 归属：subagent$/mu, 'subagent logs must carry the ownership marker')
+    assert.match(sub, /^- 父会话：session-root-0a1b2c3d$/mu)
+    assert.ok(
+      sub.indexOf('- 开始：') < sub.indexOf('- 归属：subagent') &&
+        sub.indexOf('- 归属：subagent') < sub.indexOf('- 说明：'),
+      'the marker must sit between 开始 and 说明',
+    )
+    // 根会话与非子代理（拿不到标记一律按 root）都不写归属标记。
+    const root = t.sessionHeader({
+      cwd: 'D:\\ws',
+      sessionId: 'session-root-0a1b2c3d',
+      startedAt: Date.parse('2026-11-09T09:00:00Z'),
+      isRoot: true,
+      parentSession: '',
+    })
+    assert.doesNotMatch(root, /归属：/u)
+    assert.doesNotMatch(root, /父会话：/u)
+    const unknown = t.sessionHeader({
+      cwd: 'D:\\ws',
+      sessionId: 'session-legacy-0001',
+      startedAt: Date.parse('2026-11-09T09:00:00Z'),
+    })
+    assert.doesNotMatch(unknown, /归属：/u, 'a hand built state without isRoot must keep the old header')
+  })
+
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
     const makeHarness = (rawConfig) => {
       const ownCwd = join(root, `sub-workspace-${Object.keys(rawConfig).join('')}`)
