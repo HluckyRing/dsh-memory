@@ -539,17 +539,16 @@ function renderIndexEntry(entry) {
   return `- ${entry.date} ${entry.slug}${id}：${entry.summary}`
 }
 
-/** 摘要"信息量"排序：带 recap 升级的（`（N 轮，状态）`）优先，其次更长的那条。 */
-function preferSummary(candidate, current) {
+/**
+ * 两条摘要里候选是否"信息量更大"：带 recap 升级的（`（N 轮，状态）`）优先，其次更长的那条。
+ * 谓词语义（只回答"候选要不要顶掉当前"，不返回摘要本身），调用方各自决定怎么用。
+ */
+function betterSummary(candidate, current) {
   if (current === undefined || current === '') return true
   const upgraded = /（\d+ 轮，/u
-  if (upgraded.test(candidate) !== upgraded.test(current)) return upgraded.test(candidate)
+  const candidateUpgraded = upgraded.test(candidate)
+  if (candidateUpgraded !== upgraded.test(current)) return candidateUpgraded
   return String(candidate).length > String(current).length
-}
-
-/** 两条摘要里信息量更大的那条（不修改入参）。 */
-function pickSummary(candidate, current) {
-  return preferSummary(candidate, current) ? candidate : current
 }
 
 /** 同一会话合并多行时保留较早的日期：`YYYY-MM-DD` 直接字符串比较即可。 */
@@ -626,7 +625,9 @@ async function reconcileSessionIndex(dir) {
       if (text.trim() === '') continue
       const id = sessionIdOf(text)
       const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
-      const isSubagent = text.includes(SUBAGENT_MARKER)
+      // 行锚定，和 sessionIdOf / sessionStartOf 一致：正文里的同一串字面量（用户引用标记、
+      // 助手复述标记）压缩成单行后是子串而非整行，绝不会被当成归属证据。
+      const isSubagent = /^- 归属：subagent\r?$/mu.test(text)
       scanned.push({ id, slug, isSubagent, firstUser: firstUserLine(text), date: file.name.slice(0, 10) })
       if (id !== '') slugToId.set(slug, id)
       if (isSubagent) {
@@ -647,15 +648,17 @@ async function reconcileSessionIndex(dir) {
       if (resolvedId === '' && subagentKeys.has(`slug:${entry.slug}`)) continue
       const key = resolvedId === '' ? `slug:${entry.slug}` : `id:${resolvedId}`
       const existing = merged.get(key)
-      // 同一会话多行时保留"信息更全"的那条：带 recap 升级摘要的（含「N 轮，」）优先，
-      // 否则保留手写摘要（更长的那条）。
-      if (existing === undefined || preferSummary(entry.summary, existing.summary)) {
-        merged.set(key, {
-          date: existing === undefined ? entry.date : earlierDate(existing.date, entry.date),
-          slug: entry.slug,
-          id: resolvedId,
-          summary: existing === undefined ? entry.summary : pickSummary(entry.summary, existing.summary),
-        })
+      if (existing === undefined) {
+        merged.set(key, { date: entry.date, slug: entry.slug, id: resolvedId, summary: entry.summary })
+        continue
+      }
+      // 日期独立合并：谁胜出摘要不影响"保留较早那天"，结果与上一版 index.md 的行序无关。
+      existing.date = earlierDate(existing.date, entry.date)
+      // 摘要"信息更全"的那条胜出，slug/id 跟着胜出行走。
+      if (betterSummary(entry.summary, existing.summary)) {
+        existing.summary = entry.summary
+        existing.slug = entry.slug
+        existing.id = resolvedId
       }
     }
 
@@ -1317,7 +1320,8 @@ function sessionHeader(state) {
   // 明确判定为子代理（isRoot === false）时才写。缺失标记的旧日志按 root 处理。
   if (state.isRoot === false) {
     lines.push(SUBAGENT_MARKER)
-    if (state.parentSession !== '') lines.push(`- 父会话：${state.parentSession}`)
+    // str() 兜底：手工构造的 state 里 parentSession 可能是 undefined，绝不能写出 `- 父会话：undefined`。
+    if (str(state.parentSession) !== '') lines.push(`- 父会话：${str(state.parentSession)}`)
   }
   lines.push('- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。', '', '')
   return lines.join('\n')

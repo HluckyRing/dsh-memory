@@ -1002,13 +1002,32 @@ try {
       ].join('\n'),
       'utf8',
     )
-    // 索引里已经躺着一条该子代理的旧行：重建必须把它清掉，而不是幂等地留着。
+    // 第二个子代理日志：带归属标记，但头部**没有** `- 会话：`（老格式 / 拿不到 id）。
+    // 它在索引里对应的老行也就只能按 slug 记，清理必须走 slug 兜底分支。
+    await writeFile(
+      join(sessionsDir, '2026-11-09_subanon0001.md'),
+      [
+        '# 会话记录 · 2026-11-09',
+        '',
+        '- 工作区：D:\\ws',
+        '- 开始：2026-11-09 09:10:00',
+        '- 归属：subagent',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-09 09:11:00',
+        '- 用户：无 id 子代理的首问',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    // 索引里已经躺着两条子代理旧行：一条带 id、一条只有 slug。
     await writeFile(
       join(dir, 'index.md'),
       [
         '# 会话索引',
         '',
         '- 2026-11-09 sub0000001 session-sub-9f8e7d6c：子代理的简报文本',
+        '- 2026-11-09 subanon0001：无 id 子代理的首问',
         '',
       ].join('\n'),
       'utf8',
@@ -1022,7 +1041,12 @@ try {
       !entries.some((entry) => entry.id === 'session-sub-9f8e7d6c'),
       'subagent session id must never own an index line',
     )
+    assert.ok(
+      !entries.some((entry) => entry.slug === 'subanon0001'),
+      'an id-less subagent row must be cleared through the slug fallback',
+    )
     assert.doesNotMatch(text, /子代理的简报文本/u, 'subagent first ask must not leak into the index')
+    assert.doesNotMatch(text, /无 id 子代理的首问/u, 'an id-less subagent row must not leak into the index')
     assert.match(text, /根会话的唯一问题/u, 'root session must stay indexed')
     assert.match(text, /session-root-0a1b2c3d/u)
   })
@@ -1165,6 +1189,100 @@ try {
       startedAt: Date.parse('2026-11-09T09:00:00Z'),
     })
     assert.doesNotMatch(unknown, /归属：/u, 'a hand built state without isRoot must keep the old header')
+    // 手工构造的 state 没有 parentSession 时不能写出 `- 父会话：undefined`。
+    const noParent = t.sessionHeader({
+      cwd: 'D:\\ws',
+      sessionId: 'session-sub-9f8e7d6c',
+      startedAt: Date.parse('2026-11-09T09:05:00Z'),
+      isRoot: false,
+    })
+    assert.match(noParent, /^- 归属：subagent$/mu)
+    assert.doesNotMatch(noParent, /父会话：/u, 'a missing parentSession must not render "undefined"')
+    assert.doesNotMatch(noParent, /undefined/u)
+  })
+
+  await test('T1e root 日志正文提到归属标记时不被误判', async () => {
+    // 用户/助手文本都经 collapse() 压成单行后写进 `- 用户：` / `- 助手：`，
+    // 所以正文里出现这串字面量只能是**子串**，绝不能当成归属证据（否则该 root 会话被永久静默丢行）。
+    const cwd = join(root, 'index-t1e-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    await writeFile(
+      join(sessionsDir, '2026-11-12_rootquot01.md'),
+      [
+        '# 会话记录 · 2026-11-12',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-root-quote01',
+        '- 开始：2026-11-12 10:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-12 10:01:00',
+        '- 用户：为什么头部会出现 - 归属：subagent 这一行，它算索引证据吗',
+        '- 助手：我在头部加了 - 归属：subagent 这一行，用来区分归属。',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const first = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(first.length, 1, 'a root log quoting the marker must still be indexed')
+    assert.equal(first[0].id, 'session-root-quote01')
+
+    // 连跑第二次：判定必须稳定，不能「第一次丢掉之后每次都丢」。
+    await t.reconcileSessionIndex(dir)
+    const second = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(second.length, 1, 'the same judgement must hold on every reconcile')
+    assert.equal(second[0].id, 'session-root-quote01', 'the root line must never be dropped')
+    assert.match(second[0].summary, /- 归属：subagent/u, 'the quoted text is just summary content')
+  })
+
+  await test('T1f 日期合并与行序无关', async () => {
+    // 同一会话两行：一条 recap 摘要（较短、带「N 轮，」）、一条更长的手写摘要。
+    // 摘要谁胜出可以变，但「保留较早那天」必须与上一版 index.md 的行序无关。
+    const id = 'session-order-0a1b2c3d'
+    const recapRow = `- 2026-11-08 6de9bb05 ${id}：第一段 → 第二段（2 轮，完成）`
+    const manualRow = `- 2026-11-07 36c2af6a77 ${id}：一条明显更长的手写摘要，用来压过 recap 的长度`
+    const runOrder = async (name, rows) => {
+      const cwd = join(root, `index-t1f-${name}`)
+      const dir = join(cwd, '.dsh-memory')
+      await mkdir(join(dir, 'sessions'), { recursive: true })
+      await writeFile(join(dir, 'index.md'), ['# 会话索引', '', ...rows, ''].join('\n'), 'utf8')
+      await t.reconcileSessionIndex(dir)
+      const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+      assert.equal(entries.length, 1, `rows must merge into one line (${name})`)
+      return entries[0]
+    }
+
+    const recapFirst = await runOrder('recap-first', [recapRow, manualRow])
+    assert.equal(recapFirst.date, '2026-11-07', 'the earlier day must survive whichever summary wins')
+    const manualFirst = await runOrder('manual-first', [manualRow, recapRow])
+    assert.equal(manualFirst.date, '2026-11-07', 'row order must not change the merged date')
+    assert.equal(recapFirst.date, manualFirst.date, 'merged date must be row-order independent')
+  })
+
+  await test('T1g recap 摘要优先于更长的手写摘要', async () => {
+    // 「带 recap 升级标记」比「更长」更强：短 recap 摘要必须压过长手写摘要。
+    const id = 'session-recap-0a1b2c3d'
+    const longManual = '很短' + '这是一条手写摘要'.repeat(8)
+    const shortRecap = '第一段 → 第二段（2 轮，完成）'
+    assert.ok(longManual.length > shortRecap.length, 'the manual summary must be the longer one')
+    assert.doesNotMatch(longManual, /（\d+ 轮，/u, 'the manual summary must not look like an upgraded recap')
+    const cwd = join(root, 'index-t1g-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    await writeFile(
+      join(dir, 'index.md'),
+      ['# 会话索引', '', `- 2026-11-08 6de9bb05 ${id}：${longManual}`, `- 2026-11-08 36c2af6a77 ${id}：${shortRecap}`, ''].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].summary, shortRecap, 'the recap upgraded summary must win over the longer manual one')
   })
 
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
