@@ -1572,6 +1572,44 @@ try {
     const third = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
     assert.equal(third.length, 1, 'a header-block marker must still exclude the subagent log')
     assert.equal(third[0].id, 'session-root-body01', 'the root line must stay while the subagent is excluded')
+
+    // 第三个反例：标记出现在**头部块里**、但只是某行的一部分（手改头部写的备注 / 从别处粘来的说明）。
+    // 头部块限定挡不住它，只有 `^…$` 这两头的行锚定能挡：一旦放宽成子串匹配，
+    // 这个 root 会话就会被当成子代理整行删掉。三种"半行"形态各挡一个放宽方向：
+    //   ① 行中间出现 → 挡住"丢掉 `^`"；
+    //   ② 行首出现但后面还有内容 → 挡住"丢掉 `$`"；
+    //   ③ 行尾出现但前面还有内容 → 挡住"丢掉 `^`（保留了 `$`）"与"完全子串"。
+    const noteCwd = join(root, 'index-t1h-note-workspace')
+    const noteDir = join(noteCwd, '.dsh-memory')
+    const noteSessions = join(noteDir, 'sessions')
+    await mkdir(noteSessions, { recursive: true })
+    await writeFile(
+      join(noteSessions, '2026-11-14_rootnote01.md'),
+      [
+        '# 会话记录 · 2026-11-14',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-root-note01',
+        '- 开始：2026-11-14 10:00:00',
+        '- 备注：这里引用 - 归属：subagent 一句',
+        '- 归属：subagent · 见下方说明',
+        '- 备注：见 - 归属：subagent',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-14 10:01:00',
+        '- 用户：头部块里这几行都只是提到这串字面量',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(noteDir)
+    const noted = t.parseIndexEntries(await readFile(join(noteDir, 'index.md'), 'utf8'))
+    assert.equal(
+      noted.length,
+      1,
+      'a header note that only quotes the marker inside a longer line must not make the session a subagent',
+    )
+    assert.equal(noted[0].id, 'session-root-note01', 'the root line must survive a half-line marker in the header block')
   })
 
   await test('T1f 日期合并与行序无关', async () => {
@@ -2101,6 +2139,50 @@ try {
       /用户手写在索引里的备注/u,
       'a hand written remark must survive while the index is fresh',
     )
+  })
+
+  await test('零字节索引会触发重建', async () => {
+    // `index.md` 还在、但一个字节都没有（外部编辑器打开后 truncate 是典型形状）：
+    // 这份文件的 mtime 比所有日志都新，所以"日志比水位新"这条判据救不回来，
+    // 只有 `size === 0` 那条分支能重建它。README / CONFIG / ARCHITECTURE 三份文档
+    // 都把它写成了契约，所以这里必须有测试兜着。
+    const cwd = join(root, 'index-zero-size-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    await writeFile(
+      join(sessionsDir, '2026-12-10_zero000001.md'),
+      [
+        '# 会话记录 · 2026-12-10',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-zero-0001',
+        '- 开始：2026-12-10 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-12-10 09:01:00',
+        '- 用户：零字节索引必须能被重建回来',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    assert.match(await readFile(indexPath, 'utf8'), /零字节索引必须能被重建回来/u, 'the fixture index must be built')
+    assert.equal(await t.indexNeedsRebuild(dir), false, 'a freshly built index is fresh')
+
+    // 真实场景：用户/编辑器把索引 truncate 成 0 字节。mtime 变成"现在"，比所有日志都新。
+    await writeFile(indexPath, '', 'utf8')
+    assert.equal((await stat(indexPath)).size, 0, 'the truncated index must really be zero bytes')
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      true,
+      'a zero-byte index must ask for a rebuild even though its mtime is newer than every log',
+    )
+    await t.reconcileSessionIndex(dir)
+    const rebuilt = await readFile(indexPath, 'utf8')
+    assert.match(rebuilt, /零字节索引必须能被重建回来/u, 'the rebuild must restore the session line')
+    assert.equal(await t.indexNeedsRebuild(dir), false, 'the restored index is fresh again')
   })
 
   await test('T3b 新增日志后重建', async () => {
@@ -2658,37 +2740,39 @@ try {
     })
     // 取不到来源信息且 roots 为空 → 按 root 处理（宁可多记，绝不静默丢根会话）
     const child = { id: 'agent-child' }
-    // 断言 **origin 标签**而不是 isRoot：后者在这几种输入下恒为 true（"拿不到标记一律 root"），
-    // 写成 isRoot === true 等于一条恒真断言，删掉 roots() 正向确认分支它也不会红。
-    assert.equal(
-      t.resolveSessionOrigin({}, child, () => []).origin,
-      'unknown',
+    // 这两条断言的是**完整判定结果**（isRoot + origin 标签 + delegationDepth），而不是单个字段：
+    // `isRoot === true` 在这几种输入下恒为 true（"拿不到标记一律 root" 的兜底），写成它等于恒真，
+    // 删掉 roots() 正向确认分支也不会红；`origin` 标签才是能分辨"兜底猜的 root"与"确认过的 root"的字段。
+    assert.deepEqual(
+      t.resolveSessionOrigin({}, child, () => []),
+      { isRoot: true, origin: 'unknown', delegationDepth: 0 },
       'an empty agent tree carries no positive evidence: it must be reported as unknown, not as a confirmed root',
     )
-    assert.equal(
-      t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).origin,
-      'unknown',
+    assert.deepEqual(
+      t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]),
+      { isRoot: true, origin: 'unknown', delegationDepth: 0 },
       'a non-empty tree that does not contain the agent must stay unknown',
     )
     // 只有"能正向确认在 roots 里"才被采信 → 这时才允许打上 root 标签
-    assert.equal(
-      t.resolveSessionOrigin({}, child, () => [child]).origin,
-      'root',
+    assert.deepEqual(
+      t.resolveSessionOrigin({}, child, () => [child]),
+      { isRoot: true, origin: 'root', delegationDepth: 0 },
       'positive confirmation from roots() must be labelled root',
     )
-    assert.equal(t.resolveSessionOrigin({}, child, () => [child]).isRoot, true)
     // roots() 抛错不是"确认子代理"，只能落到 unknown
-    assert.equal(
+    assert.deepEqual(
       t.resolveSessionOrigin({}, child, () => {
         throw new Error('roots() blew up')
-      }).origin,
-      'unknown',
+      }),
+      { isRoot: true, origin: 'unknown', delegationDepth: 0 },
       'a throwing roots() must not become evidence for subagent either',
     )
-    // 真实根会话形状：无 origin / 无 parentSession / depth 0 → 同样只是 unknown
-    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).origin, 'unknown')
-    // 真实根会话形状：无 origin / 无 parentSession / depth 0
-    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).isRoot, true)
+    // 真实根会话形状：无 origin / 无 parentSession / depth 0 → 兜底按 root，但标签只能是 unknown
+    assert.deepEqual(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }), {
+      isRoot: true,
+      origin: 'unknown',
+      delegationDepth: 0,
+    })
     // 真实子代理形状：三项显式标记任一命中即 subagent
     assert.equal(t.resolveSessionOrigin({ header: { origin: 'subagent' } }).isRoot, false)
     assert.equal(t.resolveSessionOrigin({ header: { parentSession: 'session-parent' } }).isRoot, false)

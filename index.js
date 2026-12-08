@@ -1803,14 +1803,16 @@ export function apply(ctx, rawConfig) {
   })
 
   // 会话结束：把确定性摘要落盘（agent 作用域已卸载，所以用独立 map 而不是 state）。
+  // 归属门控只有一处：`finalizeRecap()` 自己查 `isRoot === false`。这里刻意**不**再判一次——
+  // 那条判据与 finalizeRecap 里那条完全等价（两处早退都在任何副作用之前），留着只会多一处
+  // 永远无法被测试单独钉住的死代码；而 `recapsBySession` 的另一个遍历点（插件卸载循环）
+  // 本来就只依赖 finalizeRecap 那道闸，故一致。
   const stopDisposed = ctx.on('agent/disposed', ({ agent }) => {
     try {
       const id = String(agent?.session?.id ?? '')
       const recap = recapsBySession.get(id)
       if (recap === undefined) return
       recapsBySession.delete(id)
-      // 摘要也是工作区级产物：子代理不写 recaps/。
-      if (recap.isRoot === false) return
       void finalizeRecap(recap).catch((error) =>
         warn(`写入会话摘要失败：${error instanceof Error ? error.message : error}`),
       )
