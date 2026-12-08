@@ -2326,6 +2326,149 @@ try {
     assert.equal(await t.indexNeedsRebuild(dir), false, 'the restored index is fresh again')
   })
 
+  await test('同一毫秒落盘也必须进索引（判据为假时 force 兜底）', async () => {
+    // 事故现场（CI 的 windows-latest + Node 20，6 个矩阵里只红这一个）：ensureRoot 建出
+    // **只有表头的** index.md 时 sessions/ 还是空的 → maxSeen = 0 → 不 stamp 水位，
+    // index.md 的 mtime 就是写盘时刻 T0；紧接着 appendTurn 写入第一份会话日志，
+    // 若它的 mtime 恰好也是 T0，"日志比水位新"的判据为假 → reconcile 早退 → 索引行永远
+    // 进不去 → buildDigest 里读不到这条会话。
+    // 这里把四种形状都钉死，而且**不靠文件系统时钟分辨率**：utimes 显式设成同一个值。
+    const cwd = join(root, 'index-msrace-workspace')
+    const dir = await t.ensureRoot({ ...state, cwd, dir: '' }, config)
+    const sessionsDir = join(dir, 'sessions')
+    const indexPath = join(dir, 'index.md')
+    // 全部夹具的时间戳都相对**墙钟**取过去值：判据只比 mtime，但写死成某个日期就可能
+    // 落到未来（本机时钟比夹具日期早），那时"日志比水位新"会被无关的夹具日志顶成真，
+    // 这条测试就不再钉住"判据为假"的形状了。
+    const past = Date.now() - 3_600_000
+    const log = (id, start, ask) =>
+      [
+        '# 会话记录 · 2026-12-11',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        `- 开始：${start}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-12-11 09:01:00',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+
+    // ── 形状 ①：索引只有表头 + sessions/ 里有日志（对应修复 2）──
+    assert.equal(
+      t.parseIndexEntries(await readFile(indexPath, 'utf8')).length,
+      0,
+      'a fresh workspace index must be header-only (no session rows)',
+    )
+    const firstLog = join(sessionsDir, '2026-12-11_msrace01.md')
+    await writeFile(firstLog, log('session-msrace-0001', '2026-12-11 09:00:00', '同一毫秒写入的第一个会话'), 'utf8')
+    const sameTick = new Date(past)
+    await utimes(firstLog, sameTick, sameTick)
+    await utimes(indexPath, sameTick, sameTick)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      true,
+      'a header-only index must ask for a rebuild while sessions/ has logs, even at the identical mtime',
+    )
+    await t.reconcileSessionIndex(dir)
+    assert.match(
+      await readFile(indexPath, 'utf8'),
+      /同一毫秒写入的第一个会话/u,
+      'the same-millisecond first session must reach the index',
+    )
+
+    // ── 形状 ②：索引已有行，新日志与水位同一毫秒（对应修复 1 的 force 短路）──
+    // 判据在这里**必须**为假（"索引比所有会话日志新"），所以只有 force 能救回新行。
+    const secondLog = join(sessionsDir, '2026-12-11_msrace02.md')
+    await writeFile(secondLog, log('session-msrace-0002', '2026-12-11 09:30:00', '同一毫秒写入的第二个会话'), 'utf8')
+    const tick2 = new Date(past + 1_800_000)
+    await utimes(secondLog, tick2, tick2)
+    await utimes(indexPath, tick2, tick2)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      false,
+      'the equal-mtime shape must look fresh to the watermark predicate (this is the bug shape)',
+    )
+    await t.reconcileSessionIndex(dir, { force: true })
+    assert.match(
+      await readFile(indexPath, 'utf8'),
+      /同一毫秒写入的第二个会话/u,
+      'force must rebuild even when the predicate says the index is fresh',
+    )
+
+    // ── 形状 ③：appendTurn 自己刚写过日志 → 调用点必须传 force ──
+    // 水位会被 stampIndexWatermark clamp 到 `Date.now() + 1`，所以同一毫秒写下的日志
+    // 天然落在水位**之下**；这里把索引 mtime 推到墙钟之后复刻这个形状，
+    // 于是 appendTurn 内部那次 reconcile 的判据必为假，能进索引就只能靠调用点的 force。
+    const ahead = new Date(Date.now() + 60_000)
+    await utimes(indexPath, ahead, ahead)
+    const appendState = {
+      ...state,
+      cwd,
+      dir,
+      sessionId: 'session-msrace-0003',
+      slug: t.sessionSlug('session-msrace-0003'),
+      sessionFile: '',
+      sessionHeaderWritten: false,
+      writeChain: Promise.resolve(),
+      writtenTurns: null,
+      indexed: false,
+    }
+    const buffer = t.newBuffer(1)
+    t.applyEvent(buffer, {
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'appendTurn 自己写下的会话也必须进索引' }] },
+    })
+    buffer.reason = { kind: 'completed' }
+    await t.appendTurn(appendState, buffer, config)
+    const afterAppend = await readFile(indexPath, 'utf8')
+    assert.match(
+      afterAppend,
+      /appendTurn 自己写下的会话也必须进索引/u,
+      'appendTurn must force: it just wrote a log, so the predicate may say fresh',
+    )
+    assert.match(
+      afterAppend,
+      new RegExp(` ${appendState.sessionId}：`, 'u'),
+      'the appended session must own exactly one index row keyed by its full session id',
+    )
+
+    // ── 形状 ④：finalizeRecap 同样必须 force ──
+    // 可观测面：会话结束时除了升级自己那一行，还会把**别的**漏掉的会话补回来。
+    // 判据为假时只有 force 才会做这次回填（自己那一行走的是后面的读-改-写，测不到 force）。
+    const missedLog = join(sessionsDir, '2026-12-11_msrace04.md')
+    await writeFile(missedLog, log('session-msrace-0004', '2026-12-11 11:00:00', '会话结束时被回填的漏行'), 'utf8')
+    const missedTick = new Date(past + 600_000)
+    await utimes(missedLog, missedTick, missedTick)
+    const aheadAgain = new Date(Date.now() + 60_000)
+    await utimes(indexPath, aheadAgain, aheadAgain)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      false,
+      'the fixture must look fresh so only the forced rebuild can backfill the missing row',
+    )
+    await t.finalizeRecap({
+      dir,
+      sessionId: appendState.sessionId,
+      slug: appendState.slug,
+      date: '2026-12-11',
+      firstAsk: 'appendTurn 自己写下的会话也必须进索引',
+      lastAsk: '同一毫秒的最后一个问题',
+      lastAssistant: '同一毫秒的最后一个结论',
+      lastStatus: '完成',
+      turns: 2,
+      errors: 0,
+      tools: new Map([['memory_search', 1]]),
+      isRoot: true,
+      human: true,
+    })
+    const afterRecap = await readFile(indexPath, 'utf8')
+    assert.match(afterRecap, /会话结束时被回填的漏行/u, 'finalizeRecap must force a rebuild too')
+    assert.match(afterRecap, /（2 轮，完成）/u, 'the recap upgrade must still land on its own row')
+    assert.equal((afterRecap.match(/^# 会话索引/gmu) ?? []).length, 1, 'the forced rebuilds must keep exactly one header')
+  })
+
   await test('T3b 新增日志后重建', async () => {
     const cwd = join(root, 'index-t3b-workspace')
     const dir = join(cwd, '.dsh-memory')
@@ -3406,8 +3549,15 @@ try {
     ]) {
       assert.match(text, /整份重建/u, `${name} must state that index.md is rebuilt wholesale`)
       assert.match(text, /比所有会话日志/u, `${name} must document the "index is fresh → skip" rule`)
-      // 判据是 size === 0，不是"没有索引行"：只有表头的索引不重建
+      // 空索引有两条分支：size === 0，以及"零条会话行但 sessions/ 里已有日志"
       assert.match(text, /零字节/u, `${name} must describe the empty-index condition as zero bytes`)
+      assert.match(
+        text,
+        /只有表头而 `sessions\/` 里已有日志/u,
+        `${name} must document the header-only-with-logs branch (the same-millisecond race shape)`,
+      )
+      // 刚写过日志的两条路径不咨询判据（appendTurn / finalizeRecap 的 force）
+      assert.match(text, /刚写过日志/u, `${name} must state that the just-wrote-a-log paths skip the predicate`)
       assert.match(text, /删掉 `?index\.md`?/u, `${name} must document the delete-index.md escape hatch`)
       // 逃生口的触发时机：root 会话的首次落盘 / 会话结束，而不是"下次装载"、也不是任意会话
       assert.match(text, /turn\/end|首次落盘/u, `${name} must state the escape hatch rebuilds on the first turn/end`)

@@ -456,6 +456,8 @@ async function reconcileIndexOnLoad(state, dir) {
   // fallback 并缓存到进程结束：新会话的 MEMORY/PROGRESS/日志全写到别处，注入里再也
   // 看不到本工作区历史，`.dsh-memory/index.md` 就此冻结。所以在这里自行兜住。
   try {
+    // 装载路径**刻意不传 force**：这里要的正是"判据说新鲜就别扫"，而刚写过日志的
+    // 两条路径（appendTurn / finalizeRecap）各自传 force，见 reconcileSessionIndex。
     await reconcileSessionIndex(dir)
   } catch (error) {
     warn(`索引重建失败（这次跳过，下次装载再试）：${error instanceof Error ? error.message : error}`)
@@ -754,9 +756,10 @@ async function stampIndexWatermark(path, mtimeMs) {
 }
 
 /**
- * 需要重建的三种情况：索引不存在 / 索引为空 / sessions/ 里存在比**水位**更新的日志。
- * 只看 stat（大小 + mtime）与 readdir，不读任何文件内容——重建本身是 O(所有日志)，不能每轮都付。
- * 索引的 mtime 是水位而不是写盘时刻，语义见 stampIndexWatermark。
+ * 需要重建的四种情况：索引不存在 / 索引为零字节 / 索引只有表头而 sessions/ 里有日志 /
+ * sessions/ 里存在比**水位**更新的日志。
+ * 判据只读 stat（大小 + mtime）、readdir 与索引自身的文本（几百字节）——重建本身是
+ * O(所有日志)，不能每轮都付。索引的 mtime 是水位而不是写盘时刻，语义见 stampIndexWatermark。
  */
 async function indexNeedsRebuild(dir) {
   const indexPath = join(dir, INDEX_FILE)
@@ -767,7 +770,13 @@ async function indexNeedsRebuild(dir) {
     return true // 索引不存在
   }
   if (info.size === 0) return true // 索引为空（存在但一个字节都没有）
+  // files 复用一次 readdir，两个条件的判断共用，不为下面这条多扫一次目录。
   const files = await listSessionFiles(join(dir, 'sessions'))
+  // 索引存在但一条会话行都没有，而 sessions/ 里有日志 —— 一定需要重建。
+  // 这是"同一毫秒"竞态留下的典型形状（见 appendTurn 的 force 注释）：ensureRoot 建出
+  // 只有表头的索引时 maxSeen = 0、水位没 stamp，紧接着落盘的日志 mtime 就可能不比它新，
+  // 于是"更比水位新"那条判据为假，空索引被当成新鲜 → 索引行永远进不去。
+  if (parseIndexEntries(await readIfExists(indexPath)).length === 0 && files.length > 0) return true
   return files.some((file) => file.mtime > info.mtimeMs + INDEX_WATERMARK_SLACK_MS)
 }
 
@@ -782,14 +791,13 @@ async function indexNeedsRebuild(dir) {
  *  - 插件换过 slug 算法，同一会话会有两份不同 slug 的日志 → 只按 id 归并，slug 只作别名；
  *  - 老格式行没有 id → 用 slug→id 映射就地补齐，而不是留在文件里当第二行。
  */
-async function reconcileSessionIndex(dir) {
+async function reconcileSessionIndex(dir, options = {}) {
   const indexPath = join(dir, INDEX_FILE)
-  // 锁外的早退判断**承载正确性**，不是"只是省事"：水位（index.md 的 mtime，见
-  // stampIndexWatermark）之下的日志都已被上一次重建扫过，所以这里 false 就是
-  // "索引已含全部日志"的结论。索引文本在早退路径上只读一次；走重建时锁内会重读，
-  // 因为并发下这几毫秒里别的写者可能已经改过它。
-  if (!(await indexNeedsRebuild(dir))) return readIfExists(indexPath)
   return withIndexLock(indexPath, async () => {
+    // 调用方刚写过日志时（appendTurn / finalizeRecap）传 force：不付判据的代价，
+    // 也避免"日志 mtime 与 index.md 写盘落在同一毫秒 → 判据为假 → 索引行永远丢失"。
+    // 装载路径（reconcileIndexOnLoad）**不传** force：那里正是要省掉全量扫描的地方。
+    if (options.force !== true && !(await indexNeedsRebuild(dir))) return readIfExists(indexPath)
     const previousText = await readIfExists(indexPath)
     // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
     // 多个文件顺序不稳定，会让索引行顺序和测试断言都变成抽奖。
@@ -1024,7 +1032,8 @@ async function finalizeRecap(recap) {
   await writeFile(join(recapsDir, `${recap.date}_${recap.slug}.md`), lines.join('\n'), 'utf8')
 
   const indexPath = join(recap.dir, INDEX_FILE)
-  await reconcileSessionIndex(recap.dir)
+  // force：这一条路径自己刚写过 recap / 会话日志，跟 appendTurn 同理不吃水位早退判据。
+  await reconcileSessionIndex(recap.dir, { force: true })
   await withIndexLock(indexPath, async () => {
     const text = await readIfExists(indexPath)
     const updated = updateIndexLine(text, recap.slug, buildIndexSummary(recap), recap.sessionId)
@@ -1582,8 +1591,10 @@ async function appendTurn(state, buffer, config) {
       // 索引是工作区级产物：子代理只留自己的 sessions/*.md，不拥有 index.md。
       // 用 `!== false` 而不是 `=== true`：自检里手工构造的 state 没有 isRoot 字段，
       // 旧语义必须继续可用。
+      // force：这里刚刚 appendFile 过日志，判据（"有比水位更新的日志"）在同一毫秒落盘时
+      // 会是假，不能靠它决定要不要重建 —— 内容变了是事实，不是要问的问题。
       if (state.isRoot !== false && state.indexed !== true) {
-        await reconcileSessionIndex(state.dir)
+        await reconcileSessionIndex(state.dir, { force: true })
         state.indexed = true
       }
     })
