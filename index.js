@@ -1029,7 +1029,13 @@ async function finalizeRecap(recap) {
   ]
   if (recap.lastAssistant !== '') lines.push(`- 最后结论：${clip(collapse(recap.lastAssistant), 200)}`)
   lines.push(`- 工具：${clip(tools, 200) || '无'}`, `- 错误：${recap.errors} 次`, '')
-  await writeFile(join(recapsDir, `${recap.date}_${recap.slug}.md`), lines.join('\n'), 'utf8')
+  // 同一会话可能二次 finalize（插件重载后的 agent/disposed、同 session id 重新 install 再结束），
+  // 两次都会整份重写同一路径；而 latestRecap() / buildDigest() / memory_search 随时可能读它。
+  // 裸 writeFile 会先截断再写，读者能读到半份。与 index.md 同一做法：按路径排队的写锁
+  // 串行化同一路径的写，写本身走原子写（同目录临时文件 + rename），读者要么旧全文要么新全文。
+  const recapPath = join(recapsDir, `${recap.date}_${recap.slug}.md`)
+  const recapText = lines.join('\n')
+  await withPathLock(recapPath, () => writeFileAtomic(recapPath, recapText))
 
   const indexPath = join(recap.dir, INDEX_FILE)
   // force：这一条路径自己刚写过 recap / 会话日志，跟 appendTurn 同理不吃水位早退判据。
@@ -1314,7 +1320,7 @@ async function buildDigest(state, config) {
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
       include.push(
-        `## 会话索引（日期 会话id：首条用户输入；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
+        `## 会话索引（日期 slug [完整会话 id]：摘要；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
       )
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
@@ -1681,7 +1687,7 @@ export function apply(ctx, rawConfig) {
       if (event.type === 'todo/write' && Array.isArray(event.data?.todos)) {
         // 待办快照只由 root 会话代表整个工作区写，避免子代理覆盖。
         // 用 `!== false` 而不是 truthy 判断：手搓 state 缺 isRoot 字段时按 root（与本文件
-        // 其余两处门控同一口径；`if (state.isRoot)` 会把这类 state 静默当成子代理）。
+        // 其余门控同一口径；把 `state.isRoot` 直接当条件会把这类 state 静默当成子代理）。
         state.lastTodos = event.data.todos
         if (state.isRoot !== false) void writeTodoSnapshot(state)
       }
@@ -1773,7 +1779,10 @@ export function apply(ctx, rawConfig) {
       const dispose = agentCtx.effect(() => {
         const disposers = []
         try {
-          if (config.inject && (state.isRoot || config.injectSubagents)) {
+          // 归属门控统一用 `state.isRoot !== false`：与 appendTurn、reconcileIndexOnLoad、
+          // TODOS.md 快照同一口径 —— 手搓 state 缺 isRoot 字段时按 root（"拿不到标记一律
+          // root"），把 `state.isRoot` 直接当条件会把这类 state 静默当成子代理而不注入。
+          if (config.inject && (state.isRoot !== false || config.injectSubagents)) {
             // 通过 ctx.get 取服务，避免依赖调用链上某个祖先 fiber 是否 inject 了 systemPrompt；
             // 拿不到时退回属性访问（兼容旧运行时）。
             const prompt =

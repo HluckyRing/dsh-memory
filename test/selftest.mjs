@@ -1144,6 +1144,113 @@ try {
     assert.equal((after.match(/^# 会话索引/gmu) ?? []).length, 1, 'the upgrade must keep exactly one header')
   })
 
+  await test('recap 整份重写持锁 + 原子写：并发读者只会看到旧全文或新全文', async () => {
+    // 同一会话二次 finalize（插件重载后的 agent/disposed、同 session id 重新 install 再结束）
+    // 会把 recaps/<日期>_<会话>.md 整份重写，而 latestRecap() / buildDigest() / memory_search
+    // 随时可能读它。裸 writeFile 先截断再写，读者能读到半份。这条钉两件事：
+    //  ① 那笔写排在 recap 路径的写锁里（测试先占锁，看它会不会从锁外写进去）；
+    //  ② 写过程对读者原子：任何一次 stat / 读取都只能落在旧全文或新全文那一侧。
+    const cwd = join(root, 'recap-atomic-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    const sessionId = 'session-recap-atomic-0001'
+    const slug = t.sessionSlug(sessionId)
+    const base = {
+      dir,
+      sessionId,
+      slug,
+      date: '2026-12-10',
+      firstAsk: '旧的问',
+      lastAsk: '旧的末问',
+      lastAssistant: '旧的结论',
+      lastStatus: '未结束',
+      turns: 1,
+      errors: 0,
+      tools: new Map(),
+      isRoot: true,
+      human: true,
+    }
+    await t.finalizeRecap(base)
+    const recapPath = join(dir, 'recaps', `2026-12-10_${slug}.md`)
+    const oldText = await readFile(recapPath, 'utf8')
+    const oldBytes = Buffer.byteLength(oldText)
+    // 会话 id 不被 clip，直接把它撑大：整份 recap 足够大，截断式写入的"半份窗口"才观测得到。
+    const bigId = `${sessionId}-${'x'.repeat(1024 * 1024)}`
+    const nextRecap = { ...base, sessionId: bigId, lastAsk: '新的末问', turns: 5, lastStatus: '完成' }
+
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const holding = t.withPathLock(recapPath, () => gate)
+    const finalizing = t.finalizeRecap(nextRecap)
+
+    // 读者：采样窗口刻意覆盖"持锁等待"与"真正写盘"两段，否则只能测到写完的终态。
+    // 两个循环各管一件事——尺寸采样要密（stat 便宜，能抓到"半份"的中间尺寸），
+    // 内容采样要真读全文（能抓到内容既不等于旧全文也不等于新全文）。
+    const sizes = []
+    const contents = []
+    let done = false
+    const sizeReader = (async () => {
+      while (!done) {
+        try {
+          sizes.push((await stat(recapPath)).size)
+        } catch (error) {
+          sizes.push(`STAT-ERROR:${error?.code}`)
+        }
+      }
+    })()
+    const contentReader = (async () => {
+      while (!done) {
+        try {
+          contents.push(await readFile(recapPath, 'utf8'))
+        } catch (error) {
+          contents.push(`READ-ERROR:${error?.code}`)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    })()
+
+    try {
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 60))
+        assert.equal(
+          await readFile(recapPath, 'utf8'),
+          oldText,
+          'the recap rewrite must queue on the recap path lock instead of writing through it',
+        )
+      } finally {
+        release()
+      }
+      await Promise.all([holding, finalizing])
+
+      const newText = await readFile(recapPath, 'utf8')
+      const newBytes = Buffer.byteLength(newText)
+      assert.notEqual(newText, oldText, 'the second finalize must actually rewrite the recap')
+      assert.ok(newBytes > 1024 * 1024, 'the new recap must be large enough for a torn write to be observable')
+      const allowedSizes = new Set([oldBytes, newBytes])
+      assert.deepEqual(
+        sizes.filter((size) => !allowedSizes.has(size)),
+        [],
+        'no reader may observe a partial recap file (its size must be exactly the old or the new one)',
+      )
+      const tornContent = contents
+        .filter((text) => text !== oldText && text !== newText)
+        .map((text) => String(text).slice(0, 40))
+      assert.deepEqual(tornContent, [], 'no reader may read a half-written recap')
+      assert.ok(
+        sizes.includes(oldBytes) && sizes.includes(newBytes),
+        'the sampling loop must really cover both sides of the write (old while locked, new after)',
+      )
+      const residue = (await readdir(join(dir, 'recaps'))).filter((name) => name.includes('.tmp-'))
+      assert.deepEqual(residue, [], 'the atomic recap write must not leave *.tmp-* behind')
+    } finally {
+      // 断言失败也要停掉采样循环，否则它会一直 spin、把进程挂住（测试要红得干净）。
+      done = true
+      await Promise.all([sizeReader, contentReader])
+    }
+  })
+
   await test('index lines are ordered by session start time, not by write or file name order', async () => {
     const cwd = join(root, 'index-order-workspace')
     const dir = join(cwd, '.dsh-memory')
@@ -3580,6 +3687,43 @@ try {
     assert.match(architectureDoc, /水位/u, 'ARCHITECTURE must document the watermark semantics')
     assert.match(architectureDoc, /零字节/u, 'ARCHITECTURE must describe the empty-index condition as zero bytes')
     assert.match(architectureDoc, /memoryRootCache/u, 'ARCHITECTURE must name the per-process root cache behind the load-path trigger')
+  })
+
+  await test('归属门控与表头迁移说明都与实现同一口径', async () => {
+    const readRepo = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8')
+    const [indexSource, architectureDoc] = await Promise.all([readRepo('index.js'), readRepo('docs/ARCHITECTURE.md')])
+
+    // ① 归属门控四处同一口径：明确判定为子代理才走"不写"分支，缺字段一律按 root。
+    //    只能source-level 钉：`install()` 一定给 state 写 isRoot，公开路径构造不出"缺字段"的
+    //    state（上一轮 F7.2 已记录同一条限制）。判据本身仍是 `!== false` / `=== false`。
+    assert.match(indexSource, /if \(state\.isRoot === false\) return/u, 'reconcileIndexOnLoad must early-return only on an explicit subagent')
+    assert.match(
+      indexSource,
+      /state\.isRoot !== false\s*&&\s*state\.indexed !== true/u,
+      'appendTurn must gate on `!== false` (missing marker counts as root)',
+    )
+    assert.match(
+      indexSource,
+      /if \(state\.isRoot !== false\) void writeTodoSnapshot\(state\)/u,
+      'the TODOS.md snapshot must gate on `!== false`, not on a truthy isRoot',
+    )
+    assert.match(
+      indexSource,
+      /state\.isRoot !== false \|\| config\.injectSubagents/u,
+      'the injection registration must gate on `!== false`, not on a truthy isRoot',
+    )
+    assert.doesNotMatch(indexSource, /if \(state\.isRoot\)/u, 'no gate may treat state.isRoot as a truthy condition')
+    assert.doesNotMatch(indexSource, /\(state\.isRoot \|\|/u, 'no gate may OR a truthy state.isRoot')
+
+    // ② 迁移说明必须是实现的实际行为：只改插件自己生成的那行 `> 由 … 维护：`，
+    //    不能写成"`>` 开头说明行全改"（用户引用块与 `> 工作区：` 里的真实路径都不动）。
+    assert.doesNotMatch(
+      architectureDoc,
+      /`>` 开头说明行/u,
+      'ARCHITECTURE must not describe the removed "any line starting with >" migration',
+    )
+    assert.match(architectureDoc, /\^> 由 \(workspace-memory/u, 'ARCHITECTURE must state the generated-header line pattern')
+    assert.match(architectureDoc, /用户写的引用块/u, 'ARCHITECTURE must state that user quote blocks are left alone')
   })
 
   await test('digest is capped by maxInjectChars', async () => {

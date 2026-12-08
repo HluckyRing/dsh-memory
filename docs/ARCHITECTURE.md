@@ -116,7 +116,7 @@ ctx.tools.register({
 | --- | --- |
 | `listSessionFiles()` | 按 mtime 倒序列出 `sessions/*.md` |
 | `ensureRoot()` | 准备 `<工作区>/.dsh-memory/`（含 `.gitignore`、`README.md`、骨架），不可写则退回 `fallbackRoot()`；末尾调用 `reconcileIndexOnLoad()` 做装载路径的索引重建（**每个工作区在进程内只跑一次**，`memoryRootCache` 命中后不再进入） |
-| `syncScaffoldFiles()` | 按 schema 标记原地升级 `README.md`，并把 `MEMORY.md` / `PROGRESS.md` 里 `>` 开头说明行的旧插件名换成 `dsh-memory`（正文条目不动） |
+| `syncScaffoldFiles()` | 按 schema 标记原地升级 `README.md`；`MEMORY.md` / `PROGRESS.md` 只把插件**自己生成的那行头说明**（`^> 由 (workspace-memory\|dsh-memory) 维护：`）里的旧插件名换成 `dsh-memory`，正文条目与用户写的引用块（`> 由 张三维护：…`、`> 工作区：D:\old\workspace-memory-checkout`）一律不动 |
 | `applyEvent()` / `recoverBuffer()` | 事件 → 缓冲 → 轮次块 |
 | `buildTurnEntry()` | 一轮缓冲 → Markdown 块 |
 | `appendTurn()` | 轮次落盘（内存 `Set` 去重）+ 首轮触发一次索引重建（仅 root） |
