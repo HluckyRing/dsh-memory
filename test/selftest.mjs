@@ -90,6 +90,16 @@ try {
     assert.match(readme, /`index\.md`/u, 'README must document index.md')
     assert.match(readme, /`TODOS\.md`/u, 'README must document TODOS.md')
     assert.match(readme, /`recaps\/\*\.md`/u, 'README must document recaps')
+    // 六个产物行一个都不能少：漏一行，用户就永远不知道该目录里那份文件是干什么的
+    // （旧版 README 就缺了 index.md / TODOS.md / recaps 三行，才有的这次迁移）。
+    assert.match(readme, /`MEMORY\.md`/u, 'README must document MEMORY.md')
+    assert.match(readme, /`PROGRESS\.md`/u, 'README must document PROGRESS.md')
+    assert.match(readme, /`sessions\/\*\.md`/u, 'README must document sessions/*.md')
+    assert.equal(
+      (readme.match(/^\| `/gmu) ?? []).length,
+      6,
+      'the README table must list exactly the six artifact rows (MEMORY/PROGRESS/index/TODOS/recaps/sessions)',
+    )
     const memory = await readFile(join(dir, 'MEMORY.md'), 'utf8')
     assert.doesNotMatch(memory, /workspace-memory/u, 'stale plugin name must be rewritten')
     assert.match(memory, /由 dsh-memory 维护/u)
@@ -813,6 +823,9 @@ try {
     assert.match(indexText, /索引里的第一条用户输入/u)
     assert.equal((indexText.match(new RegExp(` ${idxState.slug} `, 'gu')) ?? []).length, 1)
     assert.match(indexText, new RegExp(` ${idxState.sessionId}：`, 'u'))
+    // 表头只能有一份：整份重建与"只改一行的读-改-写"共用 sessionIndexHeader()，
+    // 任一路径多写一份（例如把整份 index.md 当前缀再拼表头），文件就再也解析不回去了。
+    assert.equal((indexText.match(/^# 会话索引/gmu) ?? []).length, 1, 'index.md must carry exactly one header')
     const digest = await t.buildDigest(
       { ...idxState, sessionId: 'session-other-0002', slug: t.sessionSlug('session-other-0002') },
       config,
@@ -877,14 +890,28 @@ try {
     assert.match(first, /旧的手写摘要/u, 'existing hand written summary must be preserved')
     assert.match(first, /第三个会话的问题/u, 'missing session must be backfilled')
 
-    // 幂等：再跑一次不增行、不改摘要。
-    // 先把索引拨回"比日志旧"，否则第二次会走水位早退分支，等于只把文件重读了一遍——
+    // 幂等：再跑 N 次不增行、不改摘要。
+    // 先把索引拨回"比日志旧"，否则后续轮次会走水位早退分支，等于只把文件重读了一遍——
     // 那样这条幂等断言就没有牙齿了（T3 的水位判据让"重复调用"默认变廉价）。
-    await ageIndex(dir)
-    assert.equal(await t.indexNeedsRebuild(dir), true, 'the second run must really rebuild')
-    await t.reconcileSessionIndex(dir)
-    const second = await readFile(join(dir, 'index.md'), 'utf8')
-    assert.equal(second, first, 'reconcile must be idempotent')
+    // 跑 10 轮而不是 2 轮：整份重建读的是自己上一轮的输出，"多跑几轮才漂"的回归
+    // （行累积、别名重新长出来、摘要被日志首问顶掉）只有拉长轮次才抓得住。
+    let previousText = first
+    for (let round = 1; round <= 10; round += 1) {
+      await ageIndex(dir)
+      assert.equal(await t.indexNeedsRebuild(dir), true, `round ${round} must really rebuild`)
+      await t.reconcileSessionIndex(dir)
+      const current = await readFile(join(dir, 'index.md'), 'utf8')
+      assert.equal(current, previousText, `reconcile must be idempotent (round ${round})`)
+      const roundEntries = t.parseIndexEntries(current)
+      assert.equal(roundEntries.length, 3, `no index row may accumulate (round ${round})`)
+      assert.deepEqual(
+        roundEntries.map((entry) => entry.id),
+        ['session-aaaa-0001', 'session-bbbb-0002', 'session-cccc-0003'],
+        `row order and ids must stay stable (round ${round})`,
+      )
+      assert.match(current, /旧的手写摘要/u, `the hand written summary must survive every rebuild (round ${round})`)
+      previousText = current
+    }
   })
 
   await test('concurrent index writes never lose or duplicate lines', async () => {
@@ -908,6 +935,213 @@ try {
     const entries = t.parseIndexEntries(text)
     assert.equal(entries.length, 6, 'every session must appear exactly once')
     assert.equal(new Set(entries.map((entry) => entry.id)).size, 6, 'ids must be unique')
+  })
+
+  await test('finalizeRecap 的读-改-写与索引重建交叉并发不丢行、不降级摘要', async () => {
+    // 上一条只并发 `reconcileSessionIndex`：整份重建是幂等收敛的，把 withPathLock 删掉
+    // 它照样能绿——那不是真正的竞态。真正的读-改-写在这里：finalizeRecap 会话结束时
+    // 读整份 index.md → 只替换一行 → 整份写回，与另一路的重建交叉时，先读后写的那个
+    // 会把对方刚写进去的行/升级整段抹掉（真实事故：同一会话两行、摘要退回手写版）。
+    const cwd = join(root, 'index-race-finalize-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const sessions = Array.from({ length: 8 }, (_, i) => {
+      const turn = i + 1
+      const sessionId = `session-racex-000${turn}`
+      return {
+        turn,
+        sessionId,
+        slug: t.sessionSlug(sessionId),
+        date: `2026-12-0${turn}`,
+        ask: `交叉并发的首问 ${turn}`,
+      }
+    })
+    for (const session of sessions) {
+      await writeFile(
+        join(sessionsDir, `${session.date}_${session.slug}.md`),
+        [
+          `# 会话记录 · ${session.date}`,
+          '',
+          '- 工作区：D:\\ws',
+          `- 会话：${session.sessionId}`,
+          `- 开始：${session.date} 09:00:00`,
+          '- 说明：dsh-memory 每轮自动记录关键信息。',
+          '',
+          `## 第 1 轮 · ${session.date} 09:01:00`,
+          `- 用户：${session.ask}`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+    }
+    // 背景会话只是把「整份重建」的窗口拉宽：重建要 readdir + 逐个读日志再整份写回，
+    // 只有 8 份日志时那几毫秒窗口太窄，锁外的读-改-写碰不上，测试会变成抽奖。
+    const backgroundCount = 200
+    for (let i = 0; i < backgroundCount; i += 1) {
+      const n = String(i).padStart(4, '0')
+      await writeFile(
+        join(sessionsDir, `2026-01-${String((i % 28) + 1).padStart(2, '0')}_bg${n}.md`),
+        [
+          '# 会话记录 · 2026-01-01',
+          '',
+          '- 工作区：D:\\ws',
+          `- 会话：session-bg-${n}`,
+          '- 开始：2026-01-01 00:00:00',
+          '- 说明：dsh-memory 每轮自动记录关键信息。',
+          '',
+          '## 第 1 轮 · 2026-01-01 00:00:05',
+          `- 用户：背景会话 ${n}`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+    }
+    // 16 个写者同一次起跑、不等彼此：8 次会话结束（写 recap + 升级索引行）与 8 次整份重建交叉。
+    const jobs = []
+    for (const session of sessions) {
+      jobs.push(
+        t.finalizeRecap({
+          dir,
+          sessionId: session.sessionId,
+          slug: session.slug,
+          date: session.date,
+          firstAsk: session.ask,
+          lastAsk: `${session.ask} 的末问`,
+          lastAssistant: '交叉并发的结论',
+          lastStatus: '完成',
+          turns: session.turn,
+          errors: 0,
+          tools: new Map(),
+          isRoot: true,
+          human: true,
+        }),
+      )
+      jobs.push(t.reconcileSessionIndex(dir))
+    }
+    await Promise.all(jobs)
+
+    const text = await readFile(join(dir, 'index.md'), 'utf8')
+    const entries = t.parseIndexEntries(text)
+    // ① 一个会话都不能少、不能重复（背景会话同样一行不少：整份写回丢的是别人刚写的行）。
+    const expectedCount = sessions.length + backgroundCount
+    assert.equal(
+      entries.length,
+      expectedCount,
+      `every session must own exactly one line (got ${entries.length}, want ${expectedCount})`,
+    )
+    assert.equal(new Set(entries.map((entry) => entry.id)).size, expectedCount, 'no id may be duplicated')
+    assert.deepEqual(
+      sessions
+        .map((session) => session.sessionId)
+        .sort()
+        .filter((id) => !entries.some((entry) => entry.id === id)),
+      [],
+      'no concurrent session id may be lost by the interleaved read-modify-write',
+    )
+    // ② 每一行的摘要都必须真的被升级成 recap 形态：被重建覆盖回去的行会退回日志首问。
+    for (const session of sessions) {
+      const entry = entries.find((candidate) => candidate.id === session.sessionId)
+      assert.ok(entry !== undefined, `session ${session.sessionId} must stay indexed`)
+      assert.match(
+        entry.summary,
+        new RegExp(`（${session.turn} 轮，完成）`, 'u'),
+        `session ${session.sessionId} must keep its upgraded summary, got: ${entry.summary}`,
+      )
+    }
+    // ③ 表头也只有一份：并发的整份写回最容易把表头拼两次。
+    assert.equal((text.match(/^# 会话索引/gmu) ?? []).length, 1, 'concurrent writes must not duplicate the header')
+    // recap 文件同样是 8 份，且索引升级与 recap 落盘是同一件事的两半。
+    const recaps = await readdir(join(dir, 'recaps'))
+    assert.equal(recaps.length, 8, 'every concurrent session must have written its recap')
+  })
+
+  await test('finalizeRecap 的读-改-写必须排在同路径写锁里', async () => {
+    // 上一条是概率式的：交错能不能撞上取决于调度。这条不靠运气，直接钉住"那一笔读-改-写
+    // 到底在不在锁里"——测试自己占住 index.md 的写锁，然后看 finalizeRecap 会不会从锁外
+    // 把整份 index.md 写进去。锁外写回就是真实事故的成因：读到旧内容、算完再整份覆盖。
+    //
+    // 前置条件必须让 finalizeRecap 内部那次 reconcileSessionIndex **早退**（索引已新鲜），
+    // 否则它会先排进锁里，"被锁挡住"就变成了早退那条路径的功劳，测不到这笔记。
+    const cwd = join(root, 'index-rmw-lock-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const sessionId = 'session-rmwlock-0001'
+    const slug = t.sessionSlug(sessionId)
+    await writeFile(
+      join(sessionsDir, `2026-12-09_${slug}.md`),
+      [
+        '# 会话记录 · 2026-12-09',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${sessionId}`,
+        '- 开始：2026-12-09 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-12-09 09:01:00',
+        '- 用户：占住写锁的会话',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    const before = await readFile(indexPath, 'utf8')
+    assert.doesNotMatch(before, /轮，完成/u, 'the fixture must start without a recap upgraded summary')
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      false,
+      'the index must be fresh so finalizeRecap skips its own rebuild and goes straight to the read-modify-write',
+    )
+
+    let release
+    const gate = new Promise((resolve) => {
+      release = resolve
+    })
+    const holding = t.withPathLock(indexPath, () => gate)
+    let finalized = false
+    const finalizing = t
+      .finalizeRecap({
+        dir,
+        sessionId,
+        slug,
+        date: '2026-12-09',
+        firstAsk: '占住写锁的会话',
+        lastAsk: '占住写锁的末问',
+        lastAssistant: '锁内结论',
+        lastStatus: '完成',
+        turns: 2,
+        errors: 0,
+        tools: new Map(),
+        isRoot: true,
+        human: true,
+      })
+      .then(() => {
+        finalized = true
+      })
+    try {
+      // 用 recap 文件当进度信号：finalizeRecap 先写 recap，再走那笔读-改-写。
+      // 见到 recap 之后再给一小段宽限，此时它必然已经走到锁前（索引新鲜 → 内部 reconcile 早退）。
+      const recapPath = join(dir, 'recaps', `2026-12-09_${slug}.md`)
+      for (let i = 0; i < 50 && !(await exists(recapPath)); i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      assert.ok(await exists(recapPath), 'the recap file is written before the index read-modify-write')
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      assert.equal(
+        await readFile(indexPath, 'utf8'),
+        before,
+        'the read-modify-write must queue on the path lock instead of writing through it',
+      )
+      assert.equal(finalized, false, 'finalizeRecap must still be waiting for the lock, not finished')
+    } finally {
+      release()
+    }
+    await Promise.all([holding, finalizing])
+    const after = await readFile(indexPath, 'utf8')
+    assert.match(after, /（2 轮，完成）/u, 'once the lock is released the upgrade must land')
+    assert.equal((after.match(/^# 会话索引/gmu) ?? []).length, 1, 'the upgrade must keep exactly one header')
   })
 
   await test('index lines are ordered by session start time, not by write or file name order', async () => {
@@ -1273,6 +1507,73 @@ try {
     assert.match(second[0].summary, /- 归属：subagent/u, 'the quoted text is just summary content')
   })
 
+  await test('T1h 轮次正文里的整行归属标记不算归属证据', async () => {
+    // T1e 挡的是"被 collapse() 压成子串"的引用；这里挡的是**手改/粘贴进轮次正文的一整行**：
+    // 用户完全可能在正文里贴一段子代理日志，那行 `- 归属：subagent` 是独立整行、
+    // 行锚定正则完全命中。若归属判定不限制在头部块，这个 root 会话的行会被永久删掉
+    // （整份重建 → 手工删掉的行再也回不来）。
+    const cwd = join(root, 'index-t1h-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    await writeFile(
+      join(sessionsDir, '2026-11-13_rootbody01.md'),
+      [
+        '# 会话记录 · 2026-11-13',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-root-body01',
+        '- 开始：2026-11-13 10:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-13 10:01:00',
+        '- 用户：帮我看看这段贴进来的日志',
+        '- 归属：subagent',
+        '- 助手：这段是子代理日志的头部，粘在正文里只是引用。',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+
+    await t.reconcileSessionIndex(dir)
+    const first = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(first.length, 1, 'a body-line marker inside a turn must not make a root session a subagent')
+    assert.equal(first[0].id, 'session-root-body01', 'the root line must survive a body-line marker')
+
+    // 稳定性：判定不能"第一次丢掉之后每次都丢"，也不能反过来只在首轮成立。
+    await ageIndex(dir)
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'the second reconcile must really rebuild')
+    await t.reconcileSessionIndex(dir)
+    const second = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(second.length, 1, 'the same judgement must hold on every reconcile')
+    assert.equal(second[0].id, 'session-root-body01')
+
+    // 对照：同样的整行标记**在头部**就必须被认成子代理（证明上面不是"标记根本没被匹配"）。
+    await writeFile(
+      join(sessionsDir, '2026-11-13_subheader1.md'),
+      [
+        '# 会话记录 · 2026-11-13',
+        '',
+        '- 工作区：D:\\ws',
+        '- 会话：session-sub-header01',
+        '- 开始：2026-11-13 10:05:00',
+        '- 归属：subagent',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-13 10:06:00',
+        '- 用户：真正的子代理首问',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const newer = new Date(Date.now() + 2000)
+    await utimes(join(sessionsDir, '2026-11-13_subheader1.md'), newer, newer)
+    await t.reconcileSessionIndex(dir)
+    const third = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
+    assert.equal(third.length, 1, 'a header-block marker must still exclude the subagent log')
+    assert.equal(third[0].id, 'session-root-body01', 'the root line must stay while the subagent is excluded')
+  })
+
   await test('T1f 日期合并与行序无关', async () => {
     // 同一会话两行：一条 recap 摘要（较短、带「N 轮，」）、一条更长的手写摘要。
     // 摘要谁胜出可以变，但「保留较早那天」必须与上一版 index.md 的行序无关。
@@ -1360,6 +1661,117 @@ try {
     const entries = t.parseIndexEntries(await readFile(join(dir, 'index.md'), 'utf8'))
     assert.equal(entries.length, 1)
     assert.equal(entries[0].summary, shortRecap, 'the recap upgraded summary must win over the longer manual one')
+  })
+
+  await test('updateIndexLine 直接单元：命中替换 / 老行补 id / 未命中追加 / 表头唯一', () => {
+    // 这是 finalizeRecap 唯一的"只改一行"入口，入参是**整份 index.md**（含表头）。
+    // 四个分支各自都能静默毁掉索引：替换错行、丢老行、追加成两行、表头拼两份。
+    const header = ['# 会话索引', '', '> 由 dsh-memory 自动维护。', ''].join('\n')
+    const base = [
+      `${header}- 2026-12-01 aaa0000001 session-aaa-00000001：旧摘要 A`,
+      '- 2026-12-02 bbb0000002 session-bbb-00000002：旧摘要 B',
+      '',
+    ].join('\n')
+
+    // ① 命中替换：只换目标行的摘要，别的行与顺序原样。
+    const hit = t.updateIndexLine(base, 'aaa0000001', '新摘要 A（3 轮，完成）', 'session-aaa-00000001')
+    const hitEntries = t.parseIndexEntries(hit)
+    assert.equal(hitEntries.length, 2, 'a hit must not add a row')
+    assert.deepEqual(
+      hitEntries.map((entry) => [entry.date, entry.id, entry.summary]),
+      [
+        ['2026-12-01', 'session-aaa-00000001', '新摘要 A（3 轮，完成）'],
+        ['2026-12-02', 'session-bbb-00000002', '旧摘要 B'],
+      ],
+      'only the matching row may change',
+    )
+    assert.equal((hit.match(/^# 会话索引/gmu) ?? []).length, 1, 'a hit must keep exactly one header')
+
+    // ② 老行（无完整 id）命中：按 slug 匹配，并把这个缺的 id 就地补上（否则下次又被当别名行）。
+    const legacy = `${header}- 2026-12-01 aaa0000001：老格式摘要\n`
+    const patched = t.updateIndexLine(legacy, 'aaa0000001', '升级后的摘要（2 轮，完成）', 'session-aaa-00000001')
+    const patchedEntries = t.parseIndexEntries(patched)
+    assert.equal(patchedEntries.length, 1, 'patching a legacy row must not add a second row')
+    assert.equal(patchedEntries[0].id, 'session-aaa-00000001', 'a legacy row must gain the full session id')
+    assert.equal(patchedEntries[0].date, '2026-12-01', 'patching must keep the original date')
+    assert.equal(patchedEntries[0].summary, '升级后的摘要（2 轮，完成）')
+    assert.equal((patched.match(/^# 会话索引/gmu) ?? []).length, 1)
+
+    // ③ 未命中追加：新会话第一次结束（索引里还没有它的行）要追加在末尾，既有行不动。
+    const miss = t.updateIndexLine(base, 'ccc0000003', '新会话的摘要（1 轮，完成）', 'session-ccc-00000003')
+    const missEntries = t.parseIndexEntries(miss)
+    assert.equal(missEntries.length, 3, 'a miss must append exactly one row')
+    assert.deepEqual(
+      missEntries.map((entry) => entry.id),
+      ['session-aaa-00000001', 'session-bbb-00000002', 'session-ccc-00000003'],
+      'the appended row must sit after the existing ones',
+    )
+    assert.equal(missEntries[2].summary, '新会话的摘要（1 轮，完成）')
+    assert.equal((miss.match(/^# 会话索引/gmu) ?? []).length, 1, 'an append must not duplicate the header')
+
+    // ④ 空索引（索引被删掉时 finalizeRecap 读到空串）：仍要产出一份恰好带一份表头的合法索引。
+    const fromEmpty = t.updateIndexLine('', 'ddd0000004', '空索引上的摘要（1 轮，完成）', 'session-ddd-00000004')
+    assert.equal((fromEmpty.match(/^# 会话索引/gmu) ?? []).length, 1, 'an empty input must still yield exactly one header')
+    const emptyEntries = t.parseIndexEntries(fromEmpty)
+    assert.equal(emptyEntries.length, 1, 'an empty input must yield exactly one row')
+    assert.equal(emptyEntries[0].id, 'session-ddd-00000004')
+  })
+
+  await test('finalizeRecap 自己拒绝子代理会话（isRoot === false 守卫）', async () => {
+    // 两处 `isRoot === false` 守卫是分开的两道闸：agent/disposed 回调里一道（别为子代理
+    // 起落盘），finalizeRecap 里一道（兜住**所有**调用点，包括插件卸载那圈循环）。
+    // 这条只钉 finalizeRecap 自己那道闸：direct 调用，不给回调任何插手机会。
+    const cwd = join(root, 'index-recap-guard-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionId = 'session-recapguard-sub-0001'
+    const slug = t.sessionSlug(sessionId)
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    // 先让索引里真的有这个会话的一行（模拟它曾被当成 root 记过账的旧状态）。
+    await writeFile(
+      join(dir, 'sessions', `2026-12-05_${slug}.md`),
+      [
+        '# 会话记录 · 2026-12-05',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${sessionId}`,
+        '- 开始：2026-12-05 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-12-05 09:01:00',
+        '- 用户：子代理的首问',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    const before = await readFile(indexPath, 'utf8')
+    assert.match(before, new RegExp(sessionId, 'u'), 'the fixture must start with an index line for that session')
+
+    const recap = {
+      dir,
+      sessionId,
+      slug,
+      date: '2026-12-05',
+      firstAsk: '子代理的首问',
+      lastAsk: '子代理的末问',
+      lastAssistant: '子代理的结论',
+      lastStatus: '完成',
+      turns: 3,
+      errors: 0,
+      tools: new Map([['memory_search', 1]]),
+      isRoot: false,
+      human: true,
+    }
+    await t.finalizeRecap(recap)
+    assert.deepEqual(await readdir(join(dir, 'recaps')).catch(() => []), [], 'a subagent recap must never reach disk')
+    assert.equal(await readFile(indexPath, 'utf8'), before, 'a refused recap must not upgrade the index line')
+
+    // 对照：同一个 recap 只把 isRoot 翻成 true 就必须真的落盘 + 升级索引行，
+    // 证明上面的"什么都没变"是守卫在起作用，而不是这条路径本来就写不动。
+    await t.finalizeRecap({ ...recap, isRoot: true })
+    assert.equal((await readdir(join(dir, 'recaps'))).length, 1, 'the same recap as a root must be written')
+    assert.match(await readFile(indexPath, 'utf8'), /（3 轮，完成）/u, 'the root recap must upgrade the index line')
   })
 
   /**
@@ -1543,16 +1955,29 @@ try {
       ['# 长期记忆', '', '> 由 workspace-memory 维护：跨会话的长期事实。', '', tail, ''].join('\n'),
       'utf8',
     )
-    await link(target, snapshot)
+    try {
+      await link(target, snapshot)
+    } catch (error) {
+      // 不要退化成条件 skip：skip 会让这条原子性断言失去守门能力，坏掉的实现照样全绿。
+      throw new Error(
+        `T2d 需要硬链接支持（当前文件系统报 ${error?.code ?? error?.message}）；请在 NTFS/ext4/APFS 上运行`,
+      )
+    }
     await t.syncScaffoldFiles(dir, config)
-    const text = await readFile(target, 'utf8')
-    assert.match(text, /^> 由 dsh-memory 维护：/mu, 'migration must still happen')
-    assert.ok(text.includes(tail), 'the whole body must survive the atomic swap')
+    const liveText = await readFile(target, 'utf8')
+    assert.match(liveText, /^> 由 dsh-memory 维护：/mu, 'migration must still happen')
+    assert.ok(liveText.includes(tail), 'the whole body must survive the atomic swap')
+    // 活文件里不许再留旧插件名（迁移只改生成行，夹具正文里也没有旧名 → 必须干净）。
+    assert.doesNotMatch(liveText, /workspace-memory/u, 'the migrated file must carry no stale plugin name')
     const snapshotText = await readFile(snapshot, 'utf8')
-    assert.ok(
-      snapshotText.includes('workspace-memory'),
-      'the hard-link snapshot must still hold the pre-migration content (rename swapped in a new file)',
+    // 断言具体的那一行，而不是 `includes('workspace-memory')`：后者在夹具正文提到旧插件名时
+    // 会变成恒真（正文本来就被要求原样保留），等于这条原子性断言自己失效。
+    assert.match(
+      snapshotText,
+      /^> 由 workspace-memory 维护：/mu,
+      'the hard-link snapshot must still hold the exact pre-migration header (rename swapped in a new file)',
     )
+    assert.doesNotMatch(snapshotText, /^> 由 dsh-memory 维护：/mu, 'the snapshot must not see the migrated header')
   })
 
   await test('T2e 同路径串行、异路径并行', async () => {
@@ -2233,10 +2658,35 @@ try {
     })
     // 取不到来源信息且 roots 为空 → 按 root 处理（宁可多记，绝不静默丢根会话）
     const child = { id: 'agent-child' }
-    assert.equal(t.resolveSessionOrigin({}, child, () => []).isRoot, true)
-    assert.equal(t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).isRoot, true)
-    // 只有"能正向确认在 roots 里"才被采信，其余一律 root
+    // 断言 **origin 标签**而不是 isRoot：后者在这几种输入下恒为 true（"拿不到标记一律 root"），
+    // 写成 isRoot === true 等于一条恒真断言，删掉 roots() 正向确认分支它也不会红。
+    assert.equal(
+      t.resolveSessionOrigin({}, child, () => []).origin,
+      'unknown',
+      'an empty agent tree carries no positive evidence: it must be reported as unknown, not as a confirmed root',
+    )
+    assert.equal(
+      t.resolveSessionOrigin({}, child, () => [{ id: 'agent-root' }]).origin,
+      'unknown',
+      'a non-empty tree that does not contain the agent must stay unknown',
+    )
+    // 只有"能正向确认在 roots 里"才被采信 → 这时才允许打上 root 标签
+    assert.equal(
+      t.resolveSessionOrigin({}, child, () => [child]).origin,
+      'root',
+      'positive confirmation from roots() must be labelled root',
+    )
     assert.equal(t.resolveSessionOrigin({}, child, () => [child]).isRoot, true)
+    // roots() 抛错不是"确认子代理"，只能落到 unknown
+    assert.equal(
+      t.resolveSessionOrigin({}, child, () => {
+        throw new Error('roots() blew up')
+      }).origin,
+      'unknown',
+      'a throwing roots() must not become evidence for subagent either',
+    )
+    // 真实根会话形状：无 origin / 无 parentSession / depth 0 → 同样只是 unknown
+    assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).origin, 'unknown')
     // 真实根会话形状：无 origin / 无 parentSession / depth 0
     assert.equal(t.resolveSessionOrigin({ header: { delegationDepth: 0 } }).isRoot, true)
     // 真实子代理形状：三项显式标记任一命中即 subagent

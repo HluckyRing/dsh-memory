@@ -668,6 +668,17 @@ function sessionIdOf(text) {
   return match === null ? '' : match[1].trim()
 }
 
+/**
+ * 会话日志的**头部块**：第一个 `## 第 ` 之前的部分。
+ * 归属只在这一块里有意义——正文是用户/助手的原话，手改或粘贴进来的日志片段里
+ * 完全可能出现一整行 `- 归属：subagent`，那不是"这个会话是子代理"的证据。
+ */
+function headerBlockOf(text) {
+  const value = String(text ?? '')
+  const cut = value.search(/^## 第 /mu)
+  return cut === -1 ? value : value.slice(0, cut)
+}
+
 /** 从会话日志头部取开始时间（`sessionHeader()` 写的是 `- 开始：YYYY-MM-DD HH:mm:ss`）。 */
 function sessionStartOf(text) {
   const match = /^- 开始：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\r?$/mu.exec(String(text ?? ''))
@@ -782,9 +793,12 @@ async function reconcileSessionIndex(dir) {
       if (text.trim() === '') continue
       const id = sessionIdOf(text)
       const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
-      // 行锚定，和 sessionIdOf / sessionStartOf 一致：正文里的同一串字面量（用户引用标记、
-      // 助手复述标记）压缩成单行后是子串而非整行，绝不会被当成归属证据。
-      const isSubagent = /^- 归属：subagent\r?$/mu.test(text)
+      // 归属判定：**只在头部块里**、且按整行匹配。两条限制各挡一类误判——
+      //  · 整行匹配：正文里被 collapse() 压成单行的引用（`- 用户：… - 归属：subagent …`）
+      //    只是子串，不是证据；
+      //  · 头部块限定：手改/粘贴进轮次正文的一整行 `- 归属：subagent` 也不是证据，
+      //    否则那个 root 会话会从索引里被静默删掉（整份重建，行再也回不来）。
+      const isSubagent = /^- 归属：subagent\r?$/mu.test(headerBlockOf(text))
       scanned.push({ id, slug, isSubagent, firstUser: firstUserLine(text), date: file.name.slice(0, 10) })
       if (id !== '') slugToId.set(slug, id)
       if (isSubagent) {
