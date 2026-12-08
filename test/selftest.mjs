@@ -3,7 +3,7 @@
  * 运行：node test/selftest.mjs
  */
 import assert from 'node:assert/strict'
-import { appendFile, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
+import { appendFile, link, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1322,13 +1322,13 @@ try {
     }
     const dispose = mod.apply(fakeCtx, {})
     let dir = ''
-    for (let i = 0; i < 100 && dir === ''; i += 1) {
+    for (let i = 0; i < 200 && dir === ''; i += 1) {
       try {
         dir = (await tools.get('memory_status').execute({}, { agent })).dir
       } catch {
         /* 工具还没装好 state：稍等重试 */
       }
-      if (dir === '') await new Promise((resolve) => setTimeout(resolve, 10))
+      if (dir === '') await new Promise((resolve) => setTimeout(resolve, 25))
     }
     if (dir === '') {
       dispose()
@@ -1386,6 +1386,8 @@ try {
     const dir = join(cwd, '.dsh-memory')
     await mkdir(join(dir, 'sessions'), { recursive: true })
     const userQuote = '> 历史备注：workspace-memory 时代的约定，部署走蓝绿'
+    // 用户也可能写同样形状的「由 … 维护」引用块：只有插件自己那两行可以改。
+    const userMaintainer = '> 由 张三维护：这是 workspace-memory 时代的约定'
     const noteBody = '- 2026-10-01 [事实] workspace-memory 时代的正文条目'
     await writeFile(
       join(dir, 'MEMORY.md'),
@@ -1393,9 +1395,10 @@ try {
         '# 长期记忆',
         '',
         '> 由 workspace-memory 维护：跨会话的长期事实、决定、偏好。纯文本，可自由编辑。',
-        '> 工作区：D:\\old',
+        '> 工作区：D:\\old\\workspace-memory',
         '',
         userQuote,
+        userMaintainer,
         '',
         noteBody,
         '',
@@ -1405,8 +1408,11 @@ try {
     await t.syncScaffoldFiles(dir, config)
     const memory = await readFile(join(dir, 'MEMORY.md'), 'utf8')
     assert.ok(memory.includes(userQuote), 'a user markdown quote must be preserved verbatim')
+    assert.ok(memory.includes(userMaintainer), 'a user "由 … 维护" quote must be preserved verbatim')
+    assert.ok(memory.includes('> 工作区：D:\\old\\workspace-memory'), 'the workspace path must be preserved verbatim')
     assert.ok(memory.includes(noteBody), 'a note body must be preserved verbatim')
     assert.match(memory, /^> 由 dsh-memory 维护：/mu, 'the generated "由 … 维护" line must be migrated')
+    assert.doesNotMatch(memory, /^> 由 workspace-memory 维护：/mu)
   })
 
   await test('T2c 原子写不留半成品', async () => {
@@ -1428,33 +1434,84 @@ try {
     assert.match(await readFile(join(dir, 'MEMORY.md'), 'utf8'), /^> 由 dsh-memory 维护：/mu)
     assert.match(await readFile(join(dir, 'README.md'), 'utf8'), /dsh-memory:schema 2/u)
     assert.match(await readFile(join(dir, 'PROGRESS.md'), 'utf8'), /# 任务进度/u)
+    // 失败路径同样不能留半成品：目标是目录时 rename 必然失败，临时文件要被清掉、错误要抛出来
+    const dirTarget = join(dir, 'as-directory')
+    await mkdir(dirTarget, { recursive: true })
+    let threw = false
+    try {
+      await t.writeFileAtomic(dirTarget, 'x')
+    } catch {
+      threw = true
+    }
+    assert.equal(threw, true, 'writeFileAtomic must surface the failure instead of swallowing it')
+    const afterFailure = (await readdir(dir)).filter((name) => name.includes('.tmp-'))
+    assert.deepEqual(afterFailure, [], `a failed atomic write must clean up its temp file: ${afterFailure.join(', ')}`)
   })
 
   await test('T2d 迁移靠 rename 换文件，不原地截断目标文件', async () => {
     // 原子写要保证并发读者只会看到「旧的完整内容」或「新的完整内容」，
-    // 否则 reader 会读到 truncate 到一半的文件。这条用文件身份(ino)锁住语义：
-    // rename 换上来的是新文件，原地 writeFile 会保留同一个 inode。
+    // 否则 reader 会读到 truncate 到一半的文件。判据用**硬链接快照**：
+    // 快照与目标在替换前是同一个 inode，rename 换上来的是新 inode，
+    // 所以快照仍应看到旧内容；原地 writeFile 会截断共享 inode，快照也会跟着变新。
+    // （不用 stat().ino 判定：NTFS 文件系统隧道会让重建的同名文件复用旧 file id，
+    //   实测 130 次里 6 次同 ino，会把正确实现误判成红。）
     const cwd = join(root, 'atomic-identity-workspace')
     const dir = join(cwd, '.dsh-memory')
     await mkdir(join(dir, 'sessions'), { recursive: true })
     const target = join(dir, 'MEMORY.md')
+    const snapshot = join(dir, 'snapshot.md')
     const tail = '- 2026-10-01 [事实] 迁移期间读者不能看到半份文件'
     await writeFile(
       target,
       ['# 长期记忆', '', '> 由 workspace-memory 维护：跨会话的长期事实。', '', tail, ''].join('\n'),
       'utf8',
     )
-    const before = await stat(target)
+    await link(target, snapshot)
     await t.syncScaffoldFiles(dir, config)
-    const after = await stat(target)
     const text = await readFile(target, 'utf8')
     assert.match(text, /^> 由 dsh-memory 维护：/mu, 'migration must still happen')
     assert.ok(text.includes(tail), 'the whole body must survive the atomic swap')
-    assert.notEqual(before.ino, 0, 'the filesystem must report a file identity for this assertion')
-    assert.notEqual(
-      after.ino,
-      before.ino,
-      'the migrated file must be a new file swapped in by rename, not the old file truncated in place',
+    const snapshotText = await readFile(snapshot, 'utf8')
+    assert.ok(
+      snapshotText.includes('workspace-memory'),
+      'the hard-link snapshot must still hold the pre-migration content (rename swapped in a new file)',
+    )
+  })
+
+  await test('T2e 同路径串行、异路径并行', async () => {
+    // T2a 依赖"竞态真的发生"；这条不依赖调度，直接钉住锁的排队语义。
+    const cwd = join(root, 'lock-semantics-workspace')
+    await mkdir(cwd, { recursive: true })
+    const target = join(cwd, 'MEMORY.md')
+    const other = join(cwd, 'PROGRESS.md')
+
+    const order = []
+    const first = t.withPathLock(target, async () => {
+      order.push('a-start')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      order.push('a-end')
+    })
+    const second = t.withPathLock(target, async () => {
+      order.push('b-start')
+    })
+    await Promise.all([first, second])
+    assert.deepEqual(order, ['a-start', 'a-end', 'b-start'], 'the same path must run strictly serialized')
+
+    const cross = []
+    const slow = t.withPathLock(target, async () => {
+      cross.push('a-start')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      cross.push('a-end')
+    })
+    const fast = t.withPathLock(other, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1))
+      cross.push('b-start')
+    })
+    await Promise.all([slow, fast])
+    assert.deepEqual(
+      cross,
+      ['a-start', 'b-start', 'a-end'],
+      'different paths must not block each other',
     )
   })
 

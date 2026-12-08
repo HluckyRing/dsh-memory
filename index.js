@@ -361,17 +361,23 @@ async function readIfExists(path) {
 /**
  * 原子写：先写同目录临时文件再 rename，避免"写一半"被读走。
  * 临时名带 pid 与时间戳，同一路径上的并发写不会互相覆盖临时文件；
- * rename 失败要顺手删掉临时文件，否则目录里会一直堆半成品。
+ * 写临时文件或 rename 失败都要顺手删掉临时文件，否则目录里会一直堆半成品。
  *
  * Windows 特例：目标文件正被别的句柄打开时，`MoveFileEx` 会瞬时返回
  * EPERM/EACCES/EBUSY（实测与本文件的并发读交错时约一半概率失败，而读句柄
  * 很快就会关掉），所以这里退避重试几次；用完仍失败才抛。没有读取者时
- * 第一次就成功，开销只是一次内联判断。
+ * 第一次就成功，开销只是一次内联判断。重试耗尽即跳过本次迁移（尽力而为，
+ * 但不吞错：错误照旧抛给调用方，由调用方 warn 出来）。
  */
 const ATOMIC_RENAME_ATTEMPTS = 10
 async function writeFileAtomic(path, text) {
   const temp = `${path}.tmp-${process.pid}-${Date.now()}`
-  await writeFile(temp, text, 'utf8')
+  try {
+    await writeFile(temp, text, 'utf8')
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
   try {
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -482,10 +488,13 @@ async function scaffoldDocs(dir, state, config) {
   }
 }
 
-/** 只匹配插件自己生成的说明行：`> 由 … 维护：…` 与 `> 工作区：…`。 */
+/**
+ * 只匹配插件自己生成的那一行头说明：`> 由 workspace-memory 维护：…` / `> 由 dsh-memory 维护：…`。
+ * 不能放宽成 `^> 由 .*维护：`（用户会写 `> 由 张三维护：…`），也不认 `> 工作区：`
+ * （里面是真实路径，路径里出现旧插件名时改写它就等于改用户的目录名）。
+ */
 function isGeneratedHeaderLine(line) {
-  const trimmed = line.trimStart()
-  return /^> 由 .*维护：/u.test(trimmed) || /^> 工作区：/u.test(trimmed)
+  return /^> 由 (?:workspace-memory|dsh-memory) 维护：/u.test(line.trimStart())
 }
 
 /**
@@ -608,8 +617,9 @@ function earlierDate(a, b) {
 
 /**
  * 按文件路径排队的写锁：同一路径的读-改-写串行，不同路径互不阻塞。
+ * 链是**模块级**的，同一进程内所有 `apply()` 实例共享同一张表。
  *
- * 索引写入（appendIndexLine 首轮 / finalizeRecap 会话结束）过去各自读-改-写 index.md，
+ * 索引写入（reconcileSessionIndex 重建 / finalizeRecap 会话结束）过去各自读-改-写 index.md，
  * 交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因；记忆文件更严重：
  * 迁移（整份读 → 整份写回）与 memory_note（追加）交错时，追加的行会被整份写回抹掉。
  * 所以锁按路径泛化，索引与记忆文件共用同一套排队语义。
@@ -2067,6 +2077,8 @@ export const __test = {
   appendTurn,
   ensureRoot,
   syncScaffoldFiles,
+  withPathLock,
+  writeFileAtomic,
   splitTurnBlocks,
   queryTerms,
   scoreTerms,
