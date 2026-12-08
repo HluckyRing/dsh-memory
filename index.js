@@ -17,7 +17,7 @@
  * 只写文本，不引入任何第三方依赖，也不修改会话日志。
  */
 
-import { appendFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
@@ -31,8 +31,13 @@ const CONTEXT_NAME = 'dsh-memory'
 const INDEX_FILE = 'index.md'
 const RECAP_DIR = 'recaps'
 const TODOS_FILE = 'TODOS.md'
+/** 目录产物的 schema 版本：README 里埋标记，版本落后就整份重写说明（正文不动）。 */
+const SCHEMA_VERSION = 2
+const SCHEMA_MARKER = `<!-- dsh-memory:schema ${SCHEMA_VERSION} -->`
 /** 单条 memory_note 文本上限：超过就截断并标记，避免一条大 note 挤掉其他记忆 */
 const NOTE_TEXT_LIMIT = 2000
+/** 会话日志里的归属标记：只有明确带这行才判定为子代理，绝不靠内容猜测。 */
+const SUBAGENT_MARKER = '- 归属：subagent'
 
 const DEFAULTS = {
   /** 工作区内存目录名（相对工作区根） */
@@ -277,6 +282,43 @@ function sessionSlug(sessionId) {
   return createHash('sha1').update(value).digest('hex').slice(0, 10)
 }
 
+/**
+ * 会话来源判定：子代理会话只落自己的 sessions/*.md，不写工作区级产物
+ * （index.md / recaps/ / TODOS.md）。
+ *
+ * Harness 的会话记录带 origin / parentSession / delegationDepth 三个字段
+ * （见 session.v4.jsonl 首行），但不同版本挂载位置不同，所以两处都读。
+ * 拿不到显式的子代理标记时一律按 root 处理：真实根会话记录只有
+ * delegationDepth:0、既无 origin 也无 parentSession，全靠 agent 树推断会把根
+ * 会话误判成子代理，那是静默丢失记忆；判成 root 最多是噪音，看得见也能回滚。
+ */
+function resolveSessionOrigin(session, agent, rootsOf) {
+  const header = session?.header ?? {}
+  const origin = str(session?.origin, str(header.origin, '')).toLowerCase()
+  const parent = str(session?.parentSession, str(header.parentSession, ''))
+  const depth = Number(session?.delegationDepth ?? header.delegationDepth ?? 0) || 0
+  if (origin === 'subagent' || parent !== '' || depth > 0) {
+    return { isRoot: false, origin: 'subagent', delegationDepth: depth }
+  }
+  if (origin === 'root' || origin === 'main' || origin === 'session') {
+    return { isRoot: true, origin: 'root', delegationDepth: 0 }
+  }
+  // 只在能正向确认「这是 root」时才采信 agent 树；绝不用它推断 subagent。
+  // 真实根会话记录没有 origin/parentSession，若 roots() 瞬时返回空数组就据此
+  // 判成 subagent，会让根会话静默停止记录——失败方向不对称，宁可多记。
+  if (typeof rootsOf === 'function' && agent !== undefined && agent !== null) {
+    try {
+      const roots = rootsOf()
+      if (Array.isArray(roots) && roots.length > 0 && roots.includes(agent)) {
+        return { isRoot: true, origin: 'root', delegationDepth: depth }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { isRoot: true, origin: 'unknown', delegationDepth: depth }
+}
+
 /** 该会话文件是否属于当前会话（按头部完整会话 id 判断，不依赖文件名）。 */
 function isOwnSessionLog(text, sessionId) {
   const id = String(sessionId ?? '')
@@ -312,6 +354,47 @@ async function readIfExists(path) {
     return await readFile(path, 'utf8')
   } catch (error) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return ''
+    throw error
+  }
+}
+
+/**
+ * 原子写：先写同目录临时文件再 rename，避免"写一半"被读走。
+ * 临时名带 pid 与时间戳，同一路径上的并发写不会互相覆盖临时文件；
+ * 写临时文件或 rename 失败都要顺手删掉临时文件，否则目录里会一直堆半成品。
+ *
+ * Windows 特例：目标文件正被别的句柄打开时，`MoveFileEx` 会瞬时返回
+ * EPERM/EACCES/EBUSY（实测与本文件的并发读交错时约一半概率失败，而读句柄
+ * 很快就会关掉），所以这里退避重试几次；用完仍失败才抛。没有读取者时
+ * 第一次就成功，开销只是一次内联判断。重试耗尽即跳过本次迁移（尽力而为，
+ * 但不吞错：错误照旧抛给调用方，由调用方 warn 出来）。
+ *
+ * 常量名字取中性的是因为 `utimes`（写索引水位，见 stampIndexWatermark）碰到的
+ * 也是同一组瞬时错误码，两处共用同一个重试预算。
+ */
+const TRANSIENT_RETRY_ATTEMPTS = 10
+async function writeFileAtomic(path, text) {
+  const temp = `${path}.tmp-${process.pid}-${Date.now()}`
+  try {
+    await writeFile(temp, text, 'utf8')
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(temp, path)
+        return
+      } catch (error) {
+        const code = error?.code
+        const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+        if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) throw error
+        await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+      }
+    }
+  } catch (error) {
+    await unlink(temp).catch(() => {})
     throw error
   }
 }
@@ -358,7 +441,33 @@ function fallbackRoot(cwd, config) {
   return join(base, `${basename(cwd) || 'workspace'}-${hash}`)
 }
 
-/** 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。 */
+/**
+ * 装载路径上的索引重建。归属门控只有这一处：子代理不拥有 index.md（与 appendTurn 同一判据），
+ * 所以 local 与 fallback 两个分支共用它——一个会话生命周期里子代理装载 3+ 次，
+ * 每次都全量重扫 sessions/ 是白付。
+ * 用 `state.isRoot !== false` 而不是 `=== true`：自检与旧调用点手工构造的 state 没有
+ * isRoot 字段，缺标记一律按 root（与 resolveSessionOrigin 同一条“拿不到标记一律 root”）。
+ */
+async function reconcileIndexOnLoad(state, dir) {
+  if (state.isRoot === false) return
+  // 索引维护失败只允许退化成"这次没重建"。ensureRoot 的 catch 是给"工作区记忆目录
+  // 不可写"用的，而索引读写会抛 EPERM/EACCES/EISDIR（rename 重试耗尽、`index.md`
+  // 被换成目录、文件只读……）。这些错误一旦冒到那层 catch，整个工作区的记忆会被搬去
+  // fallback 并缓存到进程结束：新会话的 MEMORY/PROGRESS/日志全写到别处，注入里再也
+  // 看不到本工作区历史，`.dsh-memory/index.md` 就此冻结。所以在这里自行兜住。
+  try {
+    // 装载路径**刻意不传 force**：这里要的正是"判据说新鲜就别扫"，而刚写过日志的
+    // 两条路径（appendTurn / finalizeRecap）各自传 force，见 reconcileSessionIndex。
+    await reconcileSessionIndex(dir)
+  } catch (error) {
+    warn(`索引重建失败（这次跳过，下次装载再试）：${error instanceof Error ? error.message : error}`)
+  }
+}
+
+/**
+ * 记忆根目录：优先工作区内的 .dsh-memory，不可写时退回全局目录。
+ * 两个分支的索引重建都走 reconcileIndexOnLoad()（归属门控 + 水位判据）。
+ */
 async function ensureRoot(state, config) {
   const { cwd } = state
   const local = join(cwd, config.dirName)
@@ -370,7 +479,8 @@ async function ensureRoot(state, config) {
       await writeFile(join(local, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(local, state, config)
-    await ensureSessionIndexFile(local)
+    await syncScaffoldFiles(local, config)
+    await reconcileIndexOnLoad(state, local)
     return local
   } catch (error) {
     warn(`工作区记忆目录不可写，改用备用目录：${error instanceof Error ? error.message : error}`)
@@ -383,7 +493,8 @@ async function ensureRoot(state, config) {
       await writeFile(join(fallback, 'README.md'), scaffoldReadme(config), 'utf8').catch(() => {})
     }
     await scaffoldDocs(fallback, state, config)
-    await ensureSessionIndexFile(fallback)
+    await syncScaffoldFiles(fallback, config)
+    await reconcileIndexOnLoad(state, fallback)
     return fallback
   }
 }
@@ -394,10 +505,67 @@ async function scaffoldDocs(dir, state, config) {
   for (const target of ['MEMORY.md', 'PROGRESS.md']) {
     const path = join(dir, target)
     try {
-      if (!(await exists(path))) await writeFile(path, docHeader(target, state), 'utf8')
+      // "存在性检查 + 整份写表头"也是读-改-写，必须进同一把路径锁：
+      // 新会话装载与 memory_note 并发时，锁外写回会把刚追加的 note 抹掉。
+      await withPathLock(path, async () => {
+        if (await exists(path)) return
+        await writeFileAtomic(path, docHeader(target, state))
+      })
     } catch (error) {
       warn(`创建记忆骨架失败（${target}）：${error instanceof Error ? error.message : error}`)
     }
+  }
+}
+
+/**
+ * 只匹配插件自己生成的那一行头说明：`> 由 workspace-memory 维护：…` / `> 由 dsh-memory 维护：…`。
+ * 不能放宽成 `^> 由 .*维护：`（用户会写 `> 由 张三维护：…`），也不认 `> 工作区：`
+ * （里面是真实路径，路径里出现旧插件名时改写它就等于改用户的目录名）。
+ */
+function isGeneratedHeaderLine(line) {
+  return /^> 由 (?:workspace-memory|dsh-memory) 维护：/u.test(line.trimStart())
+}
+
+/**
+ * 迁移陈旧产物：README 与记忆文件头由插件生成，但旧版只在"文件缺失"时写，
+ * 升级后永久陈旧（真实工作区里 README 还写着已废弃的 workspace-memory，
+ * 且缺 index.md / TODOS.md / recaps 三行）。这里按 schema 标记升级。
+ *
+ * 两种写的覆盖面不一样，别混：
+ *  · `README.md` 是**整份重写**——用户写在该文件里的自定义段落会丢失（文件已带 schema
+ *    标记时不动它）；
+ *  · `MEMORY.md` / `PROGRESS.md` 只把插件自己生成的那行 `> 由 … 维护：` 里的旧插件名
+ *    换掉，正文条目一律不动。
+ *
+ * 两处写都是整份重写，因此必须与 memory_note 的追加共用同一把路径写锁，
+ * 并且在锁内**重读**：锁外读到的内容可能已经被别的写入改过，
+ * 拿旧内容算迁移文本再整份写回，等于把这段时间追加的行静默抹掉。
+ */
+async function syncScaffoldFiles(dir, config) {
+  const readmePath = join(dir, 'README.md')
+  await withPathLock(readmePath, async () => {
+    const current = await readIfExists(readmePath)
+    if (current.includes(SCHEMA_MARKER)) return
+    await writeFileAtomic(readmePath, scaffoldReadme(config))
+  }).catch((error) => {
+    warn(`重写记忆目录说明失败：${error instanceof Error ? error.message : error}`)
+  })
+  for (const target of ['MEMORY.md', 'PROGRESS.md']) {
+    const path = join(dir, target)
+    await withPathLock(path, async () => {
+      const current = await readIfExists(path)
+      if (current === '' || !current.includes('workspace-memory')) return
+      // 只改插件自己生成的说明行：`>` 是合法 Markdown 引用，用户写的引用块里
+      // 可能合法地提到旧插件名，按前缀一刀切会改写用户历史备注的语义。
+      const migrated = current
+        .split(/\r?\n/u)
+        .map((line) => (isGeneratedHeaderLine(line) ? line.replace(/workspace-memory/gu, 'dsh-memory') : line))
+        .join('\n')
+      if (migrated === current) return
+      await writeFileAtomic(path, migrated)
+    }).catch((error) => {
+      warn(`迁移记忆文件头失败（${target}）：${error instanceof Error ? error.message : error}`)
+    })
   }
 }
 
@@ -405,13 +573,15 @@ function scaffoldReadme(config) {
   return [
     '# 工作区会话记忆（dsh-memory）',
     '',
+    SCHEMA_MARKER,
+    '',
     '本目录由 DeepSeek Harness 的 `dsh-memory` 插件维护，全部是纯文本，可自由阅读、编辑、删除。',
     '',
     '| 文件 | 内容 |',
     '| --- | --- |',
     '| `MEMORY.md` | 长期事实、决定、偏好（agent 通过 `memory_note` 主动写入） |',
     '| `PROGRESS.md` | 任务进度与错误（agent 通过 `memory_note` 主动写入） |',
-    '| `index.md` | 会话索引（日期 + 会话短 id + 首条用户输入摘要，自动维护） |',
+    '| `index.md` | 会话索引（日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识；新写入的行必带完整 id，极老的行在日志已不存在时可能只有 slug）：同一会话跨日多份日志只保留一行、按会话开始时间排序 |',
     '| `TODOS.md` | 最近一次 `todo_write` 的待办快照（自动维护） |',
     '| `recaps/*.md` | 每次会话结束时的确定性摘要（自动维护） |',
     '| `sessions/*.md` | 每个会话每轮自动记录的关键信息（用户要点、助手结论、工具、错误、todo 进度） |',
@@ -428,8 +598,11 @@ function sessionIndexHeader() {
   return [
     '# 会话索引',
     '',
-    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id：首条用户输入摘要）。',
+    '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id（slug） 完整会话 id：首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识）。',
+    '> 本文件由插件整份重建，手工添加的行会被丢弃（删掉本文件后，下一次 root 会话首次落盘或该会话结束时会重扫重建）。',
+    '> 新写入的行必带完整会话 id；极老的行在对应日志已不存在时可能只有 slug，那种行不会被自动修复，只能手工删掉那一行。',
     '> 用于让新会话发现更早的历史；细节用 memory_search 检索。',
+    '',
     '',
   ].join('\n')
 }
@@ -441,39 +614,297 @@ function firstUserLine(text) {
 }
 
 /**
- * 为已有会话文件补建索引（只在 index.md 缺失时做一次，最多 200 个文件）。
- * 老工作区升级后不必等下一轮新会话才看到索引。
+ * 索引行解析：`- <date> <slug>[ <fullSessionId>]：<summary>`（完整 id 可缺省，兼容旧文件）。
+ * id 组只排除空白与全角冒号（行格式的分隔符），**不假设 id 的字符集**：真实 id 里有
+ * `_` / `:` / `/`，窄字符集会让这种行解析成 0 行，而 updateIndexLine 按解析结果整份
+ * 重渲染 → 日志已删的行就此永久消失（文件名侧已用 sha1 兜住，索引侧同样不该假设形状）。
  */
-async function ensureSessionIndexFile(dir) {
-  const indexPath = join(dir, INDEX_FILE)
-  if (await exists(indexPath)) return
-  const files = (await listSessionFiles(join(dir, 'sessions'))).slice(0, 200)
-  if (files.length === 0) return
-  const lines = []
-  for (const file of files) {
-    const text = await readIfExists(file.path)
-    const excerpt = clip(collapse(firstUserLine(text)), 80) || '（无文本）'
-    const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
-    lines.push(`- ${file.name.slice(0, 10)} ${slug}：${excerpt}`)
+function parseIndexEntries(text) {
+  const entries = []
+  for (const line of String(text ?? '').split(/\r?\n/u)) {
+    if (!line.startsWith('- ')) continue
+    const match = /^- (\d{4}-\d{2}-\d{2}) (\S+?)(?: ([^\s：]{8,}))?：(.*)$/u.exec(line)
+    if (match === null) continue
+    entries.push({
+      date: match[1],
+      slug: match[2],
+      id: match[3] ?? '',
+      summary: match[4],
+    })
   }
-  try {
-    // listSessionFiles 是新→旧，索引用旧→新，后续 appendIndexLine 才能保持时间顺序。
-    await writeFile(indexPath, `${sessionIndexHeader()}${lines.reverse().join('\n')}\n`, 'utf8')
-  } catch (error) {
-    warn(`写入会话索引失败：${error instanceof Error ? error.message : error}`)
+  return entries
+}
+
+/** 索引行渲染：`- <日期> <会话短 id（slug）>[ <完整会话 id>]：<摘要>`（完整 id 才是主键）。 */
+function renderIndexEntry(entry) {
+  const id = entry.id === '' ? '' : ` ${entry.id}`
+  return `- ${entry.date} ${entry.slug}${id}：${entry.summary}`
+}
+
+/**
+ * 两条摘要里候选是否"信息量更大"：带 recap 升级的（`（N 轮，状态）`）优先，其次更长的那条。
+ * 谓词语义（只回答"候选要不要顶掉当前"，不返回摘要本身），调用方各自决定怎么用。
+ */
+function betterSummary(candidate, current) {
+  if (current === undefined || current === '') return true
+  const upgraded = /（\d+ 轮，/u
+  const candidateUpgraded = upgraded.test(candidate)
+  if (candidateUpgraded !== upgraded.test(current)) return candidateUpgraded
+  return String(candidate).length > String(current).length
+}
+
+/** 同一会话合并多行时保留较早的日期：`YYYY-MM-DD` 直接字符串比较即可。 */
+function earlierDate(a, b) {
+  return String(a) <= String(b) ? a : b
+}
+
+/**
+ * 按文件路径排队的写锁：同一路径的读-改-写串行，不同路径互不阻塞。
+ * 链是**模块级**的，同一进程内所有 `apply()` 实例共享同一张表。
+ *
+ * 索引写入（reconcileSessionIndex 重建 / finalizeRecap 会话结束）过去各自读-改-写 index.md，
+ * 交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因；记忆文件更严重：
+ * 迁移（整份读 → 整份写回）与 memory_note（追加）交错时，追加的行会被整份写回抹掉。
+ * 所以锁按路径泛化，索引与记忆文件共用同一套排队语义。
+ */
+const pathWriteChains = new Map()
+function withPathLock(path, fn) {
+  const previous = pathWriteChains.get(path) ?? Promise.resolve()
+  const next = previous.then(fn, fn)
+  pathWriteChains.set(
+    path,
+    next.then(
+      () => {},
+      () => {},
+    ),
+  )
+  return next
+}
+/** 索引锁只是按路径锁的历史名字，语义完全一致。 */
+const withIndexLock = withPathLock
+
+/** 从会话日志头部取完整会话 id。 */
+function sessionIdOf(text) {
+  const match = /^- 会话：(.+?)\r?$/mu.exec(String(text ?? ''))
+  return match === null ? '' : match[1].trim()
+}
+
+/**
+ * 会话日志的**头部块**：第一个 `## 第 ` 轮次块之前的部分；日志还没有轮次块时再退一步，
+ * 在第一条 `- 用户：` 之前结束（正文从这里开始）。
+ * 边界必须收紧：归属只在这几行里有意义——正文是用户/助手的原话，手改或粘贴进来的
+ * 日志片段里完全可能出现一整行 `- 归属：subagent`，那不是"这个会话是子代理"的证据。
+ * 只按 `## 第 ` 切的话，**没有轮次块**的日志会把整份正文都当头部，这条证据就漏进来了。
+ */
+function headerBlockOf(text) {
+  const value = String(text ?? '')
+  const cut = value.search(/^## 第 |^- 用户：/mu)
+  return cut === -1 ? value : value.slice(0, cut)
+}
+
+/** 从会话日志头部取开始时间（`sessionHeader()` 写的是 `- 开始：YYYY-MM-DD HH:mm:ss`）。 */
+function sessionStartOf(text) {
+  const match = /^- 开始：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\r?$/mu.exec(String(text ?? ''))
+  return match === null ? '' : match[1]
+}
+
+/**
+ * 水位比较的容差（毫秒）。`utimes` 用「秒」这个数字参数写水位时能保住亚毫秒精度，
+ * 但文件系统与 double 的往返误差仍在 1e-4 ms 量级；判据用严格 `>` 比较时，这点误差
+ * 足以让"已经扫过的日志"永远比水位新一点点 → 又变成每次装载都重建。
+ * 容差只有 0.01 ms，比任何真实竞态窗口（一次重建是百毫秒级）小几个数量级。
+ */
+const INDEX_WATERMARK_SLACK_MS = 0.01
+
+/**
+ * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
+ * 判据（见 indexNeedsRebuild）只比较"有没有比水位更新的日志"，所以写盘这条路绝不能
+ * 把水位往前推到"现在"，否则两张账单：
+ *  ① 同一会话的后续轮次只 appendFile 推新日志、索引内容并不需要变（于是不写盘），
+ *     水位会一直停在第一次写盘的时刻 → 判据恒为真 → 每次装载都白扫一遍；
+ *  ② 扫描开始之后、写盘之前落盘的日志，会被一个比它更新的水位压在下面 → 永久进不了索引。
+ * 传数字秒（而不是 Date）是为了保住亚毫秒精度：`new Date(ms)` 只有毫秒分辨率，
+ * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
+ * 水位**不能落到未来**：日志 mtime 会因时钟回拨、快照恢复、共享盘时钟偏差而超前于墙钟，
+ * 若把它原样写成水位，之后所有正常时钟写入的日志都会被压在下面 → 永久漏索引。
+ * 所以这里统一 clamp 到 `Date.now() + 1`：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
+ * `+1` 正好抵消 `Date.now()` 的向下截断（同一毫秒内写下的日志 mtime 会比它大不到 1 ms），
+ * 上界因此仍是"同一毫秒内"，不会放大成可观测的漏索引窗口。
+ * 刻意不引入任何时钟全局（`performance` 之类）：那是裸全局，一旦运行时没有或异常，
+ * 错误会穿透 reconcile、被 ensureRoot 的 catch 误判成"目录不可写"而把整个工作区的记忆
+ * 悄悄搬到 fallback 目录（P2 级降级）。
+ * 水位写失败（Windows 上文件被别的句柄占着时 utimes 会 EPERM/EBUSY）只退化成"下次再扫一遍"，
+ * 不该把调用方的写路径搞挂，所以这里重试几次后只 warn。
+ */
+async function stampIndexWatermark(path, mtimeMs) {
+  if (!(mtimeMs > 0)) return
+  const seconds = Math.min(mtimeMs, Date.now() + 1) / 1000
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await utimes(path, seconds, seconds)
+      return
+    } catch (error) {
+      const code = error?.code
+      const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) {
+        warn(`索引水位更新失败（下次装载会重扫一次）：${error instanceof Error ? error.message : error}`)
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+    }
   }
 }
 
-/** 会话第一次被记录时追加一行索引；同一个会话只写一次。 */
-async function appendIndexLine(state, buffer) {
-  const indexPath = join(state.dir, INDEX_FILE)
-  const slug = str(state.slug, sessionSlug(state.sessionId))
-  const existing = await readIfExists(indexPath)
-  if (existing.includes(` ${slug}：`)) return
-  const first = collapse(buffer.users[0] ?? '')
-  const line = `- ${dayStamp(new Date(state.startedAt))} ${slug}：${clip(first, 80) || '（无文本）'}\n`
-  if (existing.trim() === '') await writeFile(indexPath, sessionIndexHeader(), 'utf8')
-  await appendFile(indexPath, line, 'utf8')
+/**
+ * 需要重建的四种情况：索引不存在 / 索引为零字节 / 索引只有表头而 sessions/ 里有日志 /
+ * sessions/ 里存在比**水位**更新的日志。
+ * 判据只读 stat（大小 + mtime）、readdir 与索引自身的文本（几百字节）——重建本身是
+ * O(所有日志)，不能每轮都付。索引的 mtime 是水位而不是写盘时刻，语义见 stampIndexWatermark。
+ */
+async function indexNeedsRebuild(dir) {
+  const indexPath = join(dir, INDEX_FILE)
+  let info
+  try {
+    info = await stat(indexPath)
+  } catch {
+    return true // 索引不存在
+  }
+  if (info.size === 0) return true // 索引为空（存在但一个字节都没有）
+  // files 复用一次 readdir，两个条件的判断共用，不为下面这条多扫一次目录。
+  const files = await listSessionFiles(join(dir, 'sessions'))
+  // 索引存在但一条会话行都没有，而 sessions/ 里有日志 —— 一定需要重建。
+  // 这是"同一毫秒"竞态留下的典型形状（见 appendTurn 的 force 注释）：ensureRoot 建出
+  // 只有表头的索引时 maxSeen = 0、水位没 stamp，紧接着落盘的日志 mtime 就可能不比它新，
+  // 于是"更比水位新"那条判据为假，空索引被当成新鲜 → 索引行永远进不去。
+  if (parseIndexEntries(await readIfExists(indexPath)).length === 0 && files.length > 0) return true
+  return files.some((file) => file.mtime > info.mtimeMs + INDEX_WATERMARK_SLACK_MS)
+}
+
+/**
+ * 索引重建：以**完整会话 id** 为唯一主键，把 sessions/ 里所有日志合并进 index.md。
+ *
+ * 两阶段：①先扫全部日志，得到 slug → {id, start, isSubagent, firstUser}；
+ * ②再按 id 归并既有行（老格式无 id 的行用 slug 反查 id 补齐），最后按开始时间升序渲染。
+ *
+ * 三个已知坑（都被真实数据踩过）：
+ *  - 子代理日志也曾被扫进索引 → 有 SUBAGENT_MARKER 的文件跳过，并清掉它已在索引里的行；
+ *  - 插件换过 slug 算法，同一会话会有两份不同 slug 的日志 → 只按 id 归并，slug 只作别名；
+ *  - 老格式行没有 id → 用 slug→id 映射就地补齐，而不是留在文件里当第二行。
+ */
+async function reconcileSessionIndex(dir, options = {}) {
+  const indexPath = join(dir, INDEX_FILE)
+  return withIndexLock(indexPath, async () => {
+    // 调用方刚写过日志时（appendTurn / finalizeRecap）传 force：不付判据的代价，
+    // 也避免"日志 mtime 与 index.md 写盘落在同一毫秒 → 判据为假 → 索引行永远丢失"。
+    // 装载路径（reconcileIndexOnLoad）**不传** force：那里正是要省掉全量扫描的地方。
+    if (options.force !== true && !(await indexNeedsRebuild(dir))) return readIfExists(indexPath)
+    const previousText = await readIfExists(indexPath)
+    // 按会话文件名（日期 + slug）排序：listSessionFiles 按 mtime 倒序，同一秒写入的
+    // 多个文件顺序不稳定，会让索引行顺序和测试断言都变成抽奖。
+    const files = (await listSessionFiles(join(dir, 'sessions')))
+      .slice()
+      .sort((a, b) => a.name.localeCompare(b.name))
+
+    // 阶段一：扫日志，建立 slug/id/开始时间/归属 的映射
+    const scanned = []
+    const slugToId = new Map()
+    const subagentKeys = new Set()
+    // 同一 session id 跨日落了两份文件、或插件换过 slug 算法落下两份日志时，索引行取
+    // **开始时间最早**那份的 date 与 firstUser：`- 开始：` 更早的才是第 1 轮，文件名排序
+    // 只是扫描顺序、不代表时序（`36c2af6a77`（第 10 轮）会排在 `6de9bb05`（第 1 轮）前面）。
+    // 索引行里保留的 date 也是较早那天，两者必须对齐，否则行里写 12-03、却按 12-04 排队。
+    const sessionMeta = new Map()
+    const rememberStart = (key, value, firstUser, date) => {
+      if (value === '') return
+      const previous = sessionMeta.get(key)
+      if (previous !== undefined && value >= previous.start) return
+      sessionMeta.set(key, { start: value, firstUser, date })
+    }
+    for (const file of files) {
+      const text = await readIfExists(file.path).catch(() => '')
+      if (text.trim() === '') continue
+      const id = sessionIdOf(text)
+      const slug = file.name.replace(/^\d{4}-\d{2}-\d{2}_/u, '').replace(/\.md$/u, '')
+      // 归属判定：**只在头部块里**、且按整行匹配。两条限制各挡一类误判——
+      //  · 整行匹配：正文里被 collapse() 压成单行的引用（`- 用户：… - 归属：subagent …`）
+      //    只是子串，不是证据；
+      //  · 头部块限定：手改/粘贴进轮次正文的一整行 `- 归属：subagent` 也不是证据，
+      //    否则那个 root 会话会从索引里被静默删掉（整份重建，行再也回不来）。
+      const isSubagent = /^- 归属：subagent\r?$/mu.test(headerBlockOf(text))
+      scanned.push({ id, slug, isSubagent, firstUser: firstUserLine(text), date: file.name.slice(0, 10) })
+      if (id !== '') slugToId.set(slug, id)
+      if (isSubagent) {
+        // 子代理行一律不进索引：按 id 与 slug 双份记账，老格式（无 id）的行也能被清掉。
+        if (id !== '') subagentKeys.add(`id:${id}`)
+        subagentKeys.add(`slug:${slug}`)
+      } else {
+        const start = sessionStartOf(text)
+        const firstUser = firstUserLine(text)
+        const date = file.name.slice(0, 10)
+        rememberStart(`slug:${slug}`, start, firstUser, date)
+        if (id !== '') rememberStart(`id:${id}`, start, firstUser, date)
+      }
+    }
+
+    // 阶段二：把既有行按 id 归并（无 id 的用 slug 反查）
+    const merged = new Map()
+    for (const entry of parseIndexEntries(previousText)) {
+      const resolvedId = entry.id !== '' ? entry.id : (slugToId.get(entry.slug) ?? '')
+      if (resolvedId !== '' && subagentKeys.has(`id:${resolvedId}`)) continue
+      if (resolvedId === '' && subagentKeys.has(`slug:${entry.slug}`)) continue
+      const key = resolvedId === '' ? `slug:${entry.slug}` : `id:${resolvedId}`
+      const existing = merged.get(key)
+      if (existing === undefined) {
+        merged.set(key, { date: entry.date, slug: entry.slug, id: resolvedId, summary: entry.summary })
+        continue
+      }
+      // 日期独立合并：谁胜出摘要不影响"保留较早那天"，结果与上一版 index.md 的行序无关。
+      existing.date = earlierDate(existing.date, entry.date)
+      // 摘要"信息更全"的那条胜出，slug/id 跟着胜出行走。
+      if (betterSummary(entry.summary, existing.summary)) {
+        existing.summary = entry.summary
+        existing.slug = entry.slug
+        existing.id = resolvedId
+      }
+    }
+
+    // 补齐日志里有、索引里没有的会话。日期与首问取**开始时间最早**那份日志的：
+    // scanned 里先出现的是文件名排序靠前的那份，未必是第 1 轮（见 rememberStart）。
+    for (const item of scanned) {
+      if (item.isSubagent) continue
+      const key = item.id === '' ? `slug:${item.slug}` : `id:${item.id}`
+      if (merged.has(key)) continue
+      const meta = sessionMeta.get(key)
+      const firstUser = meta?.firstUser || item.firstUser
+      merged.set(key, {
+        date: meta?.date ?? item.date,
+        slug: item.slug,
+        id: item.id,
+        summary: clip(collapse(firstUser), 80) || '（无文本）',
+      })
+    }
+
+    // 渲染：按开始时间升序（拿不到开始时间就用 date，字符串前缀比较天然同日靠前）。
+    // 键相同返回 0，靠 Array.prototype.sort 的稳定性保持 merged 的插入顺序。
+    const ordered = [...merged.values()].sort((a, b) => {
+      const ka = sessionMeta.get(a.id === '' ? `slug:${a.slug}` : `id:${a.id}`)?.start || a.date
+      const kb = sessionMeta.get(b.id === '' ? `slug:${b.slug}` : `id:${b.id}`)?.start || b.date
+      return ka === kb ? 0 : ka < kb ? -1 : 1
+    })
+    const lines = ordered.map(renderIndexEntry)
+    const next = `${sessionIndexHeader()}${lines.length > 0 ? `${lines.join('\n')}\n` : ''}`
+    // 整份重写必须原子：并发读者要么看到旧索引、要么看到新索引，不能看到写了一半的文件。
+    if (next !== previousText) await writeFileAtomic(indexPath, next)
+    // 水位 = 本次扫到的最大日志 mtime，而不是"内容最后变化时刻"：索引内容常常不变
+    // （同一会话后续轮次只追加日志），若只在写盘时更新 mtime，判据会恒为真、每次装载白扫。
+    // 顺带消掉"扫描窗口内落盘被漏掉"的竞态：扫描开始之后写入的日志 mtime 必然大于 maxSeen，
+    // 下一轮判据仍为真 → 自愈。
+    // stampIndexWatermark 内部还会把水位 clamp 到墙钟：日志 mtime 可能超前于墙钟（时钟回拨 /
+    // 快照恢复 / 共享盘时钟偏差），那种值一旦当水位，之后所有正常写入的日志都会被永久压在下面。
+    const maxSeen = files.reduce((newest, file) => Math.max(newest, file.mtime), 0)
+    await stampIndexWatermark(indexPath, maxSeen)
+    return next
+  })
 }
 
 /* ────────────────────────────── 归档目录 / 会话摘要 / 待办快照 ────────────────────────────── */
@@ -552,25 +983,37 @@ function buildIndexSummary(recap) {
   const parts = []
   if (first !== '') parts.push(first)
   if (last !== '' && last !== first) parts.push(`→ ${last}`)
-  return `- ${recap.date} ${recap.slug}：${parts.join(' ') || '（无文本）'}（${recap.turns} 轮，${recap.lastStatus}）`
+  return `${parts.join(' ') || '（无文本）'}（${recap.turns} 轮，${recap.lastStatus}）`
 }
 
-/** 把索引里该会话的行替换成带末轮/轮数/状态的摘要。 */
-function updateIndexLine(text, slug, summary) {
-  const lines = String(text ?? '').split(/\r?\n/u)
+/**
+ * 把某个会话的索引行摘要换成带末轮/轮数/状态的版本；按完整 id 优先匹配。
+ * 注意：入参是**整份 index.md**（含表头），所以返回值也必须恰好带一份表头，
+ * 否则 finalizeRecap 会把表头重复写进文件。
+ */
+function updateIndexLine(text, slug, summary, sessionId = '') {
+  const entries = parseIndexEntries(text)
   let found = false
-  const next = lines.map((line) => {
-    if (found || !line.startsWith('- ') || !line.includes(` ${slug}：`)) return line
+  const next = entries.map((entry) => {
+    if (found) return entry
+    const matches = sessionId !== '' && entry.id !== '' ? entry.id === sessionId : entry.slug === slug
+    if (!matches) return entry
     found = true
-    return summary
+    return {
+      date: entry.date,
+      slug: entry.slug,
+      id: entry.id === '' ? sessionId : entry.id,
+      summary,
+    }
   })
-  if (!found) return `${String(text ?? '').trimEnd()}\n${summary}\n`
-  return `${next.join('\n').replace(/\n+$/u, '')}\n`
+  if (!found) next.push({ date: dayStamp(new Date()), slug, id: sessionId, summary })
+  return `${sessionIndexHeader()}${next.length > 0 ? `${next.map(renderIndexEntry).join('\n')}\n` : ''}`
 }
 
 /** 会话结束：写 recaps/<date>_<slug>.md，并把索引行升级成“首问 → 末问（N 轮，状态）”。 */
 async function finalizeRecap(recap) {
   if (recap === null || recap === undefined || recap.human !== true) return
+  if (recap.isRoot === false) return
   const recapsDir = join(recap.dir, RECAP_DIR)
   await mkdir(recapsDir, { recursive: true })
   const tools = [...recap.tools.entries()]
@@ -586,17 +1029,28 @@ async function finalizeRecap(recap) {
   ]
   if (recap.lastAssistant !== '') lines.push(`- 最后结论：${clip(collapse(recap.lastAssistant), 200)}`)
   lines.push(`- 工具：${clip(tools, 200) || '无'}`, `- 错误：${recap.errors} 次`, '')
-  await writeFile(join(recapsDir, `${recap.date}_${recap.slug}.md`), lines.join('\n'), 'utf8')
+  // 同一会话可能二次 finalize（插件重载后的 agent/disposed、同 session id 重新 install 再结束），
+  // 两次都会整份重写同一路径；而 latestRecap() / buildDigest() / memory_search 随时可能读它。
+  // 裸 writeFile 会先截断再写，读者能读到半份。与 index.md 同一做法：按路径排队的写锁
+  // 串行化同一路径的写，写本身走原子写（同目录临时文件 + rename），读者要么旧全文要么新全文。
+  const recapPath = join(recapsDir, `${recap.date}_${recap.slug}.md`)
+  const recapText = lines.join('\n')
+  await withPathLock(recapPath, () => writeFileAtomic(recapPath, recapText))
 
   const indexPath = join(recap.dir, INDEX_FILE)
-  const indexText = await readIfExists(indexPath)
-  const summary = buildIndexSummary(recap)
-  if (indexText.trim() === '') {
-    await writeFile(indexPath, `${sessionIndexHeader()}${summary}\n`, 'utf8')
-  } else {
-    const updated = updateIndexLine(indexText, recap.slug, summary)
-    if (updated !== indexText) await writeFile(indexPath, updated, 'utf8')
-  }
+  // force：这一条路径自己刚写过 recap / 会话日志，跟 appendTurn 同理不吃水位早退判据。
+  await reconcileSessionIndex(recap.dir, { force: true })
+  await withIndexLock(indexPath, async () => {
+    const text = await readIfExists(indexPath)
+    const updated = updateIndexLine(text, recap.slug, buildIndexSummary(recap), recap.sessionId)
+    if (updated === text) return
+    // 这一笔只升级索引行，不重新扫日志，所以写盘后要把**水位放回原值**：水位是
+    // "已扫到的最晚日志 mtime"，被这笔写推到"现在"会把扫描窗口内落盘的日志永久埋掉
+    // （语义见 stampIndexWatermark；那里同时负责把放回去的水位 clamp 到墙钟）。
+    const watermark = await stat(indexPath).then((info) => info.mtimeMs).catch(() => 0)
+    await writeFileAtomic(indexPath, updated)
+    await stampIndexWatermark(indexPath, watermark)
+  })
 }
 
 /** 待办快照：把最近一次 todo_write 写成 TODOS.md（每次更新覆盖）。 */
@@ -624,7 +1078,9 @@ async function writeTodoSnapshot(state) {
     '',
   ].join('\n')
   state.todoChain = (state.todoChain ?? Promise.resolve())
-    .then(() => writeFile(join(state.dir, TODOS_FILE), body, 'utf8'))
+    // 整份快照重写 → 走原子写。这里**不需要**路径写锁：内容完全由本轮 todos 决定，
+    // 没有"读-改-写"，丢的只可能是同一会话里更旧的一次快照，而那本来就是要被覆盖的。
+    .then(() => writeFileAtomic(join(state.dir, TODOS_FILE), body))
     .catch((error) => warn(`写入待办快照失败：${error instanceof Error ? error.message : error}`))
   return state.todoChain
 }
@@ -864,7 +1320,7 @@ async function buildDigest(state, config) {
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
       include.push(
-        `## 会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
+        `## 会话索引（日期 slug [完整会话 id]：摘要；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
       )
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
@@ -1086,16 +1542,22 @@ function buildTurnEntry(buffer, config) {
 }
 
 function sessionHeader(state) {
-  return [
+  const lines = [
     `# 会话记录 · ${dayStamp(new Date(state.startedAt))}`,
     '',
     `- 工作区：${state.cwd}`,
     `- 会话：${state.sessionId}`,
     `- 开始：${stamp(new Date(state.startedAt))}`,
-    '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
-    '',
-    '',
-  ].join('\n')
+  ]
+  // 归属标记：索引重建靠它把子代理日志排除在外（见 SUBAGENT_MARKER），所以只有能
+  // 明确判定为子代理（isRoot === false）时才写。缺失标记的旧日志按 root 处理。
+  if (state.isRoot === false) {
+    lines.push(SUBAGENT_MARKER)
+    // str() 兜底：手工构造的 state 里 parentSession 可能是 undefined，绝不能写出 `- 父会话：undefined`。
+    if (str(state.parentSession) !== '') lines.push(`- 父会话：${str(state.parentSession)}`)
+  }
+  lines.push('- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。', '', '')
+  return lines.join('\n')
 }
 
 /** 从已有会话文件恢复「已写轮次」：本次运行只需读一次文件，之后走内存 Set。 */
@@ -1132,8 +1594,13 @@ async function appendTurn(state, buffer, config) {
       if (state.writtenTurns.has(buffer.turn)) return
       await appendFile(state.sessionFile, entry, 'utf8')
       state.writtenTurns.add(buffer.turn)
-      if (state.indexed !== true) {
-        await appendIndexLine(state, buffer)
+      // 索引是工作区级产物：子代理只留自己的 sessions/*.md，不拥有 index.md。
+      // 用 `!== false` 而不是 `=== true`：自检里手工构造的 state 没有 isRoot 字段，
+      // 旧语义必须继续可用。
+      // force：这里刚刚 appendFile 过日志，判据（"有比水位更新的日志"）在同一毫秒落盘时
+      // 会是假，不能靠它决定要不要重建 —— 内容变了是事实，不是要问的问题。
+      if (state.isRoot !== false && state.indexed !== true) {
+        await reconcileSessionIndex(state.dir, { force: true })
         state.indexed = true
       }
     })
@@ -1219,8 +1686,10 @@ export function apply(ctx, rawConfig) {
       }
       if (event.type === 'todo/write' && Array.isArray(event.data?.todos)) {
         // 待办快照只由 root 会话代表整个工作区写，避免子代理覆盖。
+        // 用 `!== false` 而不是 truthy 判断：手搓 state 缺 isRoot 字段时按 root（与本文件
+        // 其余门控同一口径；把 `state.isRoot` 直接当条件会把这类 state 静默当成子代理）。
         state.lastTodos = event.data.todos
-        if (state.isRoot) void writeTodoSnapshot(state)
+        if (state.isRoot !== false) void writeTodoSnapshot(state)
       }
       if (state.buffer === null || state.buffer === undefined) {
         // 中途装载：turn/start 之前的事件不补，turn/end 时统一 recoverBuffer。
@@ -1254,12 +1723,10 @@ export function apply(ctx, rawConfig) {
       const cwd = resolveCwd(agent)
       if (cwd === '') return
 
-      let isRoot = false
-      try {
-        isRoot = ctx.agents.roots().includes(agent)
-      } catch {
-        isRoot = true
-      }
+      // 归属判定只认会话记录里的显式标记（origin / parentSession / delegationDepth），
+      // ctx.agents.roots() 仅用于正向确认 root——实测该运行时对子代理也会返回 true。
+      const originInfo = resolveSessionOrigin(session, agent, () => ctx.agents.roots())
+      const isRoot = originInfo.isRoot
 
       const state = {
         agent,
@@ -1270,6 +1737,9 @@ export function apply(ctx, rawConfig) {
         slug: sessionSlug(session.id ?? agent.id),
         startedAt: Number(session.header?.createdAt) || Date.now(),
         isRoot,
+        origin: originInfo.origin,
+        delegationDepth: originInfo.delegationDepth,
+        parentSession: str(session?.parentSession, str(session?.header?.parentSession, '')),
         capture: config.capture && (isRoot || config.captureSubagents),
         digest: '',
         buffer: null,
@@ -1301,6 +1771,7 @@ export function apply(ctx, rawConfig) {
         turns: 0,
         errors: 0,
         tools: new Map(),
+        isRoot: state.isRoot,
         human: false,
       }
       recapsBySession.set(state.sessionId, state.recap)
@@ -1308,7 +1779,10 @@ export function apply(ctx, rawConfig) {
       const dispose = agentCtx.effect(() => {
         const disposers = []
         try {
-          if (config.inject && (state.isRoot || config.injectSubagents)) {
+          // 归属门控统一用 `state.isRoot !== false`：与 appendTurn、reconcileIndexOnLoad、
+          // TODOS.md 快照同一口径 —— 手搓 state 缺 isRoot 字段时按 root（"拿不到标记一律
+          // root"），把 `state.isRoot` 直接当条件会把这类 state 静默当成子代理而不注入。
+          if (config.inject && (state.isRoot !== false || config.injectSubagents)) {
             // 通过 ctx.get 取服务，避免依赖调用链上某个祖先 fiber 是否 inject 了 systemPrompt；
             // 拿不到时退回属性访问（兼容旧运行时）。
             const prompt =
@@ -1381,6 +1855,10 @@ export function apply(ctx, rawConfig) {
   })
 
   // 会话结束：把确定性摘要落盘（agent 作用域已卸载，所以用独立 map 而不是 state）。
+  // 归属门控只有一处：`finalizeRecap()` 自己查 `isRoot === false`。这里刻意**不**再判一次——
+  // 那条判据与 finalizeRecap 里那条完全等价（两处早退都在任何副作用之前），留着只会多一处
+  // 永远无法被测试单独钉住的死代码；而 `recapsBySession` 的另一个遍历点（插件卸载循环）
+  // 本来就只依赖 finalizeRecap 那道闸，故一致。
   const stopDisposed = ctx.on('agent/disposed', ({ agent }) => {
     try {
       const id = String(agent?.session?.id ?? '')
@@ -1461,21 +1939,24 @@ export function apply(ctx, rawConfig) {
       const file = join(state.dir, target)
       const label = KIND_LABELS[kind] ?? KIND_LABELS.note
       const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}`
-      const existing = await readIfExists(file)
-      // 骨架文件可能已由新会话创建；只有缺失或为空时才补表头。
-      if (existing.trim() === '') await writeFile(file, docHeader(target, state), 'utf8')
       // 查重：同一 kind 下正文完全相同就不重复写，避免同一结论反复占用注入预算。
       const marker = `[${label}] ${body}`
-      const duplicate = existing
-        .split(/\r?\n/u)
-        .some((line) => line.startsWith('- ') && line.includes(marker))
-      if (duplicate) {
-        return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: true }
-      }
       const line = `- ${stamp()} ${marker}\n`
-      await appendFile(file, line, 'utf8')
-      await refreshDigest(state)
-      return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: false }
+      // 「读 → 补表头 → 查重 → 追加」必须与迁移这类整份重写共用同一把路径写锁：
+      // 追加本身不会覆盖，但整份写回会把锁外追加的行抹掉，那是静默丢数据。
+      const added = await withPathLock(file, async () => {
+        const current = await readIfExists(file)
+        // 骨架文件可能已由新会话创建；只有缺失或为空时才补表头。
+        if (current.trim() === '') await writeFileAtomic(file, docHeader(target, state))
+        const duplicate = current
+          .split(/\r?\n/u)
+          .some((item) => item.startsWith('- ') && item.includes(marker))
+        if (duplicate) return false
+        await appendFile(file, line, 'utf8')
+        return true
+      })
+      if (added) await refreshDigest(state)
+      return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: added === false }
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -1639,6 +2120,8 @@ export function apply(ctx, rawConfig) {
           'eventCount',
           'injectMode',
           'query',
+          'origin',
+          'delegationDepth',
         ],
         properties: {
           dir: { type: 'string' },
@@ -1655,6 +2138,9 @@ export function apply(ctx, rawConfig) {
           eventCount: { type: 'integer' },
           injectMode: { type: 'string' },
           query: { type: 'string' },
+          // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
+          origin: { type: 'string' },
+          delegationDepth: { type: 'integer' },
         },
       },
       render: (_args, value) => [
@@ -1667,6 +2153,7 @@ export function apply(ctx, rawConfig) {
             `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
             `注入上下文：${value.digestChars} 字符`,
             `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
+            `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
             `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
             '—— 注入内容 ——',
             value.digest,
@@ -1698,6 +2185,8 @@ export function apply(ctx, rawConfig) {
         eventCount: state.eventCount ?? 0,
         injectMode: config.injectMode,
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
+        origin: state.origin ?? 'unknown',
+        delegationDepth: state.delegationDepth ?? 0,
       }
     },
     presentCall: () => ({ card: 'generic', title: '查看工作区记忆', kind: 'read' }),
@@ -1764,6 +2253,7 @@ function docHeader(target, state) {
 export const __test = {
   resolveConfig,
   sessionSlug,
+  resolveSessionOrigin,
   buildDigest,
   buildTurnEntry,
   newBuffer,
@@ -1771,6 +2261,9 @@ export const __test = {
   recoverBuffer,
   appendTurn,
   ensureRoot,
+  syncScaffoldFiles,
+  withPathLock,
+  writeFileAtomic,
   splitTurnBlocks,
   queryTerms,
   scoreTerms,
@@ -1787,5 +2280,9 @@ export const __test = {
   writeTodoSnapshot,
   renderTodoLines,
   updateIndexLine,
+  parseIndexEntries,
+  indexNeedsRebuild,
+  reconcileSessionIndex,
+  sessionHeader,
   NOTE_TEXT_LIMIT,
 }

@@ -29,7 +29,7 @@ DSH 开新会话时，agent 对上一个会话聊了什么一无所知：为什�
 | 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里按关键字检索，返回 `文件:行号: 内容` |
 | 查看状态 | 模型调用 `memory_status` | 显示记忆目录、会话数、以及新会话将看到的确切注入内容 |
 | 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，同样的字符预算装更相关的内容 |
-| 会话索引 | 自动，写入该会话首轮时更新 `index.md` | 日期 + 会话短 id + 首条用户输入，让新会话发现超出扫描范围的更早历史 |
+| 会话索引 | 自动，幂等重建 `index.md`（会话首轮落盘 + 会话结束；装载时仅对该工作区的第一个会话） | 日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入（完整 id 才是主键），让新会话发现超出扫描范围的更早历史；同一会话跨日多份日志只保留一行、按会话开始时间排序 |
 | 会话摘要 | 自动，会话结束（`agent/disposed`） | 轮数 / 首末问 / 最后结论 / 状态写入 `recaps/`，下次会话注入“上次会话摘要” |
 | 待办快照 | 自动，收到 `todo/write` | root 会话把最近待办写成 `TODOS.md`，开工就能看到“手上还有什么” |
 | 归档目录接入 | 自动，配置 `archiveDirs`（如 `["docs/session-log"]`） | 注入“最近归档”（文件名 + 标题），并让 `memory_search` 检索人工归档长文 |
@@ -71,16 +71,20 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 <工作区>/.dsh-memory/
 ├─ MEMORY.md              # 长期事实 / 决定 / 偏好（agent 通过 memory_note 主动写入）
 ├─ PROGRESS.md            # 任务进度 / 错误 / 待办（同样由 memory_note 写入）
-├─ index.md               # 会话索引：日期 + 会话短 id + 首条用户输入（自动维护）
+├─ index.md               # 会话索引：日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入（插件整份重建）
 ├─ TODOS.md               # 最近一次 todo 快照（自动维护）
 ├─ recaps/                # 每次会话结束的确定性摘要（自动维护）
-├─ README.md              # 目录说明（首次自动创建）
+├─ README.md              # 目录说明（插件生成；首次自动创建，schema 升级时整份重写）
 ├─ .gitignore             # 内容为 *，因此数据永远不会进 git
 └─ sessions/
    └─ 2026-10-25_ab12cd34.md   # 该会话每轮自动追加的记录
 ```
 
 骨架文件只有标题和说明，**正文为空时不会注入上下文**（不会把空模板塞给模型）；第一次 `memory_note` 或手动编辑后正文才开始出现。可用 `scaffoldDocs: false` 关掉自动建骨架。
+
+**`index.md` 是整份重建的**：每行 `日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入摘要`，由插件按 `sessions/*.md` 原子重写，**手工加进去的行会被丢弃**。行里的 slug 是历史遗留的第二标识，**完整会话 id 才是主键**（按它归并、去重、排序）。新写入的行必带完整会话 id；极老的行在对应日志已不存在时可能只有 slug，那种行不会被自动修复，只能手工删掉那一行（删掉后不会再被加回来）。**注意孤儿 slug 行的另一种形状**：这种"无完整 id 且 slug 已无对应日志"的老行，如果该会话后来又结束了并写了 recap（索引行按完整 id 升级），索引里就会出现两行——一行无 id、一行带 id。插件不会自动收拾，手工删掉无 id 那行即可（删除后不会再被加回来）。重建前有个"是否需要"判据：索引不存在 / 为零字节 / **只有表头而 `sessions/` 里已有日志** / 或 `sessions/` 里存在比索引 mtime 更新的日志时才重建，**索引比所有会话日志新时直接跳过**（省掉一次全量扫描）。索引的 mtime 就是"已扫到的最晚日志时间"（水位，clamp 到墙钟）。刚写过日志的两条路径（每轮落盘的首轮、会话结束）**不问判据**：它们知道自己刚改了内容，直接整份重建——否则日志与索引落在同一毫秒时，"日志比水位新"会为假，那一行就永远进不了索引。
+
+> **逃生口**：如果索引内容陈旧（手工删过日志、从备份恢复了旧日志），**删掉 `index.md`** 即可——它会在**下一次 root 会话的首次落盘（首轮 `turn/end`）或该会话结束（`agent/disposed`）**时按现有 `sessions/*.md` 重建（子代理会话两条都不触发，索引本来就归 root 所有）；会话记录本体不受影响。注意**装载路径只在同一进程内对该工作区的第一个会话**重建一次（记忆目录在进程内有缓存），所以删完后紧接着开的新会话不会立刻重建；想马上恢复、又不想等落盘，重启 Harness 让缓存失效即可（缓存的首装不是原子的：两个会话在同一 tick 各自 `agent/created` 时可能都 miss、各跑一次 `ensureRoot`，于是多扫一次——只影响性能，正确性由路径写锁与幂等重建保证）。`capture: false` 或整场没有真人轮次时上面两条都不会触发，同样需要重启。
 
 会话日志长这样（纯文本，直接看、直接改、直接删）：
 
@@ -105,6 +109,15 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 - 错误：`pwsh` 首次执行超时，重跑后通过
 - 状态：完成
 ```
+
+头部里 **只有子代理会话**才会多出这两行（root 会话没有，缺标记一律按 root 处理）：
+
+```markdown
+- 归属：subagent
+- 父会话：session-0199…
+```
+
+`- 归属：subagent` 是索引重建时的过滤依据：带这行的日志不进 `index.md`，且索引里已有的同名旧行会被清掉（见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）。`- 父会话：` 只用于人读与排查。
 
 新会话开始时，这些内容会以 `<dsh_memory>` 块进入模型上下文（默认上限 8000 字符）：
 
@@ -162,7 +175,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | --- | --- |
 | `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true` |
 | `memory_search` | 在 MEMORY / PROGRESS / sessions 里按关键字检索（大小写不敏感的子串匹配），返回命中位置 |
-| `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本 |
+| `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理” |
 
 ## 隐私与安全
 
