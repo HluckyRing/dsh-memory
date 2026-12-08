@@ -1285,6 +1285,179 @@ try {
     assert.equal(entries[0].summary, shortRecap, 'the recap upgraded summary must win over the longer manual one')
   })
 
+  /**
+   * 用 fake ctx 走真实 apply() 注册工具，并等异步 install 把 state 装好。
+   * T2a 必须由 memory_note 工具驱动并发：裸 appendFile 不持锁，
+   * 那样测的是"绕过锁会不会丢"，不是本任务要保证的语义。
+   */
+  const mountTools = async (mountCwd, sessionId) => {
+    const tools = new Map()
+    const agent = {
+      id: `agent-${sessionId}`,
+      session: {
+        id: sessionId,
+        header: { cwd: mountCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    let dir = ''
+    for (let i = 0; i < 100 && dir === ''; i += 1) {
+      try {
+        dir = (await tools.get('memory_status').execute({}, { agent })).dir
+      } catch {
+        /* 工具还没装好 state：稍等重试 */
+      }
+      if (dir === '') await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    if (dir === '') {
+      dispose()
+      throw new Error('tool install did not settle')
+    }
+    return { tools, agent, dir, dispose }
+  }
+
+  await test('T2a 迁移不会吞掉并发追加的 note', async () => {
+    // 上游实测：数万行的 MEMORY.md + 并发追加 400 条只剩 397 条。
+    // 病因是「整份读 → 整份写回」的迁移与 memory_note 的追加交错：迁移写回时
+    // 用的是读到的旧内容，把这段时间追加的行整段抹掉，且不报任何错。
+    const raceCwd = join(root, 'race-workspace')
+    await mkdir(raceCwd, { recursive: true })
+    const { tools, agent, dir, dispose } = await mountTools(raceCwd, 'session-race-0001')
+    try {
+      const note = tools.get('memory_note')
+      assert.ok(note, 'memory_note must be registered')
+      // 文件必须有足够体量：小文件的 readFile→writeFile 只隔一个 tick，交错窗口几乎为零，
+      // 真实事故里的陈旧文件是数万行，这里按同一形状造 20000 行历史条目。
+      const filler = Array.from({ length: 20000 }, (_, i) => `- 2026-01-01 [事实] 历史条目 ${i}`).join('\n')
+      await writeFile(
+        join(dir, 'MEMORY.md'),
+        [
+          '# 长期记忆',
+          '',
+          '> 由 workspace-memory 维护：跨会话的长期事实、决定、偏好。纯文本，可自由编辑。',
+          `> 工作区：${raceCwd}`,
+          '',
+          filler,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const marks = Array.from({ length: 200 }, (_, i) => `标记 T2A-${i}-END`)
+      await Promise.all([
+        t.syncScaffoldFiles(dir, config),
+        ...marks.map((mark) => note.execute({ text: mark, kind: 'fact' }, { agent })),
+      ])
+      const text = await readFile(join(dir, 'MEMORY.md'), 'utf8')
+      const missing = marks.filter((mark) => !text.includes(mark))
+      assert.deepEqual(missing, [], `concurrent notes must survive the migration (lost ${missing.length}/200)`)
+      assert.match(text, /^> 由 dsh-memory 维护：/mu, 'the generated header must be migrated')
+      assert.doesNotMatch(text, /由 workspace-memory 维护/u)
+      assert.match(text, /历史条目 19999/u, 'body entries must survive the migration')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('T2b 只改插件生成的说明行', async () => {
+    // `>` 是合法 Markdown 引用：用户写的引用块可能提到旧插件名，
+    // 按 `>` 前缀一刀切会把用户历史备注改成语义错误。
+    const cwd = join(root, 'migrate-lines-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    const userQuote = '> 历史备注：workspace-memory 时代的约定，部署走蓝绿'
+    const noteBody = '- 2026-10-01 [事实] workspace-memory 时代的正文条目'
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      [
+        '# 长期记忆',
+        '',
+        '> 由 workspace-memory 维护：跨会话的长期事实、决定、偏好。纯文本，可自由编辑。',
+        '> 工作区：D:\\old',
+        '',
+        userQuote,
+        '',
+        noteBody,
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await t.syncScaffoldFiles(dir, config)
+    const memory = await readFile(join(dir, 'MEMORY.md'), 'utf8')
+    assert.ok(memory.includes(userQuote), 'a user markdown quote must be preserved verbatim')
+    assert.ok(memory.includes(noteBody), 'a note body must be preserved verbatim')
+    assert.match(memory, /^> 由 dsh-memory 维护：/mu, 'the generated "由 … 维护" line must be migrated')
+  })
+
+  await test('T2c 原子写不留半成品', async () => {
+    const cwd = join(root, 'atomic-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n> 由 workspace-memory 维护：跨会话的长期事实。\n\n- 2026-10-01 [事实] 一条正文\n',
+      'utf8',
+    )
+    await writeFile(join(dir, 'README.md'), '# 工作区会话记忆（workspace-memory）\n\n由 workspace-memory 维护。\n', 'utf8')
+    // 三条整份写路径都跑到：骨架表头创建（PROGRESS.md 缺失）、README 重写、MEMORY 迁移
+    await t.ensureRoot({ cwd, dir: '' }, config)
+    // 整份重写都走过 writeFileAtomic：目录里不能留下任何 *.tmp-* 半成品
+    const leftovers = (await readdir(dir)).filter((name) => name.includes('.tmp-'))
+    assert.deepEqual(leftovers, [], `atomic writes must not leave temp files behind: ${leftovers.join(', ')}`)
+    // 同时确认三处写都真的发生了（否则"没有 tmp"只是因为根本没写）
+    assert.match(await readFile(join(dir, 'MEMORY.md'), 'utf8'), /^> 由 dsh-memory 维护：/mu)
+    assert.match(await readFile(join(dir, 'README.md'), 'utf8'), /dsh-memory:schema 2/u)
+    assert.match(await readFile(join(dir, 'PROGRESS.md'), 'utf8'), /# 任务进度/u)
+  })
+
+  await test('T2d 迁移靠 rename 换文件，不原地截断目标文件', async () => {
+    // 原子写要保证并发读者只会看到「旧的完整内容」或「新的完整内容」，
+    // 否则 reader 会读到 truncate 到一半的文件。这条用文件身份(ino)锁住语义：
+    // rename 换上来的是新文件，原地 writeFile 会保留同一个 inode。
+    const cwd = join(root, 'atomic-identity-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    await mkdir(join(dir, 'sessions'), { recursive: true })
+    const target = join(dir, 'MEMORY.md')
+    const tail = '- 2026-10-01 [事实] 迁移期间读者不能看到半份文件'
+    await writeFile(
+      target,
+      ['# 长期记忆', '', '> 由 workspace-memory 维护：跨会话的长期事实。', '', tail, ''].join('\n'),
+      'utf8',
+    )
+    const before = await stat(target)
+    await t.syncScaffoldFiles(dir, config)
+    const after = await stat(target)
+    const text = await readFile(target, 'utf8')
+    assert.match(text, /^> 由 dsh-memory 维护：/mu, 'migration must still happen')
+    assert.ok(text.includes(tail), 'the whole body must survive the atomic swap')
+    assert.notEqual(before.ino, 0, 'the filesystem must report a file identity for this assertion')
+    assert.notEqual(
+      after.ino,
+      before.ino,
+      'the migrated file must be a new file swapped in by rename, not the old file truncated in place',
+    )
+  })
+
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
     const makeHarness = (rawConfig) => {
       const ownCwd = join(root, `sub-workspace-${Object.keys(rawConfig).join('')}`)

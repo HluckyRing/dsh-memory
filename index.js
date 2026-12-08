@@ -17,7 +17,7 @@
  * 只写文本，不引入任何第三方依赖，也不修改会话日志。
  */
 
-import { appendFile, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
@@ -358,6 +358,38 @@ async function readIfExists(path) {
   }
 }
 
+/**
+ * 原子写：先写同目录临时文件再 rename，避免"写一半"被读走。
+ * 临时名带 pid 与时间戳，同一路径上的并发写不会互相覆盖临时文件；
+ * rename 失败要顺手删掉临时文件，否则目录里会一直堆半成品。
+ *
+ * Windows 特例：目标文件正被别的句柄打开时，`MoveFileEx` 会瞬时返回
+ * EPERM/EACCES/EBUSY（实测与本文件的并发读交错时约一半概率失败，而读句柄
+ * 很快就会关掉），所以这里退避重试几次；用完仍失败才抛。没有读取者时
+ * 第一次就成功，开销只是一次内联判断。
+ */
+const ATOMIC_RENAME_ATTEMPTS = 10
+async function writeFileAtomic(path, text) {
+  const temp = `${path}.tmp-${process.pid}-${Date.now()}`
+  await writeFile(temp, text, 'utf8')
+  try {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(temp, path)
+        return
+      } catch (error) {
+        const code = error?.code
+        const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+        if (!transient || attempt >= ATOMIC_RENAME_ATTEMPTS - 1) throw error
+        await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+      }
+    }
+  } catch (error) {
+    await unlink(temp).catch(() => {})
+    throw error
+  }
+}
+
 async function exists(path) {
   try {
     await stat(path)
@@ -438,11 +470,22 @@ async function scaffoldDocs(dir, state, config) {
   for (const target of ['MEMORY.md', 'PROGRESS.md']) {
     const path = join(dir, target)
     try {
-      if (!(await exists(path))) await writeFile(path, docHeader(target, state), 'utf8')
+      // "存在性检查 + 整份写表头"也是读-改-写，必须进同一把路径锁：
+      // 新会话装载与 memory_note 并发时，锁外写回会把刚追加的 note 抹掉。
+      await withPathLock(path, async () => {
+        if (await exists(path)) return
+        await writeFileAtomic(path, docHeader(target, state))
+      })
     } catch (error) {
       warn(`创建记忆骨架失败（${target}）：${error instanceof Error ? error.message : error}`)
     }
   }
+}
+
+/** 只匹配插件自己生成的说明行：`> 由 … 维护：…` 与 `> 工作区：…`。 */
+function isGeneratedHeaderLine(line) {
+  const trimmed = line.trimStart()
+  return /^> 由 .*维护：/u.test(trimmed) || /^> 工作区：/u.test(trimmed)
 }
 
 /**
@@ -450,27 +493,34 @@ async function scaffoldDocs(dir, state, config) {
  * 升级后永久陈旧（真实工作区里 README 还写着已废弃的 workspace-memory，
  * 且缺 index.md / TODOS.md / recaps 三行）。这里按 schema 标记做原地升级，
  * 只重写头部说明区块，正文条目一律不动。
+ *
+ * 两处写都是**整份重写**，因此必须与 memory_note 的追加共用同一把路径写锁，
+ * 并且在锁内**重读**：锁外读到的内容可能已经被别的写入改过，
+ * 拿旧内容算迁移文本再整份写回，等于把这段时间追加的行静默抹掉。
  */
 async function syncScaffoldFiles(dir, config) {
   const readmePath = join(dir, 'README.md')
-  const readme = await readIfExists(readmePath)
-  if (!readme.includes(SCHEMA_MARKER)) {
-    await writeFile(readmePath, scaffoldReadme(config), 'utf8').catch((error) => {
-      warn(`重写记忆目录说明失败：${error instanceof Error ? error.message : error}`)
-    })
-  }
+  await withPathLock(readmePath, async () => {
+    const current = await readIfExists(readmePath)
+    if (current.includes(SCHEMA_MARKER)) return
+    await writeFileAtomic(readmePath, scaffoldReadme(config))
+  }).catch((error) => {
+    warn(`重写记忆目录说明失败：${error instanceof Error ? error.message : error}`)
+  })
   for (const target of ['MEMORY.md', 'PROGRESS.md']) {
     const path = join(dir, target)
-    const text = await readIfExists(path)
-    if (text === '' || !text.includes('workspace-memory')) continue
-    // 只改 `>` 开头说明行：记忆条目正文里可能合法地提到旧插件名，
-    // 改写用户内容是不可接受的。
-    const migrated = text
-      .split(/\r?\n/u)
-      .map((line) => (line.trimStart().startsWith('>') ? line.replace(/workspace-memory/gu, 'dsh-memory') : line))
-      .join('\n')
-    if (migrated === text) continue
-    await writeFile(path, migrated, 'utf8').catch((error) => {
+    await withPathLock(path, async () => {
+      const current = await readIfExists(path)
+      if (current === '' || !current.includes('workspace-memory')) return
+      // 只改插件自己生成的说明行：`>` 是合法 Markdown 引用，用户写的引用块里
+      // 可能合法地提到旧插件名，按前缀一刀切会改写用户历史备注的语义。
+      const migrated = current
+        .split(/\r?\n/u)
+        .map((line) => (isGeneratedHeaderLine(line) ? line.replace(/workspace-memory/gu, 'dsh-memory') : line))
+        .join('\n')
+      if (migrated === current) return
+      await writeFileAtomic(path, migrated)
+    }).catch((error) => {
       warn(`迁移记忆文件头失败（${target}）：${error instanceof Error ? error.message : error}`)
     })
   }
@@ -557,15 +607,18 @@ function earlierDate(a, b) {
 }
 
 /**
- * 索引写入串行锁：appendIndexLine（首轮）与 finalizeRecap（会话结束）过去各自
- * 读-改-写 index.md，交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因。
- * 现在所有写入都排进同一条按路径的 Promise 队列。
+ * 按文件路径排队的写锁：同一路径的读-改-写串行，不同路径互不阻塞。
+ *
+ * 索引写入（appendIndexLine 首轮 / finalizeRecap 会话结束）过去各自读-改-写 index.md，
+ * 交错时会把对方的行覆盖掉，这就是索引里同一会话出现两行的原因；记忆文件更严重：
+ * 迁移（整份读 → 整份写回）与 memory_note（追加）交错时，追加的行会被整份写回抹掉。
+ * 所以锁按路径泛化，索引与记忆文件共用同一套排队语义。
  */
-const indexWriteChains = new Map()
-function withIndexLock(path, fn) {
-  const previous = indexWriteChains.get(path) ?? Promise.resolve()
+const pathWriteChains = new Map()
+function withPathLock(path, fn) {
+  const previous = pathWriteChains.get(path) ?? Promise.resolve()
   const next = previous.then(fn, fn)
-  indexWriteChains.set(
+  pathWriteChains.set(
     path,
     next.then(
       () => {},
@@ -574,6 +627,8 @@ function withIndexLock(path, fn) {
   )
   return next
 }
+/** 索引锁只是按路径锁的历史名字，语义完全一致。 */
+const withIndexLock = withPathLock
 
 /** 从会话日志头部取完整会话 id。 */
 function sessionIdOf(text) {
@@ -1697,21 +1752,24 @@ export function apply(ctx, rawConfig) {
       const file = join(state.dir, target)
       const label = KIND_LABELS[kind] ?? KIND_LABELS.note
       const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}`
-      const existing = await readIfExists(file)
-      // 骨架文件可能已由新会话创建；只有缺失或为空时才补表头。
-      if (existing.trim() === '') await writeFile(file, docHeader(target, state), 'utf8')
       // 查重：同一 kind 下正文完全相同就不重复写，避免同一结论反复占用注入预算。
       const marker = `[${label}] ${body}`
-      const duplicate = existing
-        .split(/\r?\n/u)
-        .some((line) => line.startsWith('- ') && line.includes(marker))
-      if (duplicate) {
-        return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: true }
-      }
       const line = `- ${stamp()} ${marker}\n`
-      await appendFile(file, line, 'utf8')
-      await refreshDigest(state)
-      return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: false }
+      // 「读 → 补表头 → 查重 → 追加」必须与迁移这类整份重写共用同一把路径写锁：
+      // 追加本身不会覆盖，但整份写回会把锁外追加的行抹掉，那是静默丢数据。
+      const added = await withPathLock(file, async () => {
+        const current = await readIfExists(file)
+        // 骨架文件可能已由新会话创建；只有缺失或为空时才补表头。
+        if (current.trim() === '') await writeFileAtomic(file, docHeader(target, state))
+        const duplicate = current
+          .split(/\r?\n/u)
+          .some((item) => item.startsWith('- ') && item.includes(marker))
+        if (duplicate) return false
+        await appendFile(file, line, 'utf8')
+        return true
+      })
+      if (added) await refreshDigest(state)
+      return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: added === false }
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -2008,6 +2066,7 @@ export const __test = {
   recoverBuffer,
   appendTurn,
   ensureRoot,
+  syncScaffoldFiles,
   splitTurnBlocks,
   queryTerms,
   scoreTerms,
