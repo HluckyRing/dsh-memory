@@ -368,8 +368,11 @@ async function readIfExists(path) {
  * 很快就会关掉），所以这里退避重试几次；用完仍失败才抛。没有读取者时
  * 第一次就成功，开销只是一次内联判断。重试耗尽即跳过本次迁移（尽力而为，
  * 但不吞错：错误照旧抛给调用方，由调用方 warn 出来）。
+ *
+ * 常量名字取中性的是因为 `utimes`（写索引水位，见 stampIndexWatermark）碰到的
+ * 也是同一组瞬时错误码，两处共用同一个重试预算。
  */
-const ATOMIC_RENAME_ATTEMPTS = 10
+const TRANSIENT_RETRY_ATTEMPTS = 10
 async function writeFileAtomic(path, text) {
   const temp = `${path}.tmp-${process.pid}-${Date.now()}`
   try {
@@ -386,7 +389,7 @@ async function writeFileAtomic(path, text) {
       } catch (error) {
         const code = error?.code
         const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
-        if (!transient || attempt >= ATOMIC_RENAME_ATTEMPTS - 1) throw error
+        if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) throw error
         await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
       }
     }
@@ -676,6 +679,19 @@ function sessionStartOf(text) {
 const INDEX_WATERMARK_SLACK_MS = 0.01
 
 /**
+ * 墙钟毫秒，只用来兜住水位（水位绝不允许超前于"现在"）。
+ * 取 `Date.now()` 与 `performance` 单调时钟里的**较大者**，两边各有一个坑：
+ *  - `Date.now()` 只有毫秒分辨率，同一个毫秒内写下的日志 mtime 会比它大不到 1 ms，
+ *    单用它当上限会把水位压到"刚扫过的日志"之下、白多扫一轮（能自愈，但没必要）；
+ *  - `performance.timeOrigin + performance.now()` 有亚毫秒精度，但它是进程启动时对表后
+ *    单调推进的，进程长跑而系统时钟被向前步进时它会落后——那种情况下退回 `Date.now()`，
+ *    否则水位永远滞后，每次装载都要重扫。
+ */
+function wallClockMs() {
+  return Math.max(Date.now(), performance.timeOrigin + performance.now())
+}
+
+/**
  * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
  * 判据（见 indexNeedsRebuild）只比较"有没有比水位更新的日志"，所以写盘这条路绝不能
  * 把水位往前推到"现在"，否则两张账单：
@@ -684,12 +700,15 @@ const INDEX_WATERMARK_SLACK_MS = 0.01
  *  ② 扫描开始之后、写盘之前落盘的日志，会被一个比它更新的水位压在下面 → 永久进不了索引。
  * 传数字秒（而不是 Date）是为了保住亚毫秒精度：`new Date(ms)` 只有毫秒分辨率，
  * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
+ * 水位**不能落到未来**：日志 mtime 会因时钟回拨、快照恢复、共享盘时钟偏差而超前于墙钟，
+ * 若把它原样写成水位，之后所有正常时钟写入的日志都会被压在下面 → 永久漏索引。
+ * 所以这里统一 clamp 到墙钟：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
  * 水位写失败（Windows 上文件被别的句柄占着时 utimes 会 EPERM/EBUSY）只退化成"下次再扫一遍"，
  * 不该把调用方的写路径搞挂，所以这里重试几次后只 warn。
  */
 async function stampIndexWatermark(path, mtimeMs) {
   if (!(mtimeMs > 0)) return
-  const seconds = mtimeMs / 1000
+  const seconds = Math.min(mtimeMs, wallClockMs()) / 1000
   for (let attempt = 0; ; attempt += 1) {
     try {
       await utimes(path, seconds, seconds)
@@ -697,7 +716,7 @@ async function stampIndexWatermark(path, mtimeMs) {
     } catch (error) {
       const code = error?.code
       const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
-      if (!transient || attempt >= ATOMIC_RENAME_ATTEMPTS - 1) {
+      if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) {
         warn(`索引水位更新失败（下次装载会重扫一次）：${error instanceof Error ? error.message : error}`)
         return
       }
@@ -832,6 +851,8 @@ async function reconcileSessionIndex(dir) {
     // （同一会话后续轮次只追加日志），若只在写盘时更新 mtime，判据会恒为真、每次装载白扫。
     // 顺带消掉"扫描窗口内落盘被漏掉"的竞态：扫描开始之后写入的日志 mtime 必然大于 maxSeen，
     // 下一轮判据仍为真 → 自愈。
+    // stampIndexWatermark 内部还会把水位 clamp 到墙钟：日志 mtime 可能超前于墙钟（时钟回拨 /
+    // 快照恢复 / 共享盘时钟偏差），那种值一旦当水位，之后所有正常写入的日志都会被永久压在下面。
     const maxSeen = files.reduce((newest, file) => Math.max(newest, file.mtime), 0)
     await stampIndexWatermark(indexPath, maxSeen)
     return next
@@ -970,7 +991,7 @@ async function finalizeRecap(recap) {
     if (updated === text) return
     // 这一笔只升级索引行，不重新扫日志，所以写盘后要把**水位放回原值**：水位是
     // "已扫到的最晚日志 mtime"，被这笔写推到"现在"会把扫描窗口内落盘的日志永久埋掉
-    // （语义见 stampIndexWatermark）。
+    // （语义见 stampIndexWatermark；那里同时负责把放回去的水位 clamp 到墙钟）。
     const watermark = await stat(indexPath).then((info) => info.mtimeMs).catch(() => 0)
     await writeFileAtomic(indexPath, updated)
     await stampIndexWatermark(indexPath, watermark)

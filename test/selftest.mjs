@@ -1596,10 +1596,15 @@ try {
     // 装载路径上每次 reconcile 都是 O(所有日志)：800 个会话 / 2.3 MB 时单次 216 ms，
     // 而且挂在 install() 的 await 上。索引比所有日志都新时，重建拿不到任何新信息，
     // 只该付一次 readdir + mtime 比较就返回。
+    //
+    // 夹具全部用**明确的过去时间戳**（而不是 now±N 秒）：水位判据只比较 mtime，
+    // 用相对顺序把"谁更新"钉死即可；推到未来的写法既不代表真实水位，也会和
+    // "水位不得超前墙钟"的 clamp 打架。
     const cwd = join(root, 'index-t3a-workspace')
     const dir = join(cwd, '.dsh-memory')
     const sessionsDir = join(dir, 'sessions')
     await mkdir(sessionsDir, { recursive: true })
+    const base = Date.parse('2026-11-20T09:00:00Z')
     const logPath = join(sessionsDir, '2026-11-20_fresh001.md')
     await writeFile(
       logPath,
@@ -1617,19 +1622,28 @@ try {
       ].join('\n'),
       'utf8',
     )
+    await utimes(logPath, new Date(base), new Date(base))
     await t.reconcileSessionIndex(dir)
     const indexPath = join(dir, 'index.md')
     assert.match(await readFile(indexPath, 'utf8'), /新鲜索引的第一个问题/u)
+    // 水位 = 已扫到的最晚日志 mtime（不是写盘时刻）。
+    const builtMtime = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      Math.abs(builtMtime - base) < 2,
+      `the watermark must be the newest scanned log mtime: ${builtMtime} vs ${base}`,
+    )
 
     // ── 第一部分：稳态（这是本任务真正的回归场景）──
     // 同一会话的第 2 轮只 appendFile 日志、索引内容并不需要变 → 重建不写盘。
     // 如果水位取"最后写盘时刻"，它就会一直停在第一轮，判据恒为真、每次装载白扫一遍。
+    const secondTurn = base + 60_000
     await appendFile(
       logPath,
       '## 第 2 轮 · 2026-11-20 09:05:00\n- 用户：新鲜索引的第二个问题，只追加日志不改索引\n\n',
       'utf8',
     )
-    await utimes(logPath, new Date(Date.now() + 1000), new Date(Date.now() + 1000))
+    await utimes(logPath, new Date(secondTurn), new Date(secondTurn))
+    assert.equal(await t.indexNeedsRebuild(dir), true, 'a log newer than the watermark must ask for a rebuild')
     await t.reconcileSessionIndex(dir)
     assert.equal(
       await t.indexNeedsRebuild(dir),
@@ -1646,9 +1660,9 @@ try {
     // 手写进索引的一行备注：重建会把它当非索引行丢掉，所以它活着就是"文件没被重写"的证据。
     const remark = '- 备注：用户手写在索引里的备注'
     await appendFile(indexPath, `${remark}\n`, 'utf8')
-    // 索引必须明确比日志新；推到未来 2 秒，顺带避开"同一毫秒 mtime 相等"的抖动。
-    const fresh = new Date(Date.now() + 2000)
-    await utimes(indexPath, fresh, fresh)
+    // 这是一个**合法水位**：比所有日志都新，但仍在过去（水位本来就常常早于此刻）。
+    const freshWatermark = secondTurn + 60_000
+    await utimes(indexPath, new Date(freshWatermark), new Date(freshWatermark))
     const beforeText = await readFile(indexPath, 'utf8')
     const beforeMtime = (await stat(indexPath)).mtimeMs
     assert.equal(await t.indexNeedsRebuild(dir), false, 'a fresh index must not ask for a rebuild')
@@ -1935,6 +1949,147 @@ try {
       /备用目录里的根会话问题/u,
       'a root load must rebuild the fallback index',
     )
+  })
+
+  await test('T3f 未来 mtime 的日志不会永久压制后续重建', async () => {
+    // 日志 mtime 会因时钟回拨 / 快照恢复 / 共享盘时钟偏差而超前墙钟。若把这种值原样
+    // 写成水位，水位就跑到未来，之后所有正常时钟写入的日志都被压在下面 → 永久漏索引。
+    // 失败方向必须偏向"多扫几次"，所以水位要 clamp 到墙钟。
+    const cwd = join(root, 'index-t3f-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const base = Date.parse('2026-11-28T00:00:00Z')
+    const log = (id, start, ask) =>
+      [
+        '# 会话记录 · 2026-11-28',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        `- 开始：${start}`,
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-28 00:00:05',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+
+    const aPath = join(sessionsDir, '2026-11-28_norm0001.md')
+    await writeFile(aPath, log('session-t3f-a', '2026-11-28 00:00:00', '正常时钟的第一个会话'), 'utf8')
+    await utimes(aPath, new Date(base), new Date(base))
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+
+    // 时钟超前 6 小时的日志
+    const bPath = join(sessionsDir, '2026-11-28_future01.md')
+    await writeFile(bPath, log('session-t3f-b', '2026-11-28 01:00:00', '未来时钟的会话'), 'utf8')
+    const future = new Date(Date.now() + 6 * 3600_000)
+    await utimes(bPath, future, future)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      true,
+      'a future log must keep asking for a rebuild instead of being silently merged away',
+    )
+
+    // 重建会把水位写下去：绝不能被这份未来日志顶到未来。
+    await t.reconcileSessionIndex(dir)
+    assert.match(await readFile(indexPath, 'utf8'), /未来时钟的会话/u, 'the future log itself must be indexed')
+    const watermark = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      watermark <= Date.now() + 1,
+      `the watermark must never be pushed past the wall clock: ${watermark} vs ${Date.now()}`,
+    )
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      true,
+      'the future log stays ahead of the watermark, so the predicate keeps asking (多扫，不漏行)',
+    )
+
+    // 之后正常时钟写入的新会话必须仍能进索引（水位跑到未来时这条会被永久压制）。
+    const cPath = join(sessionsDir, '2026-11-28_norm0002.md')
+    await writeFile(cPath, log('session-t3f-c', '2026-11-28 02:00:00', '正常时钟的第二个会话'), 'utf8')
+    // 显式让它的 mtime 落在水位之后（真实场景里是几十秒之后）；
+    // 只用 setTimeout 而不动 utimes 会撞上"同一毫秒"的边界。
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    await utimes(cPath, new Date(), new Date())
+    await t.reconcileSessionIndex(dir)
+    assert.match(
+      await readFile(indexPath, 'utf8'),
+      /正常时钟的第二个会话/u,
+      'a normally clocked log written after a future one must still reach the index',
+    )
+  })
+
+  await test('T3g 会话结束时回填水位，窗口内的日志仍会被下一轮扫到', async () => {
+    // finalizeRecap 里那笔"升级索引行"的整份写不重新扫日志，写盘却会把 mtime 推到"现在"。
+    // 若不在写后把水位放回原值，扫描窗口内落盘的日志就被埋在"现在"下面、永久缺席。
+    const cwd = join(root, 'index-t3g-workspace')
+    const dir = join(cwd, '.dsh-memory')
+    const sessionsDir = join(dir, 'sessions')
+    await mkdir(sessionsDir, { recursive: true })
+    const base = Date.parse('2026-11-29T00:00:00Z')
+    const sessionId = 'session-t3g-a'
+    const slug = t.sessionSlug(sessionId)
+    const log = (id, ask) =>
+      [
+        '# 会话记录 · 2026-11-29',
+        '',
+        '- 工作区：D:\\ws',
+        `- 会话：${id}`,
+        '- 开始：2026-11-29 00:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息。',
+        '',
+        '## 第 1 轮 · 2026-11-29 00:00:05',
+        `- 用户：${ask}`,
+        '',
+      ].join('\n')
+
+    const logPath = join(sessionsDir, `2026-11-29_${slug}.md`)
+    await writeFile(logPath, log(sessionId, '会话结束时水位必须留在原地'), 'utf8')
+    await utimes(logPath, new Date(base), new Date(base))
+    await t.reconcileSessionIndex(dir)
+    const indexPath = join(dir, 'index.md')
+    const watermarkBefore = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      Math.abs(watermarkBefore - base) < 2,
+      `the watermark must be the scanned log mtime: ${watermarkBefore} vs ${base}`,
+    )
+
+    // 会话结束：recap 只把索引行升级成"（N 轮，状态）"，不重新扫日志。
+    await t.finalizeRecap({
+      dir,
+      sessionId,
+      slug,
+      date: '2026-11-29',
+      firstAsk: '会话结束时水位必须留在原地',
+      lastAsk: '最后一个问题',
+      lastAssistant: '最后一个结论',
+      lastStatus: '完成',
+      turns: 2,
+      errors: 0,
+      tools: new Map([['memory_search', 1]]),
+      isRoot: true,
+      human: true,
+    })
+    assert.match(await readFile(indexPath, 'utf8'), /（2 轮，完成）/u, 'the recap must upgrade the index line')
+    const watermarkAfter = (await stat(indexPath)).mtimeMs
+    assert.ok(
+      Math.abs(watermarkAfter - watermarkBefore) < 2,
+      `finalizeRecap must keep the watermark instead of pushing it to "now": ${watermarkAfter} vs ${watermarkBefore}`,
+    )
+
+    // 扫描窗口之后落盘的日志（mtime 在旧水位之后）必须仍被判据看见，并在下一轮进索引。
+    const latePath = join(sessionsDir, '2026-11-29_late0001.md')
+    await writeFile(latePath, log('session-t3g-b', '窗口内落盘的会话'), 'utf8')
+    const lateWhen = new Date(base + 1000)
+    await utimes(latePath, lateWhen, lateWhen)
+    assert.equal(
+      await t.indexNeedsRebuild(dir),
+      true,
+      'a log landing after the scan must stay visible to the predicate after finalizeRecap',
+    )
+    await t.reconcileSessionIndex(dir)
+    assert.match(await readFile(indexPath, 'utf8'), /窗口内落盘的会话/u, 'the late log must reach the index next round')
   })
 
   await test('subagent sessions never write index, recap or todo snapshot', async () => {
