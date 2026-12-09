@@ -3765,10 +3765,91 @@ try {
     assert.match(architectureDoc, /用户写的引用块/u, 'ARCHITECTURE must state that user quote blocks are left alone')
   })
 
+  await test('mature workspace still injects relevant history', async () => {
+    const cwd = join(root, 'mature-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    let rootMemory = '# MEMORY.md\n\n> 注入上限 2000 字符\n\n## 开工\n\n- 开工条目\n\n## 现状\n\n'
+    rootMemory += `- 现状条目${'甲'.repeat(40)}\n\n## 待办\n\n- 待办条目\n\n## 详细历史\n\n`
+    for (let i = 1; i <= 60; i += 1) rootMemory += `- 归档链接 ${i} ${'乙'.repeat(30)}\n`
+    await writeFile(join(cwd, 'MEMORY.md'), rootMemory, 'utf8')
+
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `- 2026-11-01 [事实] 第 ${i} 条事实 ${'丙'.repeat(180)}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `- 2026-11-02 [进度] 第 ${i} 条进度 ${'丁'.repeat(180)}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+
+    // TODOS / recap / index 也必须填到配额量级：只要这几段是"近空"的，固定段实际用量就
+    // 凑不满 maxInjectChars，历史被饿死的缺陷会被掩盖——旧实现也能通过本用例。真实成熟
+    // 工作区这三段都是满的。删掉下面的填充行，这条回归测试就再也拦不住回退。
+    let todos = '# 当前待办\n\n- 会话：session-old\n- 更新：2026-11-20 10:00:00\n\n'
+    for (let i = 1; i <= 20; i += 1) todos += `- [ ] 待办条目 ${i} ${'戊'.repeat(30)}\n`
+    todos += '\n- [x] 旧待办\n'
+    await writeFile(join(dir, 'TODOS.md'), todos, 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    let recap = '# 会话摘要 · 2026-11-20\n\n- 轮数：3\n\n'
+    for (let i = 1; i <= 20; i += 1) recap += `- 摘要条目 ${i} ${'己'.repeat(25)}\n`
+    await writeFile(join(dir, 'recaps', '2026-11-20_old00001.md'), recap, 'utf8')
+    // 索引文件用真实的骨架表头（照抄 index.js 的 sessionIndexHeader()）：注入里不许出现
+    // 重复 H1 与 `>` 样板这条断言才有东西可拦——旧实现会把它们原样塞进上下文，还白吃配额。
+    const indexHeader = [
+      '# 会话索引',
+      '',
+      '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id（slug） 完整会话 id：首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识）。',
+      '> 本文件由插件整份重建，手工添加的行会被丢弃。',
+      '',
+      '',
+    ].join('\n')
+    await writeFile(
+      join(dir, 'index.md'),
+      `${indexHeader}${Array.from(
+        { length: 30 },
+        (_, i) => `- 2026-11-0${(i % 9) + 1} slug${String(i).padStart(4, '0')}：第 ${i} 个会话 ${'庚'.repeat(50)}`,
+      ).join('\n')}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'sessions', '2026-11-05_history.md'),
+      '# 会话记录\n\n- 会话：session-history-01\n\n## 第 1 轮 · 2026-11-05 10:00:00\n- 用户：如何做跨文件取样\n- 助手：按文件轮流取样\n- 状态：完成\n',
+      'utf8',
+    )
+
+    const matureConfig = t.resolveConfig({ maxInjectChars: 8000, injectMode: 'relevance' })
+    const digest = await t.buildDigest(
+      {
+        cwd,
+        dir,
+        sessionId: 'session-mature-0001',
+        slug: t.sessionSlug('session-mature-0001'),
+        agent: {
+          session: {
+            deriveMessages: () => [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '跨文件取样怎么做' }] },
+            ],
+          },
+        },
+      },
+      matureConfig,
+    )
+    assert.ok(digest.length <= matureConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    assert.match(digest, /相关历史记录|最近历史记录/u, 'relevant history must not be starved')
+    assert.match(digest, /跨文件取样/u, 'the picked history block must be the relevant one')
+    // 固定段仍然都在
+    assert.match(digest, /工作区根目录 MEMORY\.md/u)
+    assert.match(digest, /长期记忆/u)
+    assert.match(digest, /任务进度/u)
+    assert.match(digest, /会话索引/u)
+    // 索引段只注入条目正文：重复 H1 与 `>` 样板是纯噪音，还会白吃已经缩水的 index 配额
+    assert.doesNotMatch(digest, /^# 会话索引/mu, 'the injected index must not repeat the H1 header')
+    assert.doesNotMatch(digest, /由 dsh-memory 自动维护/u, 'the injected index must drop the boilerplate blockquote')
+  })
+
   await test('digest is capped by maxInjectChars', async () => {
     const tiny = { ...config, maxInjectChars: 1000 }
     const digest = await t.buildDigest({ ...state, sessionId: 'session-gamma-7777', slug: 'gamma777' }, tiny)
-    assert.ok(digest.length <= tiny.maxInjectChars + 200, `digest length ${digest.length}`)
+    assert.ok(digest.length <= tiny.maxInjectChars, `digest ${digest.length} must not exceed ${tiny.maxInjectChars}`)
   })
 
   await test('empty workspace digest is still informative', async () => {

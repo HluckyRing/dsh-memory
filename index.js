@@ -1329,44 +1329,68 @@ function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
  */
 async function buildDigest(state, config) {
   const { cwd, dir } = state
-  const include = []
+  const query = config.injectMode === 'relevance' ? latestHumanText(state.agent?.session) : ''
+  const head = ['<dsh_memory>', HISTORY_NOTICE, '']
+  const footer = `> 检索更多细节：memory_search；主动记录事实/决定/进度/错误：memory_note。记忆目录：${dir}`
+  const tail = ['', footer, '</dsh_memory>']
+  const overflowMarker = '…（更多历史记录已省略，可用 memory_search 检索）'
+  // 边框也要占字符：正文前后各一个换行，末尾还可能多一个 marker。只扣 head+tail 会让
+  // 严格上限从这几处漏出去，所以先把最坏情况的边框开销整体留出来。
+  const overhead = head.join('\n').length + tail.join('\n').length
+  const bodyBudget = Math.max(0, config.maxInjectChars - overhead - overflowMarker.length - 3)
+  const plan = planBudget(bodyBudget, config.historyReserveRatio)
+  const limitOf = new Map(plan.sections.map((section) => [section.key, section.limit]))
+  const blocks = []
+  let docsUsed = 0
+  // 段落配额只约束正文，但 `## 标题`、段间空行和标签转义都是真实字符，逐段从
+  // plan.docsBudget 里扣掉，fixedText 才真的不会越过文档段上界（否则历史额度算不准）。
+  const addBlock = (key, heading, body) => {
+    const text = escapeMemoryTags(body)
+    if (text === '') return
+    const prefix = `## ${heading}\n`
+    const gap = blocks.length === 0 ? 0 : '\n\n'.length
+    const room = Math.min(limitOf.get(key) ?? 0, plan.docsBudget - docsUsed - gap - prefix.length)
+    if (room < MIN_SECTION_CHARS) return
+    const clipped = clipDoc(text, room)
+    blocks.push(`${prefix}${clipped}`)
+    docsUsed += gap + prefix.length + clipped.length
+  }
+
   try {
     if (config.includeWorkspaceMemoryDoc) {
       const rootMemory = await readIfExists(join(cwd, 'MEMORY.md'))
       // 只有骨架/标题的不算内容，避免把空模板注入上下文
       if (docBody(rootMemory) !== '') {
-        include.push(`## 工作区根目录 MEMORY.md（既有约定）\n${clipDoc(rootMemory.trim(), 2000)}`)
+        addBlock('rootMemory', '工作区根目录 MEMORY.md（既有约定）', rootMemory.trim())
       }
     }
     const memoryDoc = await readIfExists(join(dir, 'MEMORY.md'))
     const memoryBody = docBody(memoryDoc)
     if (memoryBody !== '') {
-      include.push(`## 长期记忆（${config.dirName}/MEMORY.md）\n${clipDoc(memoryBody, 3000)}`)
+      addBlock('memory', `长期记忆（${config.dirName}/MEMORY.md）`, memoryBody)
     }
     const progressDoc = await readIfExists(join(dir, 'PROGRESS.md'))
     const progressBody = docBody(progressDoc)
     if (progressBody !== '') {
-      include.push(`## 任务进度（${config.dirName}/PROGRESS.md）\n${clipTail(progressBody, 1600)}`)
+      addBlock('progress', `任务进度（${config.dirName}/PROGRESS.md）`, progressBody)
     }
     // 待办快照：最近一次 todo_write 的状态，比翻历史轮次更快看到“手上还有什么”。
     const todosBody = docBody(await readIfExists(join(dir, TODOS_FILE)))
     if (todosBody !== '') {
-      include.push(`## 待办快照（${config.dirName}/TODOS.md）\n${clipDoc(todosBody, 900)}`)
+      addBlock('todos', `待办快照（${config.dirName}/TODOS.md）`, todosBody)
     }
     // 上次会话摘要：会话结束时由插件确定性生成，直接回答“上次停在哪”。
     const recap = await latestRecap(state)
     if (recap !== null) {
       const recapBody = docBody(recap.text)
-      if (recapBody !== '') {
-        include.push(`## 上次会话摘要（${recap.name}）\n${clipDoc(recapBody, 700)}`)
-      }
+      if (recapBody !== '') addBlock('recap', `上次会话摘要（${recap.name}）`, recapBody)
     }
     // 会话索引：只给“有哪些历史会话”的导航线索，细节仍靠 memory_search 检索。
+    // 注入正文必须是剥掉骨架（`# 标题` 与 `>` 说明行）之后的条目本身：index.md 的表头是
+    // 文件自身的结构，塞进上下文只会重复段标题、白吃宝贵的 index 配额。
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
-      include.push(
-        `## 会话索引（日期 slug [完整会话 id]：摘要；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
-      )
+      addBlock('index', '会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）', indexBody)
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
     if (config.archiveDirs.length > 0) {
@@ -1383,35 +1407,39 @@ async function buildDigest(state, config) {
             `- ${dayStamp(new Date(item.mtime))} ${item.rel}：${clip(collapse(title.replace(/^#+\s*/u, '')), 100)}`,
           )
         }
-        include.push(
-          `## 最近归档（${config.archiveDirs.join('、')}；细节用 memory_search 或读文件）\n${archiveLines.join('\n')}`,
+        addBlock(
+          'archives',
+          `最近归档（${config.archiveDirs.join('、')}；细节用 memory_search 或读文件）`,
+          archiveLines.join('\n'),
         )
-      }
-    }
-
-    if (config.injectMode === 'relevance') {
-      const query = latestHumanText(state.agent?.session)
-      const picked = await relevanceHistorySections(state, config, query)
-      if (picked.sections.length > 0) {
-        include.push(picked.mode === 'related' ? RELATED_HEADING : RECENT_HEADING)
-        include.push(...picked.sections)
-      }
-    } else {
-      const sections = await recentHistorySections(state, config)
-      if (sections.length > 0) {
-        include.push(RECENT_HEADING)
-        include.push(...sections)
       }
     }
   } catch (error) {
     warn(`读取工作区记忆失败：${error instanceof Error ? error.message : error}`)
   }
 
-  const footer =
-    `> 检索更多细节：memory_search；主动记录事实/决定/进度/错误：memory_note。` +
-    `记忆目录：${dir}`
+  const fixedText = blocks.join('\n\n')
+  const unusedDocQuota = Math.max(0, plan.docsBudget - fixedText.length)
+  const historyLimit = Math.max(0, plan.historyLimit + unusedDocQuota)
+  let historyText = ''
+  try {
+    if (historyLimit >= MIN_SECTION_CHARS) {
+      if (config.injectMode === 'relevance') {
+        const picked = await relevanceHistorySections(state, config, query)
+        if (picked.sections.length > 0) {
+          const heading = picked.mode === 'related' ? RELATED_HEADING : RECENT_HEADING
+          historyText = `${heading}\n\n${picked.sections.join('\n\n')}`
+        }
+      } else {
+        const sections = await recentHistorySections(state, config)
+        if (sections.length > 0) historyText = `${RECENT_HEADING}\n\n${sections.join('\n\n')}`
+      }
+    }
+  } catch (error) {
+    warn(`挑选历史轮次失败：${error instanceof Error ? error.message : error}`)
+  }
 
-  if (include.length === 0) {
+  if (fixedText === '' && historyText === '') {
     return [
       '<dsh_memory>',
       '本工作区暂无历史记忆（dsh-memory 已启用，本轮起自动记录每一轮关键信息）。',
@@ -1420,19 +1448,35 @@ async function buildDigest(state, config) {
     ].join('\n')
   }
 
-  const head = ['<dsh_memory>', HISTORY_NOTICE, '']
-  const tail = ['', footer, '</dsh_memory>']
-  let budget = config.maxInjectChars - (head.join('\n').length + tail.join('\n').length)
-  const kept = []
-  const sections = include.map(escapeMemoryTags)
-  for (const section of sections) {
-    if (budget <= 0) break
-    const piece = budget >= section.length ? section : clip(section, budget)
-    kept.push(piece)
-    budget -= piece.length
+  let truncated = false
+  if (historyText !== '') {
+    // 转义放在裁剪之前：`&lt;dsh_memory&gt;` 比原文长，先转义才对得上预算。
+    const escaped = escapeMemoryTags(historyText)
+    const clipped = clipDoc(escaped, historyLimit)
+    truncated = clipped.length < escaped.length
+    historyText = clipped
+  } else if (plan.historyLimit > 0 && historyLimit < MIN_SECTION_CHARS) {
+    truncated = true
   }
-  if (kept.length < sections.length) kept.push('…（更多历史记录已省略，可用 memory_search 检索）')
-  return [...head, kept.join('\n\n'), ...tail].join('\n')
+
+  const render = () => {
+    const body = [fixedText, historyText].filter((text) => text !== '').join('\n\n')
+    const parts = [...head, body]
+    if (truncated) parts.push(overflowMarker)
+    parts.push(...tail)
+    return parts.join('\n')
+  }
+
+  let digest = render()
+  if (digest.length > config.maxInjectChars && historyText !== '') {
+    const excess = digest.length - config.maxInjectChars
+    const next = historyText.length - excess - 8
+    // clipDoc 在 max<=0 时会退回整段文本，所以“没额度了”必须自己判成空串。
+    historyText = next >= MIN_SECTION_CHARS ? clipDoc(historyText, next) : ''
+    truncated = true
+    digest = render()
+  }
+  return digest
 }
 
 /* ────────────────────────────── 每轮记录 ────────────────────────────── */

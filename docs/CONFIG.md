@@ -30,7 +30,8 @@
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
 | `injectMode` | string | `relevance` | `relevance` \| `recent` | 历史挑选策略：按本轮问题打分，或固定取最近会话 |
-| `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。超出部分按顺序截断并提示可用 `memory_search` 检索 |
+| `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。预算先切出 `historyReserveRatio` 的历史保底，其余按固定段配额表等比缩放；段落没吃满的额度回流给历史段，仍超出的部分裁掉并提示可用 `memory_search` 检索 |
+| `historyReserveRatio` | number | `0.3` | 0–0.8 | 注入预算中给"相关历史轮次"留的保底比例。固定段落（两个 MEMORY / PROGRESS / TODOS / recap / index / 归档）按配额表等比缩放，剩余额度全给历史段。设 0 即退回旧行为（历史段可能被完全挤掉）。 |
 | `recentSessions` | number | `2` | 0–10 | `recent` 模式：注入最近几个历史会话 |
 | `recentTurns` | number | `3` | 1–10 | `recent` 模式：每个历史会话注入最近几轮 |
 | `relevanceScanSessions` | number | `20` | 1–200 | `relevance` 模式：最多扫描多少个会话文件 |

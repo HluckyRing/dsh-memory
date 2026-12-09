@@ -145,6 +145,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
   config:
     injectMode: relevance     # relevance=按本轮问题相关度挑选历史（默认）；recent=固定最近会话
     maxInjectChars: 8000      # 注入上下文总上限（字符）
+    historyReserveRatio: 0.3   # 给"相关历史"留的预算保底（0 = 不给）
     recentSessions: 2         # recent 模式：注入最近几个历史会话
     recentTurns: 3            # recent 模式：每个历史会话注入最近几轮
     relevanceScanSessions: 20 # relevance 模式：扫描多少个会话文件
@@ -158,7 +159,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     injectSubagents: false    # 是否也向子代理会话注入记忆
 ```
 
-全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
+全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ### 注入方式：recent 与 relevance
 
