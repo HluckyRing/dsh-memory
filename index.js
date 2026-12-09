@@ -225,6 +225,69 @@ function clipTail(text, max) {
   return `${marker}${value.slice(start)}`
 }
 
+/** 把追加流水切成条目（以 `- ` 开头，缩进的续行并入上一条）。 */
+function splitMemoryEntries(body) {
+  const entries = []
+  for (const line of String(body ?? '').split(/\r?\n/u)) {
+    if (line.startsWith('- ')) entries.push(line)
+    else if (entries.length > 0 && line.trim() !== '') entries[entries.length - 1] += `\n${line}`
+  }
+  return entries
+}
+
+/**
+ * 条目级挑选：头部锚点 + 尾部锚点（保证"最新条目一定可见"）+ 按本轮问题打分最高的几条。
+ * 取代"整份文档按字符头尾剪"——后者会把中间那些真正相关的条目和章节一起剪掉。
+ */
+function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3 } = {}) {
+  const entries = splitMemoryEntries(body)
+  const total = entries.reduce((sum, entry) => sum + entry.length + 1, 0)
+  if (entries.length === 0 || total <= charLimit) return { text: String(body ?? ''), omitted: 0 }
+  const terms = queryTerms(query)
+  const scored = entries.map((entry, index) => ({
+    index,
+    score: terms.length === 0 ? 0 : scoreTerms(entry, terms),
+  }))
+  const pinned = new Set()
+  for (let i = 0; i < Math.min(keepHead, entries.length); i += 1) pinned.add(i)
+  for (let i = Math.max(0, entries.length - keepTail); i < entries.length; i += 1) pinned.add(i)
+  const chosen = new Set(pinned)
+  const ranked = scored
+    .filter((item) => item.score > 0 && !chosen.has(item.index))
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+  for (const item of ranked.slice(0, scoreLimit)) chosen.add(item.index)
+  // 超预算时从"分数最低且不是锚点"的条目开始剔除
+  const droppable = [...chosen]
+    .filter((index) => !pinned.has(index))
+    .sort((a, b) => scored[a].score - scored[b].score || a - b)
+  let size = [...chosen].reduce((sum, index) => sum + entries[index].length + 1, 0)
+  for (const index of droppable) {
+    if (size <= charLimit) break
+    chosen.delete(index)
+    size -= entries[index].length + 1
+  }
+  const lines = []
+  // 两个计数器分工不同：`run` 是"当前这段连续跳过"的条数，flush 时写进标记并归零；
+  // `totalOmitted` 是整份文档被跳过的总条数，也就是返回值 `omitted` 的语义——
+  // 复用 `run` 当返回值会只在"最后一段"非空时才报非零，下游问"还有多少条没注入"会被骗。
+  let run = 0
+  let totalOmitted = 0
+  for (let i = 0; i < entries.length; i += 1) {
+    if (chosen.has(i)) {
+      if (run > 0) {
+        lines.push(`…（另有 ${run} 条记忆未注入，可用 memory_search 检索）…`)
+        run = 0
+      }
+      lines.push(entries[i])
+    } else {
+      run += 1
+      totalOmitted += 1
+    }
+  }
+  if (run > 0) lines.push(`…（另有 ${run} 条记忆未注入，可用 memory_search 检索）…`)
+  return { text: lines.join('\n'), omitted: totalOmitted }
+}
+
 /** 记忆文本里的标签不能伪造注入块边界（`</dsh_memory>` 等） */
 const escapeMemoryTags = (text) =>
   String(text ?? '').replace(/<(\/?)(dsh_memory)>/giu, '&lt;$1$2&gt;')
@@ -272,6 +335,27 @@ function docBody(text) {
     })
     .join('\n')
     .trim()
+}
+
+/**
+ * 去掉骨架头部（首个 H1 标题行与所有 `>` 说明行），但保留 `##` 章节标题。
+ * 与 docBody 的区别：docBody 连 `##` 一起吃，用于判断"文件是否只有骨架"；
+ * 注入时要用本函数，否则用户手工整理的章节结构会在注入里消失。
+ * "首个 H1"按**首个非空行**判定：文件带前导空行时，物理首行不是标题，按行号判会把 H1 漏进注入。
+ */
+function stripScaffoldHeader(text) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  const kept = []
+  let seenContent = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    if (!seenContent && trimmed.startsWith('# ')) continue
+    if (trimmed.startsWith('>')) continue
+    seenContent = true
+    kept.push(line)
+  }
+  return kept.join('\n').trim()
 }
 
 const pad2 = (n) => String(n).padStart(2, '0')
@@ -1361,18 +1445,35 @@ async function buildDigest(state, config) {
       const rootMemory = await readIfExists(join(cwd, 'MEMORY.md'))
       // 只有骨架/标题的不算内容，避免把空模板注入上下文
       if (docBody(rootMemory) !== '') {
-        addBlock('rootMemory', '工作区根目录 MEMORY.md（既有约定）', rootMemory.trim())
+        // 根 MEMORY.md 的 `# 标题` 与 `>` 说明行过去白占了配额：剥掉它们，`##` 章节保留。
+        addBlock('rootMemory', '工作区根目录 MEMORY.md（既有约定）', stripScaffoldHeader(rootMemory))
       }
     }
     const memoryDoc = await readIfExists(join(dir, 'MEMORY.md'))
-    const memoryBody = docBody(memoryDoc)
-    if (memoryBody !== '') {
-      addBlock('memory', `长期记忆（${config.dirName}/MEMORY.md）`, memoryBody)
+    if (docBody(memoryDoc) !== '') {
+      addBlock(
+        'memory',
+        `长期记忆（${config.dirName}/MEMORY.md）`,
+        pickEntries(stripScaffoldHeader(memoryDoc), query, {
+          charLimit: limitOf.get('memory') ?? 0,
+          keepHead: 2,
+          keepTail: 3,
+          scoreLimit: 3,
+        }).text,
+      )
     }
     const progressDoc = await readIfExists(join(dir, 'PROGRESS.md'))
-    const progressBody = docBody(progressDoc)
-    if (progressBody !== '') {
-      addBlock('progress', `任务进度（${config.dirName}/PROGRESS.md）`, progressBody)
+    if (docBody(progressDoc) !== '') {
+      addBlock(
+        'progress',
+        `任务进度（${config.dirName}/PROGRESS.md）`,
+        pickEntries(stripScaffoldHeader(progressDoc), query, {
+          charLimit: limitOf.get('progress') ?? 0,
+          keepHead: 0,
+          keepTail: 3,
+          scoreLimit: 2,
+        }).text,
+      )
     }
     // 待办快照：最近一次 todo_write 的状态，比翻历史轮次更快看到“手上还有什么”。
     const todosBody = docBody(await readIfExists(join(dir, TODOS_FILE)))
@@ -2359,6 +2460,9 @@ export const __test = {
   decayFactor,
   redactSensitive,
   docBody,
+  stripScaffoldHeader,
+  splitMemoryEntries,
+  pickEntries,
   clip,
   clipDoc,
   clipTail,

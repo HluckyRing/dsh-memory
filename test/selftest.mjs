@@ -486,7 +486,123 @@ try {
     assert.match(digest, /最新进度XYZ/u)
     // 开头（早期约定/事实）也要保留
     assert.match(digest, /早期事实条目 1 /u)
-    assert.match(digest, /中间内容已省略/u)
+    // 两段都必须真的走条目级挑选：只认"另有 N 条"（旧 clipDoc 的"中间内容已省略"不算数），
+    // 且 MEMORY 段与 PROGRESS 段**各自**要有一条——否则只回退其中一段也能蒙混过关。
+    const [memorySection, progressSection] = digest.split('## 任务进度')
+    assert.ok(progressSection !== undefined, 'digest must contain the PROGRESS section')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'MEMORY section must be entry-picked, not head/tail clipped')
+    assert.match(progressSection, /另有 \d+ 条记忆未注入/u, 'PROGRESS section must be entry-picked, not head/tail clipped')
+  })
+
+  await test('pickEntries chooses relevant entries instead of clipping head and tail', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)
+    const body = entries.join('\n')
+
+    const picked = t.pickEntries(body, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.ok(picked.text.length <= 3000 + 120, `picked ${picked.text.length}`)
+    assert.match(picked.text, /第 1 条/u, 'head anchor must survive')
+    assert.match(picked.text, /第 21 条/u, 'tail anchor must survive')
+    assert.match(picked.text, /另有 \d+ 条记忆未注入/u, 'omitted entries must be announced')
+
+    // 命中条目的那条必须被带进来
+    const hitBody = `${entries.slice(0, 10).join('\n')}\n- 2026-11-02 [决定] 跨文件取样是关键决策 ${'内'.repeat(200)}\n${entries.slice(10).join('\n')}`
+    const hit = t.pickEntries(hitBody, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.match(hit.text, /跨文件取样是关键决策/u)
+
+    // 短文件原样返回，不插标记
+    const short = t.pickEntries('- 只有一条\n', '任何查询', { charLimit: 3000 })
+    assert.equal(short.text, '- 只有一条\n')
+    assert.equal(short.omitted, 0)
+  })
+
+  await test('pickEntries reports the total omitted count, not just the trailing run', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)
+    const body = entries.join('\n')
+    const markerNumbers = (text) => [...text.matchAll(/另有 (\d+) 条记忆未注入/gu)].map((m) => Number(m[1]))
+
+    // 只保 2 头 + 3 尾：保留 5 条，未注入必须是 16（不是"最后一段连续跳过"的 0）
+    const picked = t.pickEntries(body, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.equal(picked.omitted, entries.length - 5, 'omitted must be the total, not the trailing run')
+    assert.equal(
+      markerNumbers(picked.text).reduce((sum, n) => sum + n, 0),
+      picked.omitted,
+      'the announced numbers must add up to omitted',
+    )
+
+    // 交错场景：头部锚点 + 中间命中 + 尾部锚点都保留，被跳过的条目拆成两段 → 两个标记
+    const hitEntries = [...entries]
+    hitEntries[10] = `- 2026-11-02 [决定] 跨文件取样是关键决策 ${'内'.repeat(200)}`
+    const hit = t.pickEntries(hitEntries.join('\n'), '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 2, scoreLimit: 3 })
+    assert.match(hit.text, /第 1 条/u, 'head anchor must survive')
+    assert.match(hit.text, /跨文件取样是关键决策/u, 'the scored entry must survive')
+    assert.match(hit.text, /第 21 条/u, 'tail anchor must survive')
+    const segments = markerNumbers(hit.text)
+    assert.equal(segments.length, 2, `the skipped entries must be split into two runs, got ${segments.length}`)
+    assert.equal(hit.omitted, hitEntries.length - 5, 'omitted must count every dropped entry across all runs')
+    assert.equal(
+      segments.reduce((sum, n) => sum + n, 0),
+      hit.omitted,
+      'interleaved: announced numbers must add up to omitted',
+    )
+  })
+
+  await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
+    const entries = [
+      `- 条目1 ${'内'.repeat(95)}`,
+      `- 条目2 aaa ${'内'.repeat(91)}`,
+      `- 条目3 ${'内'.repeat(95)}`,
+      `- 条目4 bbb ccc ${'内'.repeat(87)}`,
+      `- 条目5 ${'内'.repeat(95)}`,
+    ]
+    // 五条各 ~100 字符、预算只有 250：锚点（头 1 / 尾 1）必须留下，命中条目按分数从低到高被剔
+    const tight = t.pickEntries(entries.join('\n'), 'aaa bbb ccc', {
+      charLimit: 250,
+      keepHead: 1,
+      keepTail: 1,
+      scoreLimit: 3,
+    })
+    assert.match(tight.text, /条目1/u, 'head anchor must survive an over-budget pick')
+    assert.match(tight.text, /条目5/u, 'tail anchor must survive an over-budget pick')
+    assert.doesNotMatch(tight.text, /条目2/u, 'the lowest-scoring hit must be trimmed first')
+    assert.doesNotMatch(tight.text, /条目3/u, 'an unscored entry must not be pulled in')
+    assert.doesNotMatch(tight.text, /条目4/u, 'a scored hit must still be trimmed when the budget is gone')
+    assert.match(tight.text, /另有 3 条记忆未注入/u, 'the trimmed hits must be announced')
+    assert.equal(tight.omitted, 3)
+
+    // 预算稍宽（310）：只剔掉分数最低的那条命中，分数更高的命中留下 —— 锁定剔除顺序
+    const wider = t.pickEntries(entries.join('\n'), 'aaa bbb ccc', {
+      charLimit: 310,
+      keepHead: 1,
+      keepTail: 1,
+      scoreLimit: 3,
+    })
+    assert.match(wider.text, /条目1/u)
+    assert.match(wider.text, /条目5/u)
+    assert.doesNotMatch(wider.text, /条目2/u, 'the 1-hit entry must be dropped before the 2-hit entry')
+    assert.match(wider.text, /条目4/u, 'the higher-scoring hit must survive when a bit more budget is available')
+    assert.equal(wider.omitted, 2)
+    assert.equal(
+      [...wider.text.matchAll(/另有 (\d+) 条记忆未注入/gu)].reduce((sum, m) => sum + Number(m[1]), 0),
+      wider.omitted,
+    )
+  })
+
+  await test('stripScaffoldHeader keeps markdown sections but drops the H1 and quote block', () => {
+    const text = '# 长期记忆\n\n> 由 dsh-memory 维护\n> 工作区：D:\\x\n\n## 现状\n\n- 现状条目\n'
+    const stripped = t.stripScaffoldHeader(text)
+    assert.doesNotMatch(stripped, /# 长期记忆/u)
+    assert.doesNotMatch(stripped, /由 dsh-memory 维护/u)
+    assert.match(stripped, /## 现状/u, 'section headings must survive')
+    assert.match(stripped, /现状条目/u)
+
+    // 前导空行 + CRLF：H1 判定必须按"首个非空行"，否则带前导空行的真实文件会把 H1 原样注入
+    const crlf = '\r\n\r\n# 长期记忆\r\n\r\n> 由 dsh-memory 维护\r\n\r\n## 现状\r\n\r\n- 现状条目\r\n'
+    const strippedCrlf = t.stripScaffoldHeader(crlf)
+    assert.doesNotMatch(strippedCrlf, /# 长期记忆/u, 'a leading blank line must not save the H1')
+    assert.doesNotMatch(strippedCrlf, /由 dsh-memory 维护/u)
+    assert.equal(strippedCrlf, '## 现状\n- 现状条目')
   })
 
   await test('long turn blocks keep both the request head and the conclusion tail', async () => {

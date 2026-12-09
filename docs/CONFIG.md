@@ -49,7 +49,7 @@
 
 ## 注入截断策略
 
-- `MEMORY.md` 与工作区根 `MEMORY.md` 超过上限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）；`PROGRESS.md` 是追加日志，只保留**最新部分**。
+- `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段配额时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）；被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。工作区根 `MEMORY.md` 先剥掉 `# 标题` 与 `>` 说明行（`##` 章节保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
 - 历史轮次块超过 `sessionTextLimit` 时保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态。
 - 被省略的内容仍可用 `memory_search` 检索原始文件；注入块内来自文件的 `<dsh_memory>` / `</dsh_memory>` 会被转义成 HTML 实体，不能伪造块边界。
 
