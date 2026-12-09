@@ -343,6 +343,28 @@ function clipIndexForDigest(text, limit) {
   return body.join('\n')
 }
 
+/**
+ * 截一段"关键词一定在里面"的片段：命中点向前 80、向后 220 字符。
+ * 为什么不能"从行首截 300 字符"：记忆条目是 500–1000 字符的整行，关键词常常落在 300 之后，
+ * 于是检索结果里有一半片段看不见自己命中在哪（实测查 `HyDE` 时 20 条命中里 10 条看不到关键词）——
+ * 命中被检索到却不可读，等于白检索。所以先定位命中点再向两侧取窗口，并在被裁掉的一侧标 `…`。
+ *
+ * 判定与定位必须同一套归一化：调用方用**原始行**判 `includes()`，这里却只在 `collapse()` 之后的
+ * 串上定位，那么 query 含连续空白 / 制表符时（如 `"foo  bar"`）就会"判定命中、定位失败"，
+ * 兜底吐出的行首片段里根本没有关键词——片段不含关键词是本任务第一条要消灭的缺陷，
+ * 所以 needle 也要先 `collapse()`（两侧都折叠后再定位）。
+ * 兜底只在"两侧归一化后仍定位不到"时生效（例如调用方拿非命中行调它），保证不抛错也不返回整行。
+ */
+function snippetAround(line, needleLower, { before = 80, after = 220 } = {}) {
+  const collapsed = collapse(line)
+  const needle = collapse(needleLower).toLowerCase()
+  const index = collapsed.toLowerCase().indexOf(needle)
+  if (index < 0) return clip(collapsed, before + after)
+  const start = Math.max(0, index - before)
+  const end = Math.min(collapsed.length, index + needle.length + after)
+  return `${start > 0 ? '…' : ''}${collapsed.slice(start, end)}${end < collapsed.length ? '…' : ''}`
+}
+
 /** 记忆文本里的标签不能伪造注入块边界（`</dsh_memory>` 等） */
 const escapeMemoryTags = (text) =>
   String(text ?? '').replace(/<(\/?)(dsh_memory)>/giu, '&lt;$1$2&gt;')
@@ -2275,7 +2297,7 @@ export function apply(ctx, rawConfig) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['matches', 'truncated', 'dir'],
+        required: ['matches', 'truncated', 'totalMatches', 'files', 'dir'],
         properties: {
           matches: {
             type: 'array',
@@ -2291,6 +2313,19 @@ export function apply(ctx, rawConfig) {
             },
           },
           truncated: { type: 'boolean' },
+          totalMatches: { type: 'integer' },
+          files: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['file', 'hits'],
+              properties: {
+                file: { type: 'string' },
+                hits: { type: 'integer' },
+              },
+            },
+          },
           dir: { type: 'string' },
         },
       },
@@ -2300,9 +2335,9 @@ export function apply(ctx, rawConfig) {
           text:
             value.matches.length === 0
               ? `没有在工作区记忆中找到匹配项（${value.dir}）`
-              : value.matches
+              : `${value.matches
                   .map((match) => `${match.file}:${match.line}: ${match.text}`)
-                  .join('\n'),
+                  .join('\n')}\n\n（共 ${value.totalMatches} 处命中，返回 ${value.matches.length} 处）`,
         },
       ],
     },
@@ -2314,8 +2349,6 @@ export function apply(ctx, rawConfig) {
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_search requires a live agent session with a workspace')
       const needle = query.toLowerCase()
-      const matches = []
-      let truncated = false
 
       const files = []
       const rootMemory = join(state.cwd, 'MEMORY.md')
@@ -2338,11 +2371,10 @@ export function apply(ctx, rawConfig) {
         for (const item of archives.slice(0, 100)) files.push(item.path)
       }
 
+      // 阶段一：逐文件收集全部命中（不提前截断，否则后面的文件永远轮不到）
+      const perFile = []
+      let totalMatches = 0
       for (const path of files) {
-        if (matches.length >= limit) {
-          truncated = true
-          break
-        }
         let text = ''
         try {
           text = await readIfExists(path)
@@ -2352,20 +2384,37 @@ export function apply(ctx, rawConfig) {
         if (text === '') continue
         const file = displayPath(state.cwd, path)
         const lines = text.split(/\r?\n/u)
+        const hits = []
         for (let i = 0; i < lines.length; i += 1) {
           if (!lines[i].toLowerCase().includes(needle)) continue
-          matches.push({
-            file,
-            line: i + 1,
-            text: clip(collapse(lines[i]), 300),
-          })
-          if (matches.length >= limit) {
-            truncated = true
-            break
-          }
+          hits.push({ file, line: i + 1, text: snippetAround(lines[i], needle) })
         }
+        if (hits.length === 0) continue
+        totalMatches += hits.length
+        perFile.push({ file, hits })
       }
-      return { matches, truncated, dir: state.dir }
+
+      // 阶段二：文件轮转（round-robin），每次每个文件取一条，保证多文件都能出头。
+      // 为什么必须轮转：旧实现"边收边截断"，第一个命中多的文件（例如最新那份会话日志）
+      // 一口气吃满 limit，其它文件即使命中也不会出现在结果里，检索退化成"只看最新文件"。
+      const matches = []
+      for (let round = 0; matches.length < limit; round += 1) {
+        let added = false
+        for (const item of perFile) {
+          if (matches.length >= limit) break
+          if (round >= item.hits.length) continue
+          matches.push(item.hits[round])
+          added = true
+        }
+        if (!added) break
+      }
+      return {
+        matches,
+        truncated: totalMatches > matches.length,
+        totalMatches,
+        files: perFile.map((item) => ({ file: item.file, hits: item.hits.length })),
+        dir: state.dir,
+      }
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -2558,6 +2607,7 @@ export const __test = {
   splitMemoryEntries,
   pickEntries,
   clipIndexForDigest,
+  snippetAround,
   clip,
   clipDoc,
   clipTail,

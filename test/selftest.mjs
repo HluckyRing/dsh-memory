@@ -731,6 +731,144 @@ try {
     }
   })
 
+  await test('search snippets always contain the matched keyword', async () => {
+    const cwd = join(root, 'snippet-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const late = `- 2026-11-01 [事实] ${'填'.repeat(700)}关键词在很后面TAILKEY${'补'.repeat(100)}`
+    // 判定命中用原始行、定位却用折叠串时，含连续空白的 query 会"判定命中却定位不到"，
+    // 兜底吐出的行首片段里根本没有关键词 —— 所以这条也端到端锁一次（关键词同样放在 300 之后）。
+    const spaced = `- 2026-11-01 [事实] ${'填'.repeat(400)}这里有两个空格foo  bar在中间${'补'.repeat(100)}`
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${late}\n${spaced}\n`, 'utf8')
+    const tools = new Map()
+    const agent = {
+      id: 'agent-snippet-0001',
+      session: { id: 'session-snippet-0001', header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      // apply() 里对已存在的 root agent 是异步 install（pending 期间 stateFor 拿不到 state），
+      // 所以等它把 state 装好再调用工具——与 memory_note 那条用例同一个写法。
+      let result
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          result = await tools.get('memory_search').execute({ query: 'TAILKEY' }, { agent })
+          break
+        } catch (error) {
+          if (i === 49) throw error
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      assert.equal(result.matches.length, 1)
+      assert.match(result.matches[0].text, /TAILKEY/u, 'snippet must contain the keyword')
+      assert.match(result.matches[0].text, /^…/u, 'snippet must show it is an excerpt')
+      assert.equal(result.totalMatches, 1)
+      assert.ok(result.files.some((item) => item.file.endsWith('MEMORY.md') && item.hits === 1))
+      // query 含连续空白：判定（原始行）与定位（折叠串）必须同一口径，否则返回的片段不含关键词
+      const spacedResult = await tools.get('memory_search').execute({ query: 'foo  bar' }, { agent })
+      assert.equal(spacedResult.matches.length, 1)
+      assert.match(spacedResult.matches[0].text, /foo bar/u, 'snippet must contain the collapsed keyword')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('snippetAround locates on the collapsed string and marks only real truncation', () => {
+    // 判定串与定位串必须是同一套归一化：query 含连续空白时，旧的"原始行判定 + 折叠串定位"
+    // 会在定位处失败并走进兜底，兜底返回的行首片段里没有关键词——第一个断言就是这条守卫。
+    const spaced = t.snippetAround(`${'铺'.repeat(400)}foo  bar${'尾'.repeat(100)}`, 'foo  bar')
+    assert.match(spaced, /foo bar/u, 'collapsed needle must still be locatable')
+    assert.match(spaced, /^…/u)
+    // 大小写混排：定位在 toLowerCase 之后做，query 的大小写不该影响结果
+    const mixed = t.snippetAround(`${'前'.repeat(120)}KEYword${'后'.repeat(50)}`, 'KEYword')
+    assert.match(mixed, /KEYword/u)
+    // 行尾命中：尾部就是行尾，不该补尾省略号
+    const tail = t.snippetAround(`${'前'.repeat(400)}尾关键词`, '尾关键词')
+    assert.match(tail, /^…/u)
+    assert.match(tail, /尾关键词$/u)
+    // 短行整行返回，两侧都不加省略号
+    assert.equal(t.snippetAround('- 短行 key 命中', 'key'), '- 短行 key 命中')
+  })
+
+  await test('search rotates across files instead of dumping one file', async () => {
+    const cwd = join(root, 'rotate-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    // 夹具必须让"排在最前、命中最多"的那个文件先有 9 条命中：旧实现（边收边截断）
+    // 会用这一个文件把 9 条全塞进结果、只再补 1 条别的文件，于是"十个不同文件"才会真的变红。
+    // 只造「30 个文件各 1 条命中」是不够的——那种形状下旧实现同样返回 10 个不同文件，
+    // 这条用例就只是把 totalMatches 测了一遍，轮转本身没有守卫。
+    const greedy = Array.from({ length: 9 }, (_, i) => `- 2026-11-01 [事实] ROTATEKEY 密集命中第 ${i + 1} 条`)
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    const sessionsDir = join(dir, 'sessions')
+    for (let i = 1; i <= 21; i += 1) {
+      await writeFile(
+        join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`),
+        `# 会话记录\n\n- 会话：session-rot-${i}\n\n## 第 1 轮 · 2026-11-01 10:00:00\n- 用户：ROTATEKEY 出现在第 ${i} 个会话\n`,
+        'utf8',
+      )
+    }
+    const tools = new Map()
+    const agent = {
+      id: 'agent-rotate-0001',
+      session: { id: 'session-rotate-0001', header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      // 同上：等 root agent 的异步 install 把 state 装好。
+      let result
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          result = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 10 }, { agent })
+          break
+        } catch (error) {
+          if (i === 49) throw error
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      assert.equal(result.matches.length, 10)
+      assert.equal(new Set(result.matches.map((match) => match.file)).size, 10, 'each round must come from a different file')
+      // 轮转的直接证据：命中最多的那个文件只能贡献一条，否则就是"第一个文件吃满 limit"。
+      assert.equal(
+        result.matches.filter((match) => match.file.endsWith('MEMORY.md')).length,
+        1,
+        'the greedy file must contribute exactly one match',
+      )
+      assert.equal(result.totalMatches, 30)
+      assert.equal(result.truncated, true)
+      // totalMatches 是全部文件的命中总数，必须与逐文件计数自洽
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+      // limit 为 1：只给一条，并如实报告"还有没返回的"
+      const single = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 1 }, { agent })
+      assert.equal(single.matches.length, 1)
+      assert.equal(single.truncated, true)
+      // 命中数恰好等于 limit：没有"还有没返回的"，truncated 必须是 false
+      const exact = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 30 }, { agent })
+      assert.equal(exact.matches.length, 30)
+      assert.equal(exact.truncated, false)
+    } finally {
+      dispose()
+    }
+  })
+
   await test('displayPath reports relative in-workspace and absolute fallback paths', () => {
     const displayCwd = join(root, 'display-workspace')
     assert.equal(t.displayPath(displayCwd, join(displayCwd, '.dsh-memory', 'MEMORY.md')), '.dsh-memory/MEMORY.md')

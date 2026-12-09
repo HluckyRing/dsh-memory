@@ -176,7 +176,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | 工具 | 作用 |
 | --- | --- |
 | `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true` |
-| `memory_search` | 在 MEMORY / PROGRESS / sessions 里按关键字检索（大小写不敏感的子串匹配），返回命中位置 |
+| `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里按关键字检索（大小写不敏感的子串匹配）。返回命中位置与**含关键词的上下文片段**，多个文件按轮转分配结果，并报告总命中数；`limit` 默认 20、上限 50 |
 | `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理” |
 
 ## 隐私与安全
