@@ -3336,6 +3336,45 @@ try {
     })
   })
 
+  await test('planBudget reserves a floor for relevant history', () => {
+    // 配额表之和 10000（2000+3000+1600+900+700+1200+600）> 预算，等比缩放
+    const wide = t.planBudget(8000, 0.3)
+    assert.deepEqual(
+      wide.sections.map((section) => section.limit),
+      [1120, 1680, 896, 504, 392, 672, 336],
+    )
+    assert.equal(wide.historyLimit, 2400)
+    assert.equal(wide.docsBudget, 5600)
+
+    // 12000 预算
+    const bigger = t.planBudget(12000, 0.3)
+    assert.deepEqual(
+      bigger.sections.map((section) => section.limit),
+      [1680, 2520, 1344, 756, 588, 1008, 504],
+    )
+    assert.equal(bigger.historyLimit, 3600)
+
+    // 极小预算：等比缩到 1000，历史仍拿到 30%
+    const tiny = t.planBudget(1000, 0.3)
+    assert.deepEqual(
+      tiny.sections.map((section) => section.limit),
+      [140, 210, 112, 63, 49, 84, 42],
+    )
+    assert.equal(tiny.historyLimit, 300)
+
+    // ratio=0 锁住旧语义：历史为 0
+    const legacy = t.planBudget(8000, 0)
+    assert.equal(legacy.historyLimit, 0)
+    assert.deepEqual(
+      legacy.sections.map((section) => section.limit),
+      [1600, 2400, 1280, 720, 560, 960, 480],
+    )
+
+    // 非法输入不抛错
+    assert.equal(t.planBudget(Number.NaN, 0.3).historyLimit, 0)
+    assert.equal(t.planBudget(8000, 9).historyLimit, 6400)
+  })
+
   await test('injectRefresh defaults to turn and accepts session', () => {
     assert.equal(t.resolveConfig({}).injectRefresh, 'turn')
     assert.equal(t.resolveConfig({ injectRefresh: 'session' }).injectRefresh, 'session')

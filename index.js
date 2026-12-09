@@ -56,6 +56,8 @@ const DEFAULTS = {
   includeWorkspaceMemoryDoc: true,
   /** 注入内容总上限（字符） */
   maxInjectChars: 8000,
+  /** 注入预算里给"相关历史轮次"留的保底比例；0 = 退回旧行为（历史段可能为 0） */
+  historyReserveRatio: 0.3,
   /** 注入最近几个历史会话 */
   recentSessions: 2,
   /** 每个历史会话注入最近几轮 */
@@ -111,6 +113,12 @@ const clampInt = (value, fallback, min, max) => {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
+const clampFloat = (value, fallback, min, max) => {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
 const str = (value, fallback = '') =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
 
@@ -157,6 +165,7 @@ function resolveConfig(raw) {
     scaffoldDocs: c.scaffoldDocs !== false,
     includeWorkspaceMemoryDoc: c.includeWorkspaceMemoryDoc !== false,
     maxInjectChars: clampInt(c.maxInjectChars, DEFAULTS.maxInjectChars, 1000, 60000),
+    historyReserveRatio: clampFloat(c.historyReserveRatio, DEFAULTS.historyReserveRatio, 0, 0.8),
     recentSessions: clampInt(c.recentSessions, DEFAULTS.recentSessions, 0, 10),
     recentTurns: clampInt(c.recentTurns, DEFAULTS.recentTurns, 1, 10),
     userTextLimit: clampInt(c.userTextLimit, DEFAULTS.userTextLimit, 80, 4000),
@@ -1278,6 +1287,42 @@ async function relevanceHistorySections(state, config, query) {
 }
 
 /**
+ * 注入段落配额表。历史轮次不在表里：它拿"预算减去所有固定段实际用量"的剩余，
+ * 并额外享有 historyReserveRatio 的保底——否则成熟工作区里它恒为 0。
+ */
+const DIGEST_SECTIONS = [
+  { key: 'rootMemory', quota: 2000 },
+  { key: 'memory', quota: 3000 },
+  { key: 'progress', quota: 1600 },
+  { key: 'todos', quota: 900 },
+  { key: 'recap', quota: 700 },
+  { key: 'index', quota: 1200 },
+  { key: 'archives', quota: 600 },
+]
+
+/** 小于这个额度的段落不值得注入（只够装一个省略标记），直接跳过、把额度让给历史。 */
+const MIN_SECTION_CHARS = 60
+
+/**
+ * 把总预算切成"每段上限 + 历史保底"。纯函数，方便自检锁定数字。
+ * 规则：先按 ratio 扣出历史保底，剩余额度按配额表等比缩放（配额表之和大于额度时）。
+ */
+function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
+  const total = Math.max(0, Math.trunc(Number(maxInjectChars) || 0))
+  const ratio = Math.min(Math.max(Number(historyReserveRatio) || 0, 0), 0.8)
+  const reserve = Math.trunc(total * ratio)
+  const docsBudget = Math.max(0, total - reserve)
+  const quotaSum = DIGEST_SECTIONS.reduce((sum, section) => sum + section.quota, 0)
+  const scale = quotaSum > 0 ? Math.min(1, docsBudget / quotaSum) : 0
+  const sections = DIGEST_SECTIONS.map((section) => ({
+    key: section.key,
+    limit: Math.trunc(section.quota * scale),
+  }))
+  const used = sections.reduce((sum, section) => sum + section.limit, 0)
+  return { sections, docsBudget, historyLimit: Math.max(0, total - used) }
+}
+
+/**
  * 组装一段可注入的 <dsh_memory> 文本。
  * 只读取文本文件；任何读取失败都降级为“没有该部分”，绝不抛错。
  * 历史部分由 config.injectMode 决定：relevance（默认，按本轮问题打分）或 recent（最近会话）。
@@ -2285,4 +2330,6 @@ export const __test = {
   reconcileSessionIndex,
   sessionHeader,
   NOTE_TEXT_LIMIT,
+  planBudget,
+  DIGEST_SECTIONS,
 }
