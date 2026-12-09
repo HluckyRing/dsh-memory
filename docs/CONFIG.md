@@ -30,8 +30,8 @@
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
 | `injectMode` | string | `relevance` | `relevance` \| `recent` | 历史挑选策略：按本轮问题打分，或固定取最近会话 |
-| `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。预算先切出 `historyReserveRatio` 的历史保底，其余按固定段配额表等比缩放；段落没吃满的额度回流给历史段，仍超出的部分裁掉并提示可用 `memory_search` 检索 |
-| `historyReserveRatio` | number | `0.3` | 0–0.8 | 注入预算中给"相关历史轮次"留的保底比例。固定段落（两个 MEMORY / PROGRESS / TODOS / recap / index / 归档）按配额表等比缩放，剩余额度全给历史段。设 0 即退回旧行为（历史段可能被完全挤掉）。 |
+| `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。预算先切出 `historyReserveRatio` 的历史保底，其余按固定段配额表等比缩放；段落没吃满的额度回流给历史段，仍超出时逐轮收缩历史段正文并提示可用 `memory_search` 检索——**总长严格不超过这个值**（含所有边界、标题与省略标记） |
+| `historyReserveRatio` | number | `0.3` | 0–0.8 | 注入预算中给"相关历史轮次"留的保底比例。固定段落（两个 MEMORY / PROGRESS / TODOS / recap / index / 归档）按配额表等比缩放，剩余额度全给历史段。设 `0` = **历史段不再有保底**，只吃固定段落没用完的额度（额度真被吃满时历史段仍是 0，这一点与旧行为一致，但不再保证为 0）。 |
 | `recentSessions` | number | `2` | 0–10 | `recent` 模式：注入最近几个历史会话 |
 | `recentTurns` | number | `3` | 1–10 | `recent` 模式：每个历史会话注入最近几轮 |
 | `relevanceScanSessions` | number | `20` | 1–200 | `relevance` 模式：最多扫描多少个会话文件 |
@@ -50,7 +50,7 @@
 
 ## 注入截断策略
 
-- `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段配额时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）；被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。工作区根 `MEMORY.md` 先剥掉 `# 标题` 与 `>` 说明行（`##` 章节保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
+- `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段额度时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）。整条装不下时先按**份额**把每条裁成片段（命中条目把窗口对准命中词，保证片段里看得见关键词）；份额短于 80 字符才按「打分条目 → 尾锚点 → 头锚点」的顺序整条剔除。被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。段内**只有这一种省略标记**（渲染结果不再叠 `中间内容已省略`），段落长度严格不超过该段可用额度（标记也算在里面）。工作区根 `MEMORY.md` 先剥掉插件生成的 `> 由 … 维护：` 行与首个 H1 标题（`##` 章节与**用户手写的引用行**保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
 - 历史轮次块超过 `sessionTextLimit` 时保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态。
 - 被省略的内容仍可用 `memory_search` 检索原始文件；注入块内来自文件的 `<dsh_memory>` / `</dsh_memory>` 会被转义成 HTML 实体，不能伪造块边界。
 
@@ -123,7 +123,7 @@
 
 `memory_note` 单条文本上限为 2000 字符，超出会截断并在工具返回值里标记 `truncated: true`，避免一条超长 note 长期占满注入预算。fallback 目录同样会写 `.gitignore`（内容 `*`）与 `README.md`；工具与检索结果里的路径在工作区内是相对路径（`.dsh-memory/...`），在 fallback 目录下则返回绝对路径。
 
-只有 Markdown 正文（去掉 `#` 标题行与 `>` 说明行后仍非空）才会被注入；空的骨架模板不会占上下文。
+只有 Markdown 正文（去掉 `#` 标题行与 `>` 说明行后仍非空）才会被注入；空的骨架模板不会占上下文。注意「是否算空」与「注入时剥什么」是两条口径：注入只剥掉首个 H1 与插件自己生成的那行 `> 由 … 维护：`，用户写在文件头部的手工引用块（项目定位、开工指引等）照常注入。
 
 ### `index.md` 的新鲜度语义与逃生口
 

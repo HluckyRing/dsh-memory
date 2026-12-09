@@ -4115,6 +4115,228 @@ try {
     assert.doesNotMatch(digest, /slug0000/u, 'the oldest session row must be dropped first')
   })
 
+  await test('real-size entries keep the query hit and a single omission semantic per section', async () => {
+    // 条目 500–1000 字符，与真实工作区（262–1013 字符）同一量级。既有夹具的条目只有
+    // 60/180/200 字符，"整段装得下"，条目级挑选的缺陷在那里永远绿——真实尺寸下才会出现
+    // "命中条目被剔、条目被中间切断、两套省略标记并存"。
+    const cwd = join(root, 'real-size-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const entry = (tag, i, length, marker) => {
+      const head = `- 2026-11-${String((i % 28) + 1).padStart(2, '0')} [事实] ${tag} 第 ${i} 条：`
+      const room = Math.max(0, length - head.length - marker.length)
+      const filler = '乙'.repeat(room)
+      if (marker === '') return `${head}${filler}`
+      // 命中词压在条目中段：整条放不下时只有"窗口对准命中点"的裁剪才看得见它
+      const at = Math.floor(filler.length * 0.65)
+      return `${head}${filler.slice(0, at)}${marker}${filler.slice(at)}`
+    }
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `${entry('事实', i, 520 + (i % 7) * 70, i === 11 ? 'HITMARKERMIDDLE' : '')}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `${entry('进度', i, 520 + (i % 5) * 90, i === 22 ? 'HITMARKERMIDDLE' : '')}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+    await writeFile(join(cwd, 'MEMORY.md'), '# MEMORY.md\n\n> 用户手写的项目定位。\n\n## 开工\n\n- 开工条目\n', 'utf8')
+    await writeFile(
+      join(dir, 'sessions', '2026-11-05_history.md'),
+      '# 会话记录\n\n- 会话：session-history-02\n\n## 第 1 轮 · 2026-11-05 10:00:00\n- 用户：HITMARKERMIDDLE 怎么做\n- 助手：先按文件轮流取样\n- 状态：完成\n',
+      'utf8',
+    )
+
+    const realConfig = t.resolveConfig({ maxInjectChars: 8000, injectMode: 'relevance' })
+    const digest = await t.buildDigest(
+      {
+        cwd,
+        dir,
+        sessionId: 'session-real-size-0001',
+        slug: t.sessionSlug('session-real-size-0001'),
+        agent: {
+          session: {
+            deriveMessages: () => [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'HITMARKERMIDDLE' }] },
+            ],
+          },
+        },
+      },
+      realConfig,
+    )
+    const section = (heading) => {
+      const start = digest.indexOf(heading)
+      assert.ok(start >= 0, `${heading} must be injected`)
+      const rest = digest.slice(start + heading.length)
+      const next = rest.indexOf('\n\n## ')
+      return next < 0 ? rest : rest.slice(0, next)
+    }
+    const memorySection = section('## 长期记忆')
+    const progressSection = section('## 任务进度')
+
+    assert.ok(digest.length <= realConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    // ① 查询命中的中间条目必须进得来（旧实现被 clipDoc 二次硬裁后 100% 丢失）
+    assert.match(memorySection, /HITMARKERMIDDLE/u, 'the scored middle MEMORY entry must reach the section')
+    assert.match(progressSection, /HITMARKERMIDDLE/u, 'the scored middle PROGRESS entry must reach the section')
+    // ② 一个段里只允许一种省略语义：不能再出现 clipDoc 的"中间内容已省略"
+    assert.doesNotMatch(memorySection, /中间内容已省略/u, 'MEMORY must use the entry-level marker only')
+    assert.doesNotMatch(progressSection, /中间内容已省略/u, 'PROGRESS must use the entry-level marker only')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'omitted entries must still be announced')
+    // ③ 真实尺寸下 MEMORY 段必须保住可读条数（计划验收 ≥ 6）。
+    // 计的是"条目片段"：按份额裁剪后的片段可能以 `…` 开头（窗口移到了命中点），
+    // 只数 `^- ` 会把它们漏掉；省略标记行当然不算条目。
+    const fragments = memorySection
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !/^…（另有 \d+ 条记忆未注入/u.test(line))
+    assert.ok(fragments.length >= 6, `MEMORY section must keep at least 6 entries, got ${fragments.length}`)
+  })
+
+  await test('pickEntries never returns more than charLimit (markers included)', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(520 + i * 10)}`)
+    const body = entries.join('\n')
+    for (const charLimit of [400, 871, 1120, 1633, 1680, 2823, 3000]) {
+      const picked = t.pickEntries(body, '第 11 条', { charLimit, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+      assert.ok(picked.text.length <= charLimit, `pickEntries ${charLimit} returned ${picked.text.length}`)
+      assert.match(picked.text, /另有 \d+ 条记忆未注入/u, 'omitted entries must be announced')
+    }
+  })
+
+  await test('injected digest never exceeds maxInjectChars across a budget sweep', async () => {
+    // 固定夹具：固定段与历史段都必须真的有料，否则"未用配额重复回流"造成的越界不会显形。
+    const cwd = join(root, 'budget-sweep-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    let rootMemory = '# MEMORY.md\n\n> 用户手写的项目定位。\n\n## 开工\n\n- 开工条目\n\n## 详细历史\n\n'
+    for (let i = 1; i <= 120; i += 1) rootMemory += `- 归档链接 ${i} ${'乙'.repeat(30)}\n`
+    await writeFile(join(cwd, 'MEMORY.md'), rootMemory, 'utf8')
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `- 2026-11-01 [事实] 第 ${i} 条事实 ${'丙'.repeat(560)}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `- 2026-11-02 [进度] 第 ${i} 条进度 ${'丁'.repeat(560)}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+    const sweepNow = new Date()
+    const sweepPad = (n) => String(n).padStart(2, '0')
+    const sweepStamp = `${sweepNow.getFullYear()}-${sweepPad(sweepNow.getMonth() + 1)}-${sweepPad(sweepNow.getDate())} ${sweepPad(sweepNow.getHours())}:${sweepPad(sweepNow.getMinutes())}:${sweepPad(sweepNow.getSeconds())}`
+    let todos = `# 当前待办\n\n- 会话：session-old\n- 更新：${sweepStamp}\n\n`
+    for (let i = 1; i <= 20; i += 1) todos += `- [ ] 待办条目 ${i} ${'戊'.repeat(30)}\n`
+    await writeFile(join(dir, 'TODOS.md'), todos, 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    let recap = '# 会话摘要 · 2026-11-20\n\n- 轮数：3\n\n'
+    for (let i = 1; i <= 20; i += 1) recap += `- 摘要条目 ${i} ${'己'.repeat(25)}\n`
+    await writeFile(join(dir, 'recaps', '2026-11-20_old00001.md'), recap, 'utf8')
+    await writeFile(
+      join(dir, 'index.md'),
+      `# 会话索引\n\n> 由 dsh-memory 自动维护：每行一个会话。\n\n${Array.from(
+        { length: 30 },
+        (_, i) => `- 2026-11-0${(i % 9) + 1} slug${String(i).padStart(4, '0')}：第 ${i} 个会话`,
+      ).join('\n')}\n`,
+      'utf8',
+    )
+    // 历史段必须真的有十几 KB：否则历史文本根本吃不满额度，越界无从发生
+    for (let s = 1; s <= 6; s += 1) {
+      let log = `# 会话记录 · 2026-11-0${s}\n\n- 会话：session-sweep-000${s}\n\n`
+      for (let t = 1; t <= 3; t += 1) {
+        log += `## 第 ${t} 轮 · 2026-11-0${s} 1${t}:00:00\n`
+        log += `- 用户：第 ${s} 个会话第 ${t} 轮的问题 ${'庚'.repeat(700)}\n`
+        log += `- 助手：第 ${s} 个会话第 ${t} 轮的结论 ${'辛'.repeat(700)}\n`
+        log += '- 状态：完成\n\n'
+      }
+      await writeFile(join(dir, 'sessions', `2026-11-0${s}_sweep000${s}.md`), log, 'utf8')
+    }
+
+    const sweepState = {
+      cwd,
+      dir,
+      sessionId: 'session-sweep-9999',
+      slug: t.sessionSlug('session-sweep-9999'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第 3 个会话第 2 轮的问题' }] },
+          ],
+        },
+      },
+    }
+    // 取点：既覆盖等比缩放区，也覆盖 scale === 1 的大预算区（后者正是"未用配额"被双计的地带）。
+    // 历史文本一旦超过"正确的历史额度"，多计的那一份就会把总长顶破；而这个临界预算取决于
+    // 夹具的历史长度，所以临界带（20k–28k）按 100 步长密集扫，其余按 2000 粗扫 + 审查方实测点。
+    const points = [1000, 5000, 10000, 14000, 18000, 21250, 30000, 47000, 49500, 56000, 58400, 60000]
+    for (let v = 20000; v <= 28000; v += 100) points.push(v)
+    for (let v = 1000; v <= 60000; v += 2000) points.push(v)
+    const overflows = []
+    for (const budget of [...new Set(points)].sort((a, b) => a - b)) {
+      const sweepConfig = t.resolveConfig({ maxInjectChars: budget, injectMode: 'relevance' })
+      const digest = await t.buildDigest(sweepState, sweepConfig)
+      if (digest.length > budget) overflows.push(`${budget}→${digest.length}`)
+    }
+    assert.deepEqual(overflows, [], `digest must never exceed maxInjectChars, overflows: ${overflows.join(', ')}`)
+  })
+
+  await test('a one-line body is injected even when its section room is tiny', async () => {
+    // 1000 预算是配置允许的最小值：此时 todos 段 room 只有 ~49 字符，
+    // 而"已全部完成"提示本身只有 30 字符——装得下却被 `room < MIN_SECTION_CHARS` 整段丢掉，
+    // 输出变成了"本工作区暂无历史记忆"，等于把用户唯一的一条记忆藏起来。
+    const cwd = join(root, 'tiny-line-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const tinyNow = new Date()
+    const tinyPad = (n) => String(n).padStart(2, '0')
+    const tinyStamp = `${tinyNow.getFullYear()}-${tinyPad(tinyNow.getMonth() + 1)}-${tinyPad(tinyNow.getDate())} ${tinyPad(tinyNow.getHours())}:${tinyPad(tinyNow.getMinutes())}:${tinyPad(tinyNow.getSeconds())}`
+    await writeFile(
+      join(dir, 'TODOS.md'),
+      `# 当前待办\n\n- 会话：session-old\n- 更新：${tinyStamp}\n\n- [x] 唯一一条已完成项\n`,
+      'utf8',
+    )
+    const tinyConfig = t.resolveConfig({ maxInjectChars: 1000 })
+    const digest = await t.buildDigest({ cwd, dir, sessionId: 'session-tiny-line-0001', slug: 'tinyline' }, tinyConfig)
+    assert.ok(digest.length <= tinyConfig.maxInjectChars, `digest ${digest.length} must fit ${tinyConfig.maxInjectChars}`)
+    assert.doesNotMatch(digest, /暂无历史记忆/u, 'a body that fits must not be dropped as if the workspace were empty')
+    assert.match(digest, /已全部完成/u, 'the one-line snapshot must reach the digest')
+  })
+
+  await test('user quote blocks survive injection while the generated header line is dropped', async () => {
+    // 仓库既有规则：只有 `> 由 (workspace-memory|dsh-memory) 维护：…` 是生成行。
+    // 按 `trimmed.startsWith('>')` 一刀切会把用户手写的项目定位/开工指引整段吞掉。
+    const cwd = join(root, 'quote-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    await writeFile(
+      join(cwd, 'MEMORY.md'),
+      [
+        '# MEMORY.md — 项目定位',
+        '',
+        '> RAGFlow：用户手写的项目定位，注入里必须照常出现。',
+        '> 开发指引以 AGENTS.md 为准。',
+        '',
+        '## 开工',
+        '',
+        '- 开工条目',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n> 由 dsh-memory 维护：跨会话的长期事实。\n> 工作区：D:\\x\n\n## 现状\n\n- 现状条目\n',
+      'utf8',
+    )
+    const digest = await t.buildDigest({ cwd, dir, sessionId: 'session-quote-0001', slug: 'quote0001' }, config)
+    assert.match(digest, /用户手写的项目定位/u, 'user quote lines in the workspace MEMORY.md must survive')
+    assert.match(digest, /开发指引以 AGENTS\.md 为准/u, 'every user quote line must survive, not just the first')
+    assert.match(digest, /## 开工/u, 'markdown sections must still survive')
+    assert.doesNotMatch(digest, /# MEMORY\.md — 项目定位/u, 'the first H1 must still be dropped')
+    assert.doesNotMatch(digest, /由 dsh-memory 维护/u, 'the plugin-generated header line must still be dropped')
+  })
+
+  await test('the ## heading prefix is escaped with the body', async () => {
+    // 标题也拼了来自文件的字符串（dirName / recap 文件名 / archiveDirs），基线是整段含标题一起
+    // 转义；只转义正文等于留了一条伪造块边界的旁路。这条只能做源码级断言：`<` `>` 在 Windows
+    // 上不能出现在目录名里，端到端夹具在 CI 上根本造不出来。
+    const source = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+    assert.match(
+      source,
+      /const headingOf = \(heading\) => `## \$\{escapeMemoryTags\(heading\)\}\\n`/u,
+      'the block heading must go through escapeMemoryTags()',
+    )
+    assert.match(source, /const prefix = headingOf\(heading\)/u, 'addBlock must render headings through headingOf()')
+  })
+
   await test('stale or fully completed todo snapshots are downgraded to one line', () => {
     const fresh = [
       '# 当前待办（最近一次 todo_write 快照）',
