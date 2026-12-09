@@ -3969,6 +3969,12 @@ try {
     // 索引段只注入条目正文：重复 H1 与 `>` 样板是纯噪音，还会白吃已经缩水的 index 配额
     assert.doesNotMatch(digest, /^# 会话索引/mu, 'the injected index must not repeat the H1 header')
     assert.doesNotMatch(digest, /由 dsh-memory 自动维护/u, 'the injected index must drop the boilerplate blockquote')
+    // 接线零守卫：上面那条"无表头"断言在接线退回 `clipDoc(indexBody, …)` 时**依然全绿**，所以
+    // 本任务的验收语义必须在这里端到端锁死——索引按时间正序追加，注入里保留**最新**会话、
+    // 先丢**最旧**的那条。夹具共 30 条（slug0000…slug0029），1200 配额装不下全部。
+    assert.match(digest, /更早的 \d+ 个会话见 index\.md/u, 'the index block must actually be tail-clipped, not dropped')
+    assert.match(digest, /slug0029/u, 'the newest session row must reach the injected digest')
+    assert.doesNotMatch(digest, /slug0000/u, 'the oldest session row must be dropped first')
   })
 
   await test('stale or fully completed todo snapshots are downgraded to one line', () => {
@@ -4035,6 +4041,58 @@ try {
     assert.match(digestWithZeroAge, /待办快照已过期/u, 'todoMaxAgeDays: 0 must expire a snapshot that has an update time')
     assert.match(digestWithZeroAge, /未完成 1 项/u, 'the expired line must still report the pending count')
     assert.doesNotMatch(digestWithZeroAge, /待办条目 TODOAGE_KEY/u, 'an expired snapshot must not be injected verbatim')
+  })
+
+  await test('index injection keeps the newest sessions, not the oldest', () => {
+    const header = '# 会话索引\n\n> 由 dsh-memory 自动维护。\n> 细节用 memory_search 检索。\n\n'
+    const entries = Array.from({ length: 50 }, (_, i) => `- 2026-11-${String((i % 28) + 1).padStart(2, '0')} slug${String(i).padStart(4, '0')}：第 ${i} 个会话的问题`)
+    const text = `${header}${entries.join('\n')}\n`
+
+    const clipped = t.clipIndexForDigest(text, 600)
+    // 输出长度 = 表头 + 提示行 + 装下的条目，可比 limit 多出表头长度
+    assert.ok(clipped.length <= 700, `clipped ${clipped.length}`)
+    assert.match(clipped, /第 49 个会话的问题/u, 'newest entry must be kept')
+    assert.doesNotMatch(clipped, /第 0 个会话的问题/u, 'oldest entry must be dropped first')
+    assert.match(clipped, /更早的 \d+ 个会话见 index\.md/u)
+    assert.match(clipped, /# 会话索引/u, 'header must survive')
+
+    // 额度够大时原样保留全部条目、不插提示
+    const roomy = t.clipIndexForDigest(text, 100000)
+    assert.equal((roomy.match(/^- /gmu) ?? []).length, 50)
+    assert.doesNotMatch(roomy, /更早的/u)
+
+    // 单条比额度还长：靠兜底留最新一条的**裁剪片段**，不能只剩一句指路行。
+    // 生产路径的正文没有表头，所以此时上界就是 limit 本身。
+    const longEntries = Array.from(
+      { length: 5 },
+      (_, i) => `- 2026-11-0${i + 1} slug000${i}：第 ${i} 个会话的问题${'补充'.repeat(30)}`,
+    )
+    const tight = t.clipIndexForDigest(longEntries.join('\n'), 60)
+    assert.match(tight, /第 4 个会话/u, 'the newest entry must survive even when it cannot fit whole')
+    assert.doesNotMatch(tight, /第 0 个会话/u, 'the oldest entry must stay out when the budget is gone')
+    assert.ok(tight.length <= 60, `tight ${tight.length} must stay within the limit`)
+
+    // 带表头时上界放宽到 limit + 表头长度：表头与条目共享 limit，但表头任何情况下都会输出
+    const headerLines = '# 会话索引\n> 由 dsh-memory 自动维护。\n> 细节用 memory_search 检索。'
+    const tightWithHeader = t.clipIndexForDigest(`${headerLines}\n${longEntries.join('\n')}\n`, 40)
+    assert.ok(tightWithHeader.length <= 40 + headerLines.length, `header clipped ${tightWithHeader.length}`)
+    assert.match(tightWithHeader, /2026-11-05/u, 'the newest entry fragment must survive under the header too')
+    assert.doesNotMatch(tightWithHeader, /2026-11-01/u, 'the oldest entry must stay out under the header too')
+
+    // 只有一条会话时没有"更早的会话"：折叠行必须缺席，否则会输出"更早的 0 个会话"，
+    // 既误导又白吃 23 个字符额度
+    const single = t.clipIndexForDigest(`- 2026-11-05 slug0000：唯一一个会话的问题${'补'.repeat(60)}`, 40)
+    assert.doesNotMatch(single, /更早的/u, 'a single entry must not announce "更早的 0 个会话"')
+    assert.match(single, /- 2026-11-05/u, 'the only entry must still be kept as a clipped fragment')
+    assert.ok(single.length <= 40, `single ${single.length} must stay within the limit`)
+  })
+
+  await test('index injection rejects a non-finite budget', () => {
+    const entries = Array.from({ length: 5 }, (_, i) => `- 2026-11-0${i + 1} slug000${i}：第 ${i} 个会话的问题`)
+    const body = entries.join('\n')
+    // NaN 不是"装得下"：`size + len > NaN` 恒为 false，没有守卫就会静默全量返回
+    assert.equal(t.clipIndexForDigest(body, Number.NaN), '')
+    assert.equal(t.clipIndexForDigest(body, Number.POSITIVE_INFINITY), '')
   })
 
   await test('digest is capped by maxInjectChars', async () => {

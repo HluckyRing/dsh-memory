@@ -291,6 +291,58 @@ function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3
   return { text: lines.join('\n'), omitted: totalOmitted }
 }
 
+/**
+ * 索引注入：保留表头 + 从**尾部**（最新会话）往前装，装不下的旧行折叠成一行提示。
+ * 索引是按时间正序追加的，用 clipDoc 会先保最旧的行，与"发现最近历史"的目的相反。
+ * 额度语义：表头与条目**共享** `limit`（`size` 从表头长度起算），但表头属于既有契约、
+ * 任何情况下都会输出，所以实际输出上界比 `limit` 宽出表头长度，即 `limit + 表头长度`。
+ */
+function clipIndexForDigest(text, limit) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  const header = lines.filter((line) => line.startsWith('#') || line.startsWith('>'))
+  const entries = lines.filter((line) => line.startsWith('- '))
+  if (!Number.isFinite(limit) || limit <= 0 || entries.length === 0) return ''
+  const headerText = header.join('\n')
+  // 折叠行也是真实输出：它不占额度的话，"条目刚好装满 + 一行提示"就会越过
+  // `limit + 表头长度` 这个上界。先按最坏位数给它留位置重算一遍；全部条目都装得下时
+  // 不会有折叠行，第一遍就够了。
+  const collapseReserve = 22 + String(entries.length).length
+  let kept = []
+  for (let pass = 0; pass < 2; pass += 1) {
+    kept = []
+    let size = headerText.length + (pass === 0 ? 0 : collapseReserve)
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (size + entries[i].length + 1 > limit) break
+      kept.unshift(entries[i])
+      size += entries[i].length + 1
+    }
+    if (kept.length === entries.length) break
+  }
+  // 一条都装不下时，至少留最新一条的**裁剪片段**：只剩"更早的 N 个会话见 index.md"这句
+  // 指路行，等于在预算最紧的时候把最新会话丢掉——而"保留最新会话"正是本函数存在的理由。
+  // 折叠行与表头优先，条目吃剩下的额度；连提示都留不出片段时让提示给条目让位。
+  // `entries.length === 1` 时没有"更早的会话"，折叠行既误导又白吃额度，直接不构造。
+  // `clip()` 截断后至少吐 1 个字符，所以额度连"分隔换行 + 1 字符"都放不下时只能整段不注入，
+  // 否则兜底反而会把 `limit + 表头长度` 这个上界撑破。
+  if (kept.length === 0) {
+    const newest = entries[entries.length - 1]
+    if (entries.length > 1) {
+      const marker = `…（更早的 ${entries.length - 1} 个会话见 index.md）…`
+      const withMarker = [...header, marker]
+      const room = limit + headerText.length - withMarker.join('\n').length - 1
+      if (room > 4) return [...withMarker, clip(newest, room - 1)].join('\n')
+    }
+    const bareRoom = limit - (header.length > 0 ? 1 : 0)
+    if (bareRoom < 2) return ''
+    return [...header, clip(newest, bareRoom - 1)].join('\n')
+  }
+  const dropped = entries.length - kept.length
+  const body = [...header]
+  if (dropped > 0) body.push(`…（更早的 ${dropped} 个会话见 index.md）…`)
+  body.push(...kept)
+  return body.join('\n')
+}
+
 /** 记忆文本里的标签不能伪造注入块边界（`</dsh_memory>` 等） */
 const escapeMemoryTags = (text) =>
   String(text ?? '').replace(/<(\/?)(dsh_memory)>/giu, '&lt;$1$2&gt;')
@@ -1526,9 +1578,14 @@ async function buildDigest(state, config) {
     // 会话索引：只给“有哪些历史会话”的导航线索，细节仍靠 memory_search 检索。
     // 注入正文必须是剥掉骨架（`# 标题` 与 `>` 说明行）之后的条目本身：index.md 的表头是
     // 文件自身的结构，塞进上下文只会重复段标题、白吃宝贵的 index 配额。
+    // 索引按时间正序追加，所以取尾部（最新会话）——clipDoc 会先保最旧的行，正好相反。
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
-      addBlock('index', '会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）', indexBody)
+      addBlock(
+        'index',
+        '会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）',
+        clipIndexForDigest(indexBody, limitOf.get('index') ?? 0),
+      )
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
     if (config.archiveDirs.length > 0) {
@@ -2500,6 +2557,7 @@ export const __test = {
   stripScaffoldHeader,
   splitMemoryEntries,
   pickEntries,
+  clipIndexForDigest,
   clip,
   clipDoc,
   clipTail,
