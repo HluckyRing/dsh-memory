@@ -40,6 +40,7 @@
 | `injectRefresh` | string | `turn` | `turn` \| `session` | 注入刷新时机：`turn` 每轮重建（相关度跟随本轮问题）；`session` 会话开始构建一次（省重算、利于 prompt 前缀缓存，但相关度不随本轮问题变化） |
 | `archiveDirs` | string[] | `[]` | 工作区内相对目录，最多 5 个 | 人工归档目录（如 `["docs/session-log"]`）：注入“最近归档”（文件名 + 标题）并纳入 `memory_search`；绝对路径与含 `..` 的写法会被忽略 |
 | `archiveRecent` | number | `3` | 1–10 | “最近归档”注入的文件数 |
+| `todoMaxAgeDays` | number | `7` | 0–365 | `TODOS.md` 快照超过这么多天就不再原文注入，只留一行「已过期」提示；`0` = 任何带更新时间的快照都算过期。全部 `[x]` 时无论多新都只留一行「已全部完成」。 |
 | `userTextLimit` | number | `500` | 80–4000 | 单条用户文本记录上限（字符） |
 | `assistantTextLimit` | number | `700` | 80–8000 | 单条助手文本记录上限（字符） |
 | `sessionTextLimit` | number | `900` | 120–8000 | 注入时每个历史会话块的上限（字符） |

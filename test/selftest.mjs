@@ -3900,7 +3900,12 @@ try {
     // TODOS / recap / index 也必须填到配额量级：只要这几段是"近空"的，固定段实际用量就
     // 凑不满 maxInjectChars，历史被饿死的缺陷会被掩盖——旧实现也能通过本用例。真实成熟
     // 工作区这三段都是满的。删掉下面的填充行，这条回归测试就再也拦不住回退。
-    let todos = '# 当前待办\n\n- 会话：session-old\n- 更新：2026-11-20 10:00:00\n\n'
+    // 时间戳必须是**相对跑测试那天的新鲜值**：TODOS.md 会被 todoMaxAgeDays 判据看过，硬编码
+    // 日期一旦超过 7 天就会塌成一行"已过期"，这里填的 20 条配额随即失效——而这条削弱完全
+    // 取决于跑测试那天的日期，不写断言就没人能发现。所以下面的 digest 断言也锁住了"原文注入"。
+    const nowForTodos = new Date()
+    const todosStamp = `${nowForTodos.getFullYear()}-${String(nowForTodos.getMonth() + 1).padStart(2, '0')}-${String(nowForTodos.getDate()).padStart(2, '0')} ${String(nowForTodos.getHours()).padStart(2, '0')}:${String(nowForTodos.getMinutes()).padStart(2, '0')}:${String(nowForTodos.getSeconds()).padStart(2, '0')}`
+    let todos = `# 当前待办\n\n- 会话：session-old\n- 更新：${todosStamp}\n\n`
     for (let i = 1; i <= 20; i += 1) todos += `- [ ] 待办条目 ${i} ${'戊'.repeat(30)}\n`
     todos += '\n- [x] 旧待办\n'
     await writeFile(join(dir, 'TODOS.md'), todos, 'utf8')
@@ -3957,9 +3962,79 @@ try {
     assert.match(digest, /长期记忆/u)
     assert.match(digest, /任务进度/u)
     assert.match(digest, /会话索引/u)
+    // 夹具前提自身也要有断言：待办一旦被降级成一行（过期 / 全完成），上面那 20 条填充就白填了，
+    // "固定段吃满配额"的前提失效、历史被饿死的守卫随之失效。锁死"原文注入"才拦得住。
+    assert.match(digest, /^- \[ \] 待办条目 1 /mu, 'the todos fixture must be injected verbatim, not downgraded')
+    assert.doesNotMatch(digest, /待办快照已过期|已全部完成/u, 'the todos fixture must not hit the downgrade branches')
     // 索引段只注入条目正文：重复 H1 与 `>` 样板是纯噪音，还会白吃已经缩水的 index 配额
     assert.doesNotMatch(digest, /^# 会话索引/mu, 'the injected index must not repeat the H1 header')
     assert.doesNotMatch(digest, /由 dsh-memory 自动维护/u, 'the injected index must drop the boilerplate blockquote')
+  })
+
+  await test('stale or fully completed todo snapshots are downgraded to one line', () => {
+    const fresh = [
+      '# 当前待办（最近一次 todo_write 快照）',
+      '',
+      '- 会话：session-x',
+      '- 更新：2026-12-06 10:00:00',
+      '',
+      '- [x] 已完成项',
+      '- [ ] 未完成项',
+      '',
+    ].join('\n')
+    const freshOut = t.todoSnapshotForDigest(fresh, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    // "原文注入"必须按行锚定断言：宽松的 /未完成项/ 在"已全部完成…无未完成项"那一行里同样成立，
+    // 错误地降级成一行也照样通过（上一版就是这样漏的）。
+    assert.match(freshOut, /^- \[ \] 未完成项$/mu, 'fresh snapshot with pending items must be injected verbatim')
+    assert.doesNotMatch(freshOut, /已全部完成|已过期/u, 'fresh snapshot with pending items must not be downgraded')
+
+    const allDone = fresh.replace('- [ ] 未完成项', '- [x] 另一个已完成项')
+    const doneOut = t.todoSnapshotForDigest(allDone, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    assert.match(doneOut, /已全部完成/u)
+    assert.ok(doneOut.length < 60, 'fully completed snapshot must collapse to one short line')
+
+    const stale = fresh.replace('2026-12-06', '2026-11-20')
+    const staleOut = t.todoSnapshotForDigest(stale, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    assert.match(staleOut, /已过期/u)
+    assert.match(staleOut, /未完成 1 项/u)
+
+    assert.equal(t.todoSnapshotForDigest('', {}), '')
+  })
+
+  await test('todoMaxAgeDays is wired into the digest (0 expires even a fresh snapshot)', async () => {
+    // 这条守的是"配置 → 函数"的接线：纯函数测过了，但把 buildDigest 里那句
+    // todoSnapshotForDigest(todosBody, { maxAgeDays: config.todoMaxAgeDays }) 写死成 7，
+    // 上一版的断言一条都不会红（接线不能只靠纯函数用例守）。另一半断言（默认 7 天时原文注入）
+    // 顺带守住反方向：别把新鲜的快照也降级了。
+    const todoAgeCwd = join(root, 'todo-age-workspace')
+    const todoAgeDir = await t.ensureRoot({ cwd: todoAgeCwd, dir: '' }, config)
+    // 更新时刻取 2 秒前：对默认的 7 天当然算新鲜，对 maxAgeDays: 0 则确定地 ageDays > 0，
+    // 从而绕开"同一秒内写的快照不降级"那条已知边界（本轮明确不处理它）。
+    const todoAgeAt = new Date(Date.now() - 2000)
+    const todoPad2 = (n) => String(n).padStart(2, '0')
+    const todoAgeStamp = `${todoAgeAt.getFullYear()}-${todoPad2(todoAgeAt.getMonth() + 1)}-${todoPad2(todoAgeAt.getDate())} ${todoPad2(todoAgeAt.getHours())}:${todoPad2(todoAgeAt.getMinutes())}:${todoPad2(todoAgeAt.getSeconds())}`
+    await writeFile(
+      join(todoAgeDir, 'TODOS.md'),
+      `# 当前待办\n\n- 会话：session-old\n- 更新：${todoAgeStamp}\n\n- [ ] 待办条目 TODOAGE_KEY\n`,
+      'utf8',
+    )
+    const todoAgeState = {
+      ...state,
+      cwd: todoAgeCwd,
+      dir: todoAgeDir,
+      sessionId: 'session-todo-age-0001',
+      slug: t.sessionSlug('session-todo-age-0001'),
+    }
+    const digestWithDefaultAge = await t.buildDigest(todoAgeState, config)
+    assert.match(
+      digestWithDefaultAge,
+      /待办条目 TODOAGE_KEY/u,
+      'default todoMaxAgeDays must keep a fresh snapshot verbatim',
+    )
+    const digestWithZeroAge = await t.buildDigest(todoAgeState, { ...config, todoMaxAgeDays: 0 })
+    assert.match(digestWithZeroAge, /待办快照已过期/u, 'todoMaxAgeDays: 0 must expire a snapshot that has an update time')
+    assert.match(digestWithZeroAge, /未完成 1 项/u, 'the expired line must still report the pending count')
+    assert.doesNotMatch(digestWithZeroAge, /待办条目 TODOAGE_KEY/u, 'an expired snapshot must not be injected verbatim')
   })
 
   await test('digest is capped by maxInjectChars', async () => {

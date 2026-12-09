@@ -154,12 +154,13 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     injectRefresh: turn       # turn=每轮重建（默认）；session=会话开始构建一次（利于前缀缓存）
     archiveDirs: []           # 人工归档目录（如 ["docs/session-log"]）：注入最近归档 + 纳入检索
     archiveRecent: 3          # “最近归档”注入几个文件
+    todoMaxAgeDays: 7          # 待办快照过期天数
     scaffoldDocs: true        # 新工作区自动创建 MEMORY.md / PROGRESS.md 骨架
     captureSubagents: false   # 是否也记录子代理会话
     injectSubagents: false    # 是否也向子代理会话注入记忆
 ```
 
-全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
+全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ### 注入方式：recent 与 relevance
 

@@ -82,6 +82,8 @@ const DEFAULTS = {
   archiveDirs: [],
   /** “最近归档”注入的文件数 */
   archiveRecent: 3,
+  /** 待办快照超过这么多天就不原文注入，只留一行提示 */
+  todoMaxAgeDays: 7,
   /** 工作区不可写时的备用存放目录（留空则用 ~/.dsh/dsh-memory） */
   fallbackDir: '',
 }
@@ -177,6 +179,7 @@ function resolveConfig(raw) {
     relevanceHalfLifeDays: clampInt(c.relevanceHalfLifeDays, DEFAULTS.relevanceHalfLifeDays, 0, 3650),
     injectRefresh: c.injectRefresh === 'session' ? 'session' : 'turn',
     archiveDirs: normalizeArchiveDirs(c.archiveDirs),
+    todoMaxAgeDays: clampInt(c.todoMaxAgeDays, DEFAULTS.todoMaxAgeDays, 0, 365),
     archiveRecent: clampInt(c.archiveRecent, DEFAULTS.archiveRecent, 1, 10),
     fallbackDir: str(c.fallbackDir),
   }
@@ -1158,6 +1161,36 @@ function renderTodoLines(todos) {
     .join('\n')
 }
 
+/**
+ * 待办快照的注入形态：全完成 → 一行；过期 → 一行；否则原文。
+ * 真实工作区里一份 3 天前、10 项全 [x] 的快照会白占 419 字符并误导"手上还有活"。
+ */
+function todoSnapshotForDigest(text, { now = Date.now(), maxAgeDays = 7 } = {}) {
+  const body = docBody(text)
+  if (body === '') return ''
+  const items = body.split(/\r?\n/u).filter((line) => /^- \[[ x~]\] /u.test(line))
+  const pending = items.filter((line) => !line.startsWith('- [x]'))
+  if (items.length > 0 && pending.length === 0) {
+    return `（上一会话的待办已全部完成：${items.length} 项，无未完成项）`
+  }
+  const stamped = /^- 更新：(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/mu.exec(String(text ?? ''))
+  if (stamped !== null) {
+    const at = new Date(
+      Number(stamped[1]),
+      Number(stamped[2]) - 1,
+      Number(stamped[3]),
+      Number(stamped[4]),
+      Number(stamped[5]),
+      Number(stamped[6]),
+    )
+    const ageDays = (now - at.getTime()) / 86400000
+    if (Number.isFinite(ageDays) && ageDays > maxAgeDays) {
+      return `（待办快照已过期：更新于 ${stamped[1]}-${stamped[2]}-${stamped[3]}，未完成 ${pending.length} 项）`
+    }
+  }
+  return body
+}
+
 async function writeTodoSnapshot(state) {
   const todos = state.lastTodos
   if (!Array.isArray(todos) || todos.length === 0) return
@@ -1478,7 +1511,11 @@ async function buildDigest(state, config) {
     // 待办快照：最近一次 todo_write 的状态，比翻历史轮次更快看到“手上还有什么”。
     const todosBody = docBody(await readIfExists(join(dir, TODOS_FILE)))
     if (todosBody !== '') {
-      addBlock('todos', `待办快照（${config.dirName}/TODOS.md）`, todosBody)
+      addBlock(
+        'todos',
+        `待办快照（${config.dirName}/TODOS.md）`,
+        todoSnapshotForDigest(todosBody, { maxAgeDays: config.todoMaxAgeDays }),
+      )
     }
     // 上次会话摘要：会话结束时由插件确定性生成，直接回答“上次停在哪”。
     const recap = await latestRecap(state)
@@ -2472,6 +2509,7 @@ export const __test = {
   finalizeRecap,
   writeTodoSnapshot,
   renderTodoLines,
+  todoSnapshotForDigest,
   updateIndexLine,
   parseIndexEntries,
   indexNeedsRebuild,
