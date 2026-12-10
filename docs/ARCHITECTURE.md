@@ -66,6 +66,17 @@ export function apply(ctx, rawConfig) { ... }
 - **历史额度只有一个真源**：`historyLimit = bodyBudget - 固定段真实占用`。`plan.historyLimit` 已经包含「配额表没吃满」的那部分（= `bodyBudget - ΣsectionLimits`），再叠一次 `docsBudget - fixedText.length` 就是重复计入：`scale === 1` 的大预算下历史段凭空多拿一份额度，把总长顶破（实测 1000–60000 扫描里 13 个越界点，如 47000 → 47025、58400 → 58700）。
 - **硬上限收敛**：渲染后若仍超过 `maxInjectChars`，每轮按「实际超出量 + 末尾省略标记长度」用 `clipTail()` 收缩历史段**正文**（段标题 `## 相关历史记录…` 是导航锚点，永远保留），低于 `MIN_SECTION_CHARS` 就整段清空。每轮都严格变短，所以必然收敛；旧实现只裁一遍还写死 `- excess - 8`，它比随后加回的省略标记还短，裁完再渲染又会长回去。
 
+### 4.2 记忆条目的键：`title` 覆盖而不是堆叠
+
+`MEMORY.md` / `PROGRESS.md` 里一条记忆的形状是 `- <时间> [<kind 标签>] <标题>：<结论>（依据：<…>）`，`title` 就是这条的主键，键的作用域是**单个文件**。写入全在 `upsertNoteEntry()` 里（纯函数，整份文本进、整份文本出）：
+
+- **匹配**：键标记取 `] <标题>：`（带冒号后缀），所以标题互为前缀不会误伤（`部署` 不匹配 `部署流程`）；只认 `- ` 开头的条目行，正文里出现的同样字符串不算。
+- **覆盖**：命中后连同「非空且不以 `- ` 开头」的**续行**一起整块删掉，再把新行追加到末尾——文件顺序因此等于最近确认顺序，`pickEntries()` 的"最新 3 条"尾锚点也就跟得上；时间戳、`kind` 标签、正文与 `reason` 一起刷新。同一句话一字不差地再写一遍返回 `duplicate`，不写盘也不挪位置（避免时间戳空转）。
+- **无标题**：不参与覆盖，退回老语义——按 `[标签] 正文` 签名查重后追加。
+- **并发**：「读 → 补表头 → 覆盖/追加」整段在按路径排队的写锁里，落盘走 `writeFileAtomic()`。覆盖是整份写回，锁外追加会被它静默抹掉，所以这一条不是可选的洁癖。
+
+注入侧不受影响的理由：条目仍是 `- ` 开头的整行，`splitMemoryEntries()` / `pickEntries()` 的解析口径没变，只是同名条目不会再出现两份。
+
 ### 5. `relevance` 打分（纯本地）
 
 - `queryTerms()` 把本轮用户输入切成「中文相邻二字组 + 英文词」，并剔除中英文高频停用词（`是吗`、`怎么`、`如何`、`the`、`how`…）；
@@ -137,6 +148,8 @@ ctx.tools.register({
 | `listArchiveFiles()` | 读取 `archiveDirs` 里按 mtime 最新的 Markdown（注入“最近归档”+ 供 `memory_search`） |
 | `planBudget()` | 把注入预算切成「每段配额 + 历史保底」的纯函数（`DIGEST_SECTIONS` / `MIN_SECTION_CHARS` 是同组常量），自检直接锁数字 |
 | `pickEntries()` / `clipIndexForDigest()` | 条目级挑选（锚点 + 命中条目 + 份额裁剪 + `另有 N 条` 标记）与索引尾部保留；两者都只保证「不超过给定额度」，不再由 `clipDoc` 二次硬裁 |
+| `upsertNoteEntry()` | 记忆条目的**写入语义**纯函数：`title` 是键，同名覆盖（整块替换旧条目 + 移到末尾），无标题则退回「同正文不重复写」；返回 `created` / `updated` / `duplicate` |
+| `noteHygiene()` | 条目卫生统计（`memory_status.notes`）：条目数、带标题 / 无标题数、以及**同一文件里重复出现的标题键**。口径与 `upsertNoteEntry()` 的键一致（标题取到第一个冒号），重复键 = 下次写入只会覆盖到其中一条 |
 | `buildDigest()` | 磁盘 → `<dsh_memory>` 文本（配额表 → 逐段渲染 → 未用额度回流 → 硬上限收敛） |
 | `relevanceHistorySections()` / `recentHistorySections()` | 两种挑选策略 |
 | `memory_note` / `memory_search` / `memory_status` | 三个模型工具 |

@@ -25,7 +25,7 @@ DSH 开新会话时，agent 对上一个会话聊了什么一无所知：为什�
 | 自动建骨架 | 自动，进入新的工作区 / 新会话 | 创建 `.dsh-memory/`，生成带表头的 `MEMORY.md`、`PROGRESS.md`（只补缺失文件，不覆盖内容） |
 | 逐轮记录 | 自动，每轮结束 `turn/end` | 该轮的用户要点、助手结论、调用过的工具、错误、todo 进度写入 `sessions/` |
 | 新会话自动读取 | 自动，会话创建 `agent/created` | 长期记忆 + 任务进度 + 相关历史会话注入 `<dsh_memory>` 上下文 |
-| 主动记录 | 模型调用 `memory_note` | 写进 `MEMORY.md`（事实/决定/偏好）或 `PROGRESS.md`（进度/错误/待办） |
+| 主动记录 | 模型调用 `memory_note` | 写进 `MEMORY.md`（事实/决定/偏好）或 `PROGRESS.md`（进度/错误/待办）；**带 `title` 的条目按标题唯一，同名再写是覆盖而不是堆叠** |
 | 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里按关键字检索，返回 `文件:行号: 内容` |
 | 查看状态 | 模型调用 `memory_status` | 显示记忆目录、会话数、以及新会话将看到的确切注入内容 |
 | 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，同样的字符预算装更相关的内容 |
@@ -175,9 +175,26 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 
 | 工具 | 作用 |
 | --- | --- |
-| `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true` |
+| `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需，写**结论**）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`（**条目的键**，同名再写会覆盖上一条）、`reason`（可选，写**依据**，渲染成 `（依据：…）`）。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true`；返回值里有 `action`（`created` / `updated` / `duplicate`） |
 | `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里按关键字检索（大小写不敏感的子串匹配）。返回命中位置与**含关键词的上下文片段**，多个文件按轮转分配结果，并报告总命中数；`limit` 默认 20、上限 50 |
-| `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理” |
+| `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理”；`notes` 字段给出**条目卫生**：条目总数、带标题 / 无标题条数、以及“同名键重复”的标题（重复的键下次写入只会覆盖其中一条，需要手工合并） |
+
+### 记忆条目的格式与“标题即键”
+
+`memory_note` 写进去的一条长这样：
+
+```markdown
+- 2026-12-11 10:00 [决定] 注入预算：0.3 保底 + 硬上限收敛（依据：真实工作区实测 8047 字符超限）
+```
+
+**`title` 就是这一条的主键**（键的作用域是单个文件：`MEMORY.md` 与 `PROGRESS.md` 各算各的）：
+
+- 同一个 `title` 再写一次 → **覆盖**上一条：正文、`kind` 标签与时间戳一起换成新的，条目**移到文件末尾**（所以文件顺序 = 最近确认顺序，注入时的“最新 3 条”锚点也对得上）。返回值里是 `action: "updated"`。
+- 同一句话一字不差地再写一遍 → 不写盘、也不挪位置，返回 `action: "duplicate"`（不让时间戳空转）。
+- 不带 `title` 的条目**不参与覆盖**，退回老语义：同一份正文出现过就不再写；这类条目只追加、永不更新。
+- 标题互为前缀不会误伤：`部署` 与 `部署流程` 是两条。
+
+所以记录“会变化的事实”时应该给同一个标题、反复重述最新结论（旧的自动消失），而不是每次换个标题把结论堆成日志——那是 `PROGRESS.md` 的用法。手工编辑同样成立：只要行仍是 `- <时间> [<标签>] <标题>：<正文>` 这个形状，下次写同名标题就会原位替换掉它（含你写在下面的续行）。
 
 ## 隐私与安全
 

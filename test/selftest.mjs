@@ -36,6 +36,25 @@ const test = async (label, fn) => {
     console.error(`FAIL ${label}\n${error?.stack ?? error}`)
   }
 }
+/**
+ * 等插件把 state 装好再调用工具：`apply()` 对"装载时就已存在的 root agent"是**异步** install，
+ * 这段窗口里 `stateFor()` 拿不到 state，工具会抛 `requires a live agent session`。
+ *
+ * 预算必须给足：早先各用例各写一套 50×10ms = 500ms 的裸循环，在慢的 runner（windows-latest +
+ * Node 22，冷启动 + 杀毒扫描）上会假红——CI 上真的红过一次 `memory_note truncates oversized
+ * notes and reports a real path`，而同一提交在 ubuntu / windows 的其它 Node 版本上是绿的。
+ */
+const waitForTool = async (fn, { attempts = 200, delayMs = 25 } = {}) => {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fn()
+    } catch (error) {
+      if (i === attempts - 1) throw error
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+  throw new Error('waitForTool never ran the callable')
+}
 
 try {
   const mod = await import(new URL('../index.js', import.meta.url).href)
@@ -690,16 +709,9 @@ try {
       const note = tools.get('memory_note')
       assert.ok(note, 'memory_note must be registered')
       // apply() 里对已存在的 root agent 是异步 install，等它把 state 装好再调用工具
-      let result
-      for (let i = 0; i < 50; i += 1) {
-        try {
-          result = await note.execute({ text: 'X'.repeat(t.NOTE_TEXT_LIMIT + 500), kind: 'fact' }, { agent })
-          break
-        } catch (error) {
-          if (i === 49) throw error
-          await new Promise((resolve) => setTimeout(resolve, 10))
-        }
-      }
+      const result = await waitForTool(() =>
+        note.execute({ text: 'X'.repeat(t.NOTE_TEXT_LIMIT + 500), kind: 'fact' }, { agent }),
+      )
       assert.equal(result.truncated, true)
       assert.equal(result.file, '.dsh-memory/MEMORY.md')
       const content = await readFile(join(noteCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
@@ -729,6 +741,192 @@ try {
     } finally {
       dispose()
     }
+  })
+
+  await test('upsertNoteEntry keys entries by title, replaces them in place of the old one', () => {
+    const header = '# 长期记忆\n\n'
+    const created = t.upsertNoteEntry(header, {
+      line: '- 2026-12-11 10:00 [决定] 注入预算：8000 字符',
+      signature: '[决定] 注入预算：8000 字符',
+      title: '注入预算',
+    })
+    assert.equal(created.action, 'created')
+    // 首行表头与它后面的空行都要留着：只吞掉"最后那个换行终止符"，不是整片尾部空白
+    assert.equal(created.text, `${header}- 2026-12-11 10:00 [决定] 注入预算：8000 字符\n`)
+
+    const withOther = `${header}- 2026-12-11 10:00 [决定] 注入预算：8000 字符\n- 2026-12-11 10:05 [事实] 索引水位：已扫到的最晚日志\n`
+    const updated = t.upsertNoteEntry(withOther, {
+      line: '- 2026-12-11 11:00 [决定] 注入预算：0.3 保底 + 硬上限收敛',
+      signature: '[决定] 注入预算：0.3 保底 + 硬上限收敛',
+      title: '注入预算',
+    })
+    assert.equal(updated.action, 'updated')
+    // 覆盖后条目移到末尾（顺序 = 最近确认顺序），别条一字不动，标题只出现一次
+    assert.equal(
+      updated.text,
+      `${header}- 2026-12-11 10:05 [事实] 索引水位：已扫到的最晚日志\n- 2026-12-11 11:00 [决定] 注入预算：0.3 保底 + 硬上限收敛\n`,
+    )
+    assert.equal((updated.text.match(/注入预算/gu) ?? []).length, 1)
+
+    // 内容一字不差时不写盘：时间戳不该因为"又说了一遍同一句话"而空转
+    const duplicate = t.upsertNoteEntry(withOther, {
+      line: '- 2026-12-11 12:00 [决定] 注入预算：8000 字符',
+      signature: '[决定] 注入预算：8000 字符',
+      title: '注入预算',
+    })
+    assert.equal(duplicate.action, 'duplicate')
+    assert.equal(duplicate.text, withOther)
+
+    // 标题互为前缀不能互相吃掉：`部署` 不该匹配到 `部署流程`
+    const prefixed = `${header}- 2026-12-11 10:00 [事实] 部署流程：三步\n`
+    const other = t.upsertNoteEntry(prefixed, {
+      line: '- 2026-12-11 11:00 [事实] 部署：单步',
+      signature: '[事实] 部署：单步',
+      title: '部署',
+    })
+    assert.equal(other.action, 'created')
+    assert.match(other.text, /部署流程：三步/u)
+
+    // 手工把条目写成多行时，覆盖要把续行一起换掉，不能留下孤儿半条
+    const multi = `${header}- 2026-12-11 10:00 [事实] 部署：旧结论\n  依据：旧证据\n- 2026-12-11 10:05 [事实] 其它：留着\n`
+    const rewritten = t.upsertNoteEntry(multi, {
+      line: '- 2026-12-11 11:00 [事实] 部署：新结论',
+      signature: '[事实] 部署：新结论',
+      title: '部署',
+    })
+    assert.equal(rewritten.action, 'updated')
+    assert.doesNotMatch(rewritten.text, /旧证据/u)
+    assert.doesNotMatch(rewritten.text, /旧结论/u)
+    assert.match(rewritten.text, /其它：留着/u)
+
+    // 无标题的 note 不参与 upsert，但仍按正文查重（老语义）
+    const untitled = t.upsertNoteEntry(header, {
+      line: '- 2026-12-11 10:00 [事实] 无标题条目',
+      signature: '[事实] 无标题条目',
+      title: '',
+    })
+    assert.equal(untitled.action, 'created')
+    const untitledAgain = t.upsertNoteEntry(untitled.text, {
+      line: '- 2026-12-11 10:30 [事实] 无标题条目',
+      signature: '[事实] 无标题条目',
+      title: '',
+    })
+    assert.equal(untitledAgain.action, 'duplicate')
+  })
+
+  await test('memory_note upserts by title inside one file and carries 依据', async () => {
+    const tools = new Map()
+    const upsertCwd = join(root, 'note-upsert-workspace')
+    const agent = {
+      id: 'agent-upsert-0001',
+      session: {
+        id: 'session-upsert-0001',
+        header: { cwd: upsertCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    const note = tools.get('memory_note')
+    assert.ok(note, 'memory_note must be registered')
+    // apply() 里对已存在的 root agent 是异步 install，等 state 装好再调用工具
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
+    try {
+      const created = await call({ title: '注入预算', text: '先给历史段留 30% 保底', kind: 'decision' })
+      assert.equal(created.action, 'created')
+      assert.equal(created.updated, false)
+
+      const updated = await call({
+        title: '注入预算',
+        text: '改成 0.3 保底 + 硬上限收敛',
+        kind: 'decision',
+        reason: '真实工作区实测 8047 超限',
+      })
+      assert.equal(updated.action, 'updated')
+      assert.equal(updated.updated, true)
+      const memory = await readFile(join(upsertCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+      assert.equal((memory.match(/注入预算/gu) ?? []).length, 1, 'same title must stay a single entry')
+      assert.match(memory, /硬上限收敛/u)
+      assert.doesNotMatch(memory, /先给历史段留/u, 'the superseded text must be gone')
+      assert.match(memory, /（依据：真实工作区实测 8047 超限）/u)
+
+      // 标题键是"每个文件"的：MEMORY 里那条不会被 PROGRESS 的同名 note 覆盖
+      const progress = await call({ title: '注入预算', text: 'planBudget 已实现', kind: 'progress' })
+      assert.equal(progress.action, 'created')
+      assert.equal(progress.file, '.dsh-memory/PROGRESS.md')
+      const memoryAfter = await readFile(join(upsertCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+      assert.match(memoryAfter, /硬上限收敛/u)
+
+      // 不带 title：不参与 upsert，同正文仍然跳过（老语义不变）
+      const untitled = await call({ text: '无标题的一条', kind: 'fact' })
+      assert.equal(untitled.action, 'created')
+      const again = await call({ text: '无标题的一条', kind: 'fact' })
+      assert.equal(again.action, 'duplicate')
+      assert.equal(again.duplicate, true)
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('noteHygiene counts titled, untitled and duplicated keys per file', () => {
+    const memory = [
+      '# 长期记忆',
+      '',
+      '- 2026-12-11 10:00:00 [决定] 注入预算：0.3 保底',
+      '- 2026-12-11 10:05:00 [事实] 索引水位：已扫到的最晚日志',
+      // 历史遗留：同名标题出现两次（改造前就是这样堆起来的）——写这个键只会覆盖到一条
+      '- 2026-12-10 09:00:00 [事实] 部署流程：旧的三步',
+      '- 2026-12-11 09:00:00 [事实] 部署流程：新的两步',
+      // 无标题：只追加、永远不被覆盖
+      '- 2026-12-09 08:00:00 [事实] 这条没有标题',
+      '',
+    ].join('\n')
+    const progress = [
+      '# 任务进度',
+      '',
+      // 同名标题落在另一个文件里不算重复：键的作用域是单个文件
+      '- 2026-12-11 11:00:00 [进度] 注入预算：planBudget 已实现',
+      '',
+    ].join('\n')
+    const hygiene = t.noteHygiene(memory, progress)
+    assert.equal(hygiene.entries, 6)
+    assert.equal(hygiene.titled, 5)
+    assert.equal(hygiene.untitled, 1)
+    assert.equal(hygiene.duplicateTitleCount, 1, 'only the title repeated inside one file counts')
+    assert.deepEqual(hygiene.duplicateTitles, ['MEMORY.md：部署流程（2 条）'])
+
+    // 干净的工作区：没有重复键
+    const clean = t.noteHygiene('- 2026-12-11 10:00:00 [事实] 唯一：一条\n', '')
+    assert.equal(clean.entries, 1)
+    assert.equal(clean.duplicateTitleCount, 0)
+    assert.deepEqual(clean.duplicateTitles, [])
+    // 空文件不炸
+    assert.deepEqual(t.noteHygiene('', ''), {
+      entries: 0,
+      titled: 0,
+      untitled: 0,
+      duplicateTitleCount: 0,
+      duplicateTitles: [],
+    })
   })
 
   await test('search snippets always contain the matched keyword', async () => {
