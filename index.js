@@ -623,8 +623,14 @@ async function readIfExists(path) {
  *
  * 常量名字取中性的是因为 `utimes`（写索引水位，见 stampIndexWatermark）碰到的
  * 也是同一组瞬时错误码，两处共用同一个重试预算。
+ *
+ * 预算取 25 次、退避封顶 40ms：`RENAME` 要等的是"读句柄关掉"那一下，窗口由
+ * 读者决定而不是由我们决定。真实工作区里 `buildDigest` / `memory_search` 会在
+ * 一次 recap 重写期间连续读同一份文件，CI 上曾出现 10 次预算被整段吃光、
+ * 最后把一次正常的 recap 重写降级成 EPERM；总等待上限约 0.6s，仍远短于一次
+ * 工具调用的可接受延迟。
  */
-const TRANSIENT_RETRY_ATTEMPTS = 10
+const TRANSIENT_RETRY_ATTEMPTS = 25
 async function writeFileAtomic(path, text) {
   const temp = `${path}.tmp-${process.pid}-${Date.now()}`
   try {
@@ -642,7 +648,7 @@ async function writeFileAtomic(path, text) {
         const code = error?.code
         const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
         if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) throw error
-        await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+        await new Promise((resolve) => setTimeout(resolve, Math.min(40, 2 + attempt * 2)))
       }
     }
   } catch (error) {
@@ -970,6 +976,8 @@ function sessionStartOf(text) {
  * 容差只有 0.01 ms，比任何真实竞态窗口（一次重建是百毫秒级）小几个数量级。
  */
 const INDEX_WATERMARK_SLACK_MS = 0.01
+/** 水位允许超前墙钟多少毫秒（覆盖平台时间戳量化误差，见 stampIndexWatermark 的注释） */
+const INDEX_WATERMARK_SKEW_ALLOWANCE_MS = 50
 
 /**
  * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
@@ -982,9 +990,15 @@ const INDEX_WATERMARK_SLACK_MS = 0.01
  * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
  * 水位**不能落到未来**：日志 mtime 会因时钟回拨、快照恢复、共享盘时钟偏差而超前于墙钟，
  * 若把它原样写成水位，之后所有正常时钟写入的日志都会被压在下面 → 永久漏索引。
- * 所以这里统一 clamp 到 `Date.now() + 1`：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
- * `+1` 正好抵消 `Date.now()` 的向下截断（同一毫秒内写下的日志 mtime 会比它大不到 1 ms），
- * 上界因此仍是"同一毫秒内"，不会放大成可观测的漏索引窗口。
+ * 所以这里统一 clamp 到一个远小于"漏索引可观察"量级的容差：宁可多扫几次，不可漏行。
+ *
+ * 容差为什么是 50ms 而不是 1ms：Windows 的文件时间戳量化在系统时钟 tick 上（实测
+ * 写盘后立刻 stat，mtime 最多比 `Date.now()` **超前 1.1ms**，与墙钟的偏差实测可到
+ * ±15ms；200 次写里有 15% 超前 "before + 1ms"）。1ms 的容差因此会把"刚刚才扫过的
+ * 那份日志"当成比水位新，判据恒为真 —— CI 上表现为 `indexNeedsRebuild` 偶发为 true
+ * 的假红，生产上表现为每次装载都白扫一遍索引。50ms 覆盖了平台量化误差，同时把
+ * "水位落在未来"造成的最大抑制窗口压到 50ms：这段时间里落盘的日志只是**暂时**看不
+ * 到（追加路径本来就带 force 兜底），远优于"永久漏行"。
  * 刻意不引入任何时钟全局（`performance` 之类）：那是裸全局，一旦运行时没有或异常，
  * 错误会穿透 reconcile、被 ensureRoot 的 catch 误判成"目录不可写"而把整个工作区的记忆
  * 悄悄搬到 fallback 目录（P2 级降级）。
@@ -993,7 +1007,7 @@ const INDEX_WATERMARK_SLACK_MS = 0.01
  */
 async function stampIndexWatermark(path, mtimeMs) {
   if (!(mtimeMs > 0)) return
-  const seconds = Math.min(mtimeMs, Date.now() + 1) / 1000
+  const seconds = Math.min(mtimeMs, Date.now() + INDEX_WATERMARK_SKEW_ALLOWANCE_MS) / 1000
   for (let attempt = 0; ; attempt += 1) {
     try {
       await utimes(path, seconds, seconds)
@@ -1005,7 +1019,7 @@ async function stampIndexWatermark(path, mtimeMs) {
         warn(`索引水位更新失败（下次装载会重扫一次）：${error instanceof Error ? error.message : error}`)
         return
       }
-      await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+      await new Promise((resolve) => setTimeout(resolve, Math.min(40, 2 + attempt * 2)))
     }
   }
 }

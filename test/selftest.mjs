@@ -1452,6 +1452,11 @@ try {
         } catch (error) {
           sizes.push(`STAT-ERROR:${error?.code}`)
         }
+        // 每轮让出 1ms：不节流的 stat 循环会在 Windows 上持续占用目标文件的句柄，
+        // 把 rename 的重试预算整段吃光（CI 上实测 windows-latest+node22 会因此 EPERM 假红）。
+        // 真实读者（latestRecap / buildDigest / memory_search）本来也不是空转，
+        // 1ms 一次在整个写窗口里仍有上百次采样，抓到"半份"尺寸的能力不受影响。
+        await new Promise((resolve) => setTimeout(resolve, 1))
       }
     })()
     const contentReader = (async () => {
@@ -2759,7 +2764,7 @@ try {
     )
 
     // ── 形状 ③：appendTurn 自己刚写过日志 → 调用点必须传 force ──
-    // 水位会被 stampIndexWatermark clamp 到 `Date.now() + 1`，所以同一毫秒写下的日志
+    // 水位会被 stampIndexWatermark clamp 到 `Date.now() + INDEX_WATERMARK_SKEW_ALLOWANCE_MS`，所以同一毫秒写下的日志
     // 天然落在水位**之下**；这里把索引 mtime 推到墙钟之后复刻这个形状，
     // 于是 appendTurn 内部那次 reconcile 的判据必为假，能进索引就只能靠调用点的 force。
     const ahead = new Date(Date.now() + 60_000)
@@ -3308,8 +3313,8 @@ try {
     assert.match(await readFile(indexPath, 'utf8'), /未来时钟的会话/u, 'the future log itself must be indexed')
     const watermark = (await stat(indexPath)).mtimeMs
     assert.ok(
-      watermark <= Date.now() + 1,
-      `the watermark must never be pushed past the wall clock: ${watermark} vs ${Date.now()}`,
+      watermark <= Date.now() + 50,
+      `the watermark must never be pushed past the wall clock (+50ms 时间戳量化容差): ${watermark} vs ${Date.now()}`,
     )
     assert.equal(
       await t.indexNeedsRebuild(dir),
@@ -3320,9 +3325,9 @@ try {
     // 之后正常时钟写入的新会话必须仍能进索引（水位跑到未来时这条会被永久压制）。
     const cPath = join(sessionsDir, '2026-11-28_norm0002.md')
     await writeFile(cPath, log('session-t3f-c', '2026-11-28 02:00:00', '正常时钟的第二个会话'), 'utf8')
-    // 显式让它的 mtime 落在水位之后（真实场景里是几十秒之后）；
-    // 只用 setTimeout 而不动 utimes 会撞上"同一毫秒"的边界。
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    // 显式让它的 mtime 落在水位之后（真实场景里是几十秒之后）；等待时长必须大于
+    // `INDEX_WATERMARK_SKEW_ALLOWANCE_MS`（50ms），否则会落进"水位允许超前墙钟"的窗口里。
+    await new Promise((resolve) => setTimeout(resolve, 80))
     await utimes(cPath, new Date(), new Date())
     await t.reconcileSessionIndex(dir)
     assert.match(
