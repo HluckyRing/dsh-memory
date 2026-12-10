@@ -36,6 +36,25 @@ const test = async (label, fn) => {
     console.error(`FAIL ${label}\n${error?.stack ?? error}`)
   }
 }
+/**
+ * 等插件把 state 装好再调用工具：`apply()` 对"装载时就已存在的 root agent"是**异步** install，
+ * 这段窗口里 `stateFor()` 拿不到 state，工具会抛 `requires a live agent session`。
+ *
+ * 预算必须给足：早先各用例各写一套 50×10ms = 500ms 的裸循环，在慢的 runner（windows-latest +
+ * Node 22，冷启动 + 杀毒扫描）上会假红——CI 上真的红过一次 `memory_note truncates oversized
+ * notes and reports a real path`，而同一提交在 ubuntu / windows 的其它 Node 版本上是绿的。
+ */
+const waitForTool = async (fn, { attempts = 200, delayMs = 25 } = {}) => {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      return await fn()
+    } catch (error) {
+      if (i === attempts - 1) throw error
+      await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+  throw new Error('waitForTool never ran the callable')
+}
 
 try {
   const mod = await import(new URL('../index.js', import.meta.url).href)
@@ -690,16 +709,9 @@ try {
       const note = tools.get('memory_note')
       assert.ok(note, 'memory_note must be registered')
       // apply() 里对已存在的 root agent 是异步 install，等它把 state 装好再调用工具
-      let result
-      for (let i = 0; i < 50; i += 1) {
-        try {
-          result = await note.execute({ text: 'X'.repeat(t.NOTE_TEXT_LIMIT + 500), kind: 'fact' }, { agent })
-          break
-        } catch (error) {
-          if (i === 49) throw error
-          await new Promise((resolve) => setTimeout(resolve, 10))
-        }
-      }
+      const result = await waitForTool(() =>
+        note.execute({ text: 'X'.repeat(t.NOTE_TEXT_LIMIT + 500), kind: 'fact' }, { agent }),
+      )
       assert.equal(result.truncated, true)
       assert.equal(result.file, '.dsh-memory/MEMORY.md')
       const content = await readFile(join(noteCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
@@ -837,17 +849,7 @@ try {
     const note = tools.get('memory_note')
     assert.ok(note, 'memory_note must be registered')
     // apply() 里对已存在的 root agent 是异步 install，等 state 装好再调用工具
-    const call = async (args) => {
-      for (let i = 0; i < 50; i += 1) {
-        try {
-          return await note.execute(args, { agent })
-        } catch (error) {
-          if (i === 49) throw error
-          await new Promise((resolve) => setTimeout(resolve, 10))
-        }
-      }
-      throw new Error('memory_note never became ready')
-    }
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
     try {
       const created = await call({ title: '注入预算', text: '先给历史段留 30% 保底', kind: 'decision' })
       assert.equal(created.action, 'created')
