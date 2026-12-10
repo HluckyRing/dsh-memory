@@ -486,7 +486,123 @@ try {
     assert.match(digest, /最新进度XYZ/u)
     // 开头（早期约定/事实）也要保留
     assert.match(digest, /早期事实条目 1 /u)
-    assert.match(digest, /中间内容已省略/u)
+    // 两段都必须真的走条目级挑选：只认"另有 N 条"（旧 clipDoc 的"中间内容已省略"不算数），
+    // 且 MEMORY 段与 PROGRESS 段**各自**要有一条——否则只回退其中一段也能蒙混过关。
+    const [memorySection, progressSection] = digest.split('## 任务进度')
+    assert.ok(progressSection !== undefined, 'digest must contain the PROGRESS section')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'MEMORY section must be entry-picked, not head/tail clipped')
+    assert.match(progressSection, /另有 \d+ 条记忆未注入/u, 'PROGRESS section must be entry-picked, not head/tail clipped')
+  })
+
+  await test('pickEntries chooses relevant entries instead of clipping head and tail', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)
+    const body = entries.join('\n')
+
+    const picked = t.pickEntries(body, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.ok(picked.text.length <= 3000 + 120, `picked ${picked.text.length}`)
+    assert.match(picked.text, /第 1 条/u, 'head anchor must survive')
+    assert.match(picked.text, /第 21 条/u, 'tail anchor must survive')
+    assert.match(picked.text, /另有 \d+ 条记忆未注入/u, 'omitted entries must be announced')
+
+    // 命中条目的那条必须被带进来
+    const hitBody = `${entries.slice(0, 10).join('\n')}\n- 2026-11-02 [决定] 跨文件取样是关键决策 ${'内'.repeat(200)}\n${entries.slice(10).join('\n')}`
+    const hit = t.pickEntries(hitBody, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.match(hit.text, /跨文件取样是关键决策/u)
+
+    // 短文件原样返回，不插标记
+    const short = t.pickEntries('- 只有一条\n', '任何查询', { charLimit: 3000 })
+    assert.equal(short.text, '- 只有一条\n')
+    assert.equal(short.omitted, 0)
+  })
+
+  await test('pickEntries reports the total omitted count, not just the trailing run', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)
+    const body = entries.join('\n')
+    const markerNumbers = (text) => [...text.matchAll(/另有 (\d+) 条记忆未注入/gu)].map((m) => Number(m[1]))
+
+    // 只保 2 头 + 3 尾：保留 5 条，未注入必须是 16（不是"最后一段连续跳过"的 0）
+    const picked = t.pickEntries(body, '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+    assert.equal(picked.omitted, entries.length - 5, 'omitted must be the total, not the trailing run')
+    assert.equal(
+      markerNumbers(picked.text).reduce((sum, n) => sum + n, 0),
+      picked.omitted,
+      'the announced numbers must add up to omitted',
+    )
+
+    // 交错场景：头部锚点 + 中间命中 + 尾部锚点都保留，被跳过的条目拆成两段 → 两个标记
+    const hitEntries = [...entries]
+    hitEntries[10] = `- 2026-11-02 [决定] 跨文件取样是关键决策 ${'内'.repeat(200)}`
+    const hit = t.pickEntries(hitEntries.join('\n'), '跨文件取样', { charLimit: 3000, keepHead: 2, keepTail: 2, scoreLimit: 3 })
+    assert.match(hit.text, /第 1 条/u, 'head anchor must survive')
+    assert.match(hit.text, /跨文件取样是关键决策/u, 'the scored entry must survive')
+    assert.match(hit.text, /第 21 条/u, 'tail anchor must survive')
+    const segments = markerNumbers(hit.text)
+    assert.equal(segments.length, 2, `the skipped entries must be split into two runs, got ${segments.length}`)
+    assert.equal(hit.omitted, hitEntries.length - 5, 'omitted must count every dropped entry across all runs')
+    assert.equal(
+      segments.reduce((sum, n) => sum + n, 0),
+      hit.omitted,
+      'interleaved: announced numbers must add up to omitted',
+    )
+  })
+
+  await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
+    const entries = [
+      `- 条目1 ${'内'.repeat(95)}`,
+      `- 条目2 aaa ${'内'.repeat(91)}`,
+      `- 条目3 ${'内'.repeat(95)}`,
+      `- 条目4 bbb ccc ${'内'.repeat(87)}`,
+      `- 条目5 ${'内'.repeat(95)}`,
+    ]
+    // 五条各 ~100 字符、预算只有 250：锚点（头 1 / 尾 1）必须留下，命中条目按分数从低到高被剔
+    const tight = t.pickEntries(entries.join('\n'), 'aaa bbb ccc', {
+      charLimit: 250,
+      keepHead: 1,
+      keepTail: 1,
+      scoreLimit: 3,
+    })
+    assert.match(tight.text, /条目1/u, 'head anchor must survive an over-budget pick')
+    assert.match(tight.text, /条目5/u, 'tail anchor must survive an over-budget pick')
+    assert.doesNotMatch(tight.text, /条目2/u, 'the lowest-scoring hit must be trimmed first')
+    assert.doesNotMatch(tight.text, /条目3/u, 'an unscored entry must not be pulled in')
+    assert.doesNotMatch(tight.text, /条目4/u, 'a scored hit must still be trimmed when the budget is gone')
+    assert.match(tight.text, /另有 3 条记忆未注入/u, 'the trimmed hits must be announced')
+    assert.equal(tight.omitted, 3)
+
+    // 预算稍宽（310）：只剔掉分数最低的那条命中，分数更高的命中留下 —— 锁定剔除顺序
+    const wider = t.pickEntries(entries.join('\n'), 'aaa bbb ccc', {
+      charLimit: 310,
+      keepHead: 1,
+      keepTail: 1,
+      scoreLimit: 3,
+    })
+    assert.match(wider.text, /条目1/u)
+    assert.match(wider.text, /条目5/u)
+    assert.doesNotMatch(wider.text, /条目2/u, 'the 1-hit entry must be dropped before the 2-hit entry')
+    assert.match(wider.text, /条目4/u, 'the higher-scoring hit must survive when a bit more budget is available')
+    assert.equal(wider.omitted, 2)
+    assert.equal(
+      [...wider.text.matchAll(/另有 (\d+) 条记忆未注入/gu)].reduce((sum, m) => sum + Number(m[1]), 0),
+      wider.omitted,
+    )
+  })
+
+  await test('stripScaffoldHeader keeps markdown sections but drops the H1 and quote block', () => {
+    const text = '# 长期记忆\n\n> 由 dsh-memory 维护\n> 工作区：D:\\x\n\n## 现状\n\n- 现状条目\n'
+    const stripped = t.stripScaffoldHeader(text)
+    assert.doesNotMatch(stripped, /# 长期记忆/u)
+    assert.doesNotMatch(stripped, /由 dsh-memory 维护/u)
+    assert.match(stripped, /## 现状/u, 'section headings must survive')
+    assert.match(stripped, /现状条目/u)
+
+    // 前导空行 + CRLF：H1 判定必须按"首个非空行"，否则带前导空行的真实文件会把 H1 原样注入
+    const crlf = '\r\n\r\n# 长期记忆\r\n\r\n> 由 dsh-memory 维护\r\n\r\n## 现状\r\n\r\n- 现状条目\r\n'
+    const strippedCrlf = t.stripScaffoldHeader(crlf)
+    assert.doesNotMatch(strippedCrlf, /# 长期记忆/u, 'a leading blank line must not save the H1')
+    assert.doesNotMatch(strippedCrlf, /由 dsh-memory 维护/u)
+    assert.equal(strippedCrlf, '## 现状\n- 现状条目')
   })
 
   await test('long turn blocks keep both the request head and the conclusion tail', async () => {
@@ -610,6 +726,144 @@ try {
       assert.equal(report.dir, join(noteCwd, '.dsh-memory'))
       assert.ok(report.digestChars > 0)
       assert.match(report.digest, /短 note/u)
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('search snippets always contain the matched keyword', async () => {
+    const cwd = join(root, 'snippet-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const late = `- 2026-11-01 [事实] ${'填'.repeat(700)}关键词在很后面TAILKEY${'补'.repeat(100)}`
+    // 判定命中用原始行、定位却用折叠串时，含连续空白的 query 会"判定命中却定位不到"，
+    // 兜底吐出的行首片段里根本没有关键词 —— 所以这条也端到端锁一次（关键词同样放在 300 之后）。
+    const spaced = `- 2026-11-01 [事实] ${'填'.repeat(400)}这里有两个空格foo  bar在中间${'补'.repeat(100)}`
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${late}\n${spaced}\n`, 'utf8')
+    const tools = new Map()
+    const agent = {
+      id: 'agent-snippet-0001',
+      session: { id: 'session-snippet-0001', header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      // apply() 里对已存在的 root agent 是异步 install（pending 期间 stateFor 拿不到 state），
+      // 所以等它把 state 装好再调用工具——与 memory_note 那条用例同一个写法。
+      let result
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          result = await tools.get('memory_search').execute({ query: 'TAILKEY' }, { agent })
+          break
+        } catch (error) {
+          if (i === 49) throw error
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      assert.equal(result.matches.length, 1)
+      assert.match(result.matches[0].text, /TAILKEY/u, 'snippet must contain the keyword')
+      assert.match(result.matches[0].text, /^…/u, 'snippet must show it is an excerpt')
+      assert.equal(result.totalMatches, 1)
+      assert.ok(result.files.some((item) => item.file.endsWith('MEMORY.md') && item.hits === 1))
+      // query 含连续空白：判定（原始行）与定位（折叠串）必须同一口径，否则返回的片段不含关键词
+      const spacedResult = await tools.get('memory_search').execute({ query: 'foo  bar' }, { agent })
+      assert.equal(spacedResult.matches.length, 1)
+      assert.match(spacedResult.matches[0].text, /foo bar/u, 'snippet must contain the collapsed keyword')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('snippetAround locates on the collapsed string and marks only real truncation', () => {
+    // 判定串与定位串必须是同一套归一化：query 含连续空白时，旧的"原始行判定 + 折叠串定位"
+    // 会在定位处失败并走进兜底，兜底返回的行首片段里没有关键词——第一个断言就是这条守卫。
+    const spaced = t.snippetAround(`${'铺'.repeat(400)}foo  bar${'尾'.repeat(100)}`, 'foo  bar')
+    assert.match(spaced, /foo bar/u, 'collapsed needle must still be locatable')
+    assert.match(spaced, /^…/u)
+    // 大小写混排：定位在 toLowerCase 之后做，query 的大小写不该影响结果
+    const mixed = t.snippetAround(`${'前'.repeat(120)}KEYword${'后'.repeat(50)}`, 'KEYword')
+    assert.match(mixed, /KEYword/u)
+    // 行尾命中：尾部就是行尾，不该补尾省略号
+    const tail = t.snippetAround(`${'前'.repeat(400)}尾关键词`, '尾关键词')
+    assert.match(tail, /^…/u)
+    assert.match(tail, /尾关键词$/u)
+    // 短行整行返回，两侧都不加省略号
+    assert.equal(t.snippetAround('- 短行 key 命中', 'key'), '- 短行 key 命中')
+  })
+
+  await test('search rotates across files instead of dumping one file', async () => {
+    const cwd = join(root, 'rotate-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    // 夹具必须让"排在最前、命中最多"的那个文件先有 9 条命中：旧实现（边收边截断）
+    // 会用这一个文件把 9 条全塞进结果、只再补 1 条别的文件，于是"十个不同文件"才会真的变红。
+    // 只造「30 个文件各 1 条命中」是不够的——那种形状下旧实现同样返回 10 个不同文件，
+    // 这条用例就只是把 totalMatches 测了一遍，轮转本身没有守卫。
+    const greedy = Array.from({ length: 9 }, (_, i) => `- 2026-11-01 [事实] ROTATEKEY 密集命中第 ${i + 1} 条`)
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    const sessionsDir = join(dir, 'sessions')
+    for (let i = 1; i <= 21; i += 1) {
+      await writeFile(
+        join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`),
+        `# 会话记录\n\n- 会话：session-rot-${i}\n\n## 第 1 轮 · 2026-11-01 10:00:00\n- 用户：ROTATEKEY 出现在第 ${i} 个会话\n`,
+        'utf8',
+      )
+    }
+    const tools = new Map()
+    const agent = {
+      id: 'agent-rotate-0001',
+      session: { id: 'session-rotate-0001', header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({}))
+    try {
+      // 同上：等 root agent 的异步 install 把 state 装好。
+      let result
+      for (let i = 0; i < 50; i += 1) {
+        try {
+          result = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 10 }, { agent })
+          break
+        } catch (error) {
+          if (i === 49) throw error
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      assert.equal(result.matches.length, 10)
+      assert.equal(new Set(result.matches.map((match) => match.file)).size, 10, 'each round must come from a different file')
+      // 轮转的直接证据：命中最多的那个文件只能贡献一条，否则就是"第一个文件吃满 limit"。
+      assert.equal(
+        result.matches.filter((match) => match.file.endsWith('MEMORY.md')).length,
+        1,
+        'the greedy file must contribute exactly one match',
+      )
+      assert.equal(result.totalMatches, 30)
+      assert.equal(result.truncated, true)
+      // totalMatches 是全部文件的命中总数，必须与逐文件计数自洽
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+      // limit 为 1：只给一条，并如实报告"还有没返回的"
+      const single = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 1 }, { agent })
+      assert.equal(single.matches.length, 1)
+      assert.equal(single.truncated, true)
+      // 命中数恰好等于 limit：没有"还有没返回的"，truncated 必须是 false
+      const exact = await tools.get('memory_search').execute({ query: 'ROTATEKEY', limit: 30 }, { agent })
+      assert.equal(exact.matches.length, 30)
+      assert.equal(exact.truncated, false)
     } finally {
       dispose()
     }
@@ -1198,6 +1452,11 @@ try {
         } catch (error) {
           sizes.push(`STAT-ERROR:${error?.code}`)
         }
+        // 每轮让出 1ms：不节流的 stat 循环会在 Windows 上持续占用目标文件的句柄，
+        // 把 rename 的重试预算整段吃光（CI 上实测 windows-latest+node22 会因此 EPERM 假红）。
+        // 真实读者（latestRecap / buildDigest / memory_search）本来也不是空转，
+        // 1ms 一次在整个写窗口里仍有上百次采样，抓到"半份"尺寸的能力不受影响。
+        await new Promise((resolve) => setTimeout(resolve, 1))
       }
     })()
     const contentReader = (async () => {
@@ -2505,7 +2764,7 @@ try {
     )
 
     // ── 形状 ③：appendTurn 自己刚写过日志 → 调用点必须传 force ──
-    // 水位会被 stampIndexWatermark clamp 到 `Date.now() + 1`，所以同一毫秒写下的日志
+    // 水位会被 stampIndexWatermark clamp 到 `Date.now() + INDEX_WATERMARK_SKEW_ALLOWANCE_MS`，所以同一毫秒写下的日志
     // 天然落在水位**之下**；这里把索引 mtime 推到墙钟之后复刻这个形状，
     // 于是 appendTurn 内部那次 reconcile 的判据必为假，能进索引就只能靠调用点的 force。
     const ahead = new Date(Date.now() + 60_000)
@@ -3054,8 +3313,8 @@ try {
     assert.match(await readFile(indexPath, 'utf8'), /未来时钟的会话/u, 'the future log itself must be indexed')
     const watermark = (await stat(indexPath)).mtimeMs
     assert.ok(
-      watermark <= Date.now() + 1,
-      `the watermark must never be pushed past the wall clock: ${watermark} vs ${Date.now()}`,
+      watermark <= Date.now() + 50,
+      `the watermark must never be pushed past the wall clock (+50ms 时间戳量化容差): ${watermark} vs ${Date.now()}`,
     )
     assert.equal(
       await t.indexNeedsRebuild(dir),
@@ -3066,9 +3325,9 @@ try {
     // 之后正常时钟写入的新会话必须仍能进索引（水位跑到未来时这条会被永久压制）。
     const cPath = join(sessionsDir, '2026-11-28_norm0002.md')
     await writeFile(cPath, log('session-t3f-c', '2026-11-28 02:00:00', '正常时钟的第二个会话'), 'utf8')
-    // 显式让它的 mtime 落在水位之后（真实场景里是几十秒之后）；
-    // 只用 setTimeout 而不动 utimes 会撞上"同一毫秒"的边界。
-    await new Promise((resolve) => setTimeout(resolve, 5))
+    // 显式让它的 mtime 落在水位之后（真实场景里是几十秒之后）；等待时长必须大于
+    // `INDEX_WATERMARK_SKEW_ALLOWANCE_MS`（50ms），否则会落进"水位允许超前墙钟"的窗口里。
+    await new Promise((resolve) => setTimeout(resolve, 80))
     await utimes(cPath, new Date(), new Date())
     await t.reconcileSessionIndex(dir)
     assert.match(
@@ -3334,6 +3593,45 @@ try {
       origin: 'unknown',
       delegationDepth: 0,
     })
+  })
+
+  await test('planBudget reserves a floor for relevant history', () => {
+    // 配额表之和 10000（2000+3000+1600+900+700+1200+600）> 预算，等比缩放
+    const wide = t.planBudget(8000, 0.3)
+    assert.deepEqual(
+      wide.sections.map((section) => section.limit),
+      [1120, 1680, 896, 504, 392, 672, 336],
+    )
+    assert.equal(wide.historyLimit, 2400)
+    assert.equal(wide.docsBudget, 5600)
+
+    // 12000 预算
+    const bigger = t.planBudget(12000, 0.3)
+    assert.deepEqual(
+      bigger.sections.map((section) => section.limit),
+      [1680, 2520, 1344, 756, 588, 1008, 504],
+    )
+    assert.equal(bigger.historyLimit, 3600)
+
+    // 极小预算：等比缩到 1000，历史仍拿到 30%
+    const tiny = t.planBudget(1000, 0.3)
+    assert.deepEqual(
+      tiny.sections.map((section) => section.limit),
+      [140, 210, 112, 63, 49, 84, 42],
+    )
+    assert.equal(tiny.historyLimit, 300)
+
+    // ratio=0 锁住旧语义：历史为 0
+    const legacy = t.planBudget(8000, 0)
+    assert.equal(legacy.historyLimit, 0)
+    assert.deepEqual(
+      legacy.sections.map((section) => section.limit),
+      [1600, 2400, 1280, 720, 560, 960, 480],
+    )
+
+    // 非法输入不抛错
+    assert.equal(t.planBudget(Number.NaN, 0.3).historyLimit, 0)
+    assert.equal(t.planBudget(8000, 9).historyLimit, 6400)
   })
 
   await test('injectRefresh defaults to turn and accepts session', () => {
@@ -3726,10 +4024,446 @@ try {
     assert.match(architectureDoc, /用户写的引用块/u, 'ARCHITECTURE must state that user quote blocks are left alone')
   })
 
+  await test('mature workspace still injects relevant history', async () => {
+    const cwd = join(root, 'mature-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    let rootMemory = '# MEMORY.md\n\n> 注入上限 2000 字符\n\n## 开工\n\n- 开工条目\n\n## 现状\n\n'
+    rootMemory += `- 现状条目${'甲'.repeat(40)}\n\n## 待办\n\n- 待办条目\n\n## 详细历史\n\n`
+    for (let i = 1; i <= 60; i += 1) rootMemory += `- 归档链接 ${i} ${'乙'.repeat(30)}\n`
+    await writeFile(join(cwd, 'MEMORY.md'), rootMemory, 'utf8')
+
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `- 2026-11-01 [事实] 第 ${i} 条事实 ${'丙'.repeat(180)}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `- 2026-11-02 [进度] 第 ${i} 条进度 ${'丁'.repeat(180)}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+
+    // TODOS / recap / index 也必须填到配额量级：只要这几段是"近空"的，固定段实际用量就
+    // 凑不满 maxInjectChars，历史被饿死的缺陷会被掩盖——旧实现也能通过本用例。真实成熟
+    // 工作区这三段都是满的。删掉下面的填充行，这条回归测试就再也拦不住回退。
+    // 时间戳必须是**相对跑测试那天的新鲜值**：TODOS.md 会被 todoMaxAgeDays 判据看过，硬编码
+    // 日期一旦超过 7 天就会塌成一行"已过期"，这里填的 20 条配额随即失效——而这条削弱完全
+    // 取决于跑测试那天的日期，不写断言就没人能发现。所以下面的 digest 断言也锁住了"原文注入"。
+    const nowForTodos = new Date()
+    const todosStamp = `${nowForTodos.getFullYear()}-${String(nowForTodos.getMonth() + 1).padStart(2, '0')}-${String(nowForTodos.getDate()).padStart(2, '0')} ${String(nowForTodos.getHours()).padStart(2, '0')}:${String(nowForTodos.getMinutes()).padStart(2, '0')}:${String(nowForTodos.getSeconds()).padStart(2, '0')}`
+    let todos = `# 当前待办\n\n- 会话：session-old\n- 更新：${todosStamp}\n\n`
+    for (let i = 1; i <= 20; i += 1) todos += `- [ ] 待办条目 ${i} ${'戊'.repeat(30)}\n`
+    todos += '\n- [x] 旧待办\n'
+    await writeFile(join(dir, 'TODOS.md'), todos, 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    let recap = '# 会话摘要 · 2026-11-20\n\n- 轮数：3\n\n'
+    for (let i = 1; i <= 20; i += 1) recap += `- 摘要条目 ${i} ${'己'.repeat(25)}\n`
+    await writeFile(join(dir, 'recaps', '2026-11-20_old00001.md'), recap, 'utf8')
+    // 索引文件用真实的骨架表头（照抄 index.js 的 sessionIndexHeader()）：注入里不许出现
+    // 重复 H1 与 `>` 样板这条断言才有东西可拦——旧实现会把它们原样塞进上下文，还白吃配额。
+    const indexHeader = [
+      '# 会话索引',
+      '',
+      '> 由 dsh-memory 自动维护：每行一个会话（日期 会话短 id（slug） 完整会话 id：首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识）。',
+      '> 本文件由插件整份重建，手工添加的行会被丢弃。',
+      '',
+      '',
+    ].join('\n')
+    await writeFile(
+      join(dir, 'index.md'),
+      `${indexHeader}${Array.from(
+        { length: 30 },
+        (_, i) => `- 2026-11-0${(i % 9) + 1} slug${String(i).padStart(4, '0')}：第 ${i} 个会话 ${'庚'.repeat(50)}`,
+      ).join('\n')}\n`,
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'sessions', '2026-11-05_history.md'),
+      '# 会话记录\n\n- 会话：session-history-01\n\n## 第 1 轮 · 2026-11-05 10:00:00\n- 用户：如何做跨文件取样\n- 助手：按文件轮流取样\n- 状态：完成\n',
+      'utf8',
+    )
+
+    const matureConfig = t.resolveConfig({ maxInjectChars: 8000, injectMode: 'relevance' })
+    const digest = await t.buildDigest(
+      {
+        cwd,
+        dir,
+        sessionId: 'session-mature-0001',
+        slug: t.sessionSlug('session-mature-0001'),
+        agent: {
+          session: {
+            deriveMessages: () => [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '跨文件取样怎么做' }] },
+            ],
+          },
+        },
+      },
+      matureConfig,
+    )
+    assert.ok(digest.length <= matureConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    assert.match(digest, /相关历史记录|最近历史记录/u, 'relevant history must not be starved')
+    assert.match(digest, /跨文件取样/u, 'the picked history block must be the relevant one')
+    // 固定段仍然都在
+    assert.match(digest, /工作区根目录 MEMORY\.md/u)
+    assert.match(digest, /长期记忆/u)
+    assert.match(digest, /任务进度/u)
+    assert.match(digest, /会话索引/u)
+    // 夹具前提自身也要有断言：待办一旦被降级成一行（过期 / 全完成），上面那 20 条填充就白填了，
+    // "固定段吃满配额"的前提失效、历史被饿死的守卫随之失效。锁死"原文注入"才拦得住。
+    assert.match(digest, /^- \[ \] 待办条目 1 /mu, 'the todos fixture must be injected verbatim, not downgraded')
+    assert.doesNotMatch(digest, /待办快照已过期|已全部完成/u, 'the todos fixture must not hit the downgrade branches')
+    // 索引段只注入条目正文：重复 H1 与 `>` 样板是纯噪音，还会白吃已经缩水的 index 配额
+    assert.doesNotMatch(digest, /^# 会话索引/mu, 'the injected index must not repeat the H1 header')
+    assert.doesNotMatch(digest, /由 dsh-memory 自动维护/u, 'the injected index must drop the boilerplate blockquote')
+    // 接线零守卫：上面那条"无表头"断言在接线退回 `clipDoc(indexBody, …)` 时**依然全绿**，所以
+    // 本任务的验收语义必须在这里端到端锁死——索引按时间正序追加，注入里保留**最新**会话、
+    // 先丢**最旧**的那条。夹具共 30 条（slug0000…slug0029），1200 配额装不下全部。
+    assert.match(digest, /更早的 \d+ 个会话见 index\.md/u, 'the index block must actually be tail-clipped, not dropped')
+    assert.match(digest, /slug0029/u, 'the newest session row must reach the injected digest')
+    assert.doesNotMatch(digest, /slug0000/u, 'the oldest session row must be dropped first')
+  })
+
+  await test('real-size entries keep the query hit and a single omission semantic per section', async () => {
+    // 条目 500–1000 字符，与真实工作区（262–1013 字符）同一量级。既有夹具的条目只有
+    // 60/180/200 字符，"整段装得下"，条目级挑选的缺陷在那里永远绿——真实尺寸下才会出现
+    // "命中条目被剔、条目被中间切断、两套省略标记并存"。
+    const cwd = join(root, 'real-size-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const entry = (tag, i, length, marker) => {
+      const head = `- 2026-11-${String((i % 28) + 1).padStart(2, '0')} [事实] ${tag} 第 ${i} 条：`
+      const room = Math.max(0, length - head.length - marker.length)
+      const filler = '乙'.repeat(room)
+      if (marker === '') return `${head}${filler}`
+      // 命中词压在条目中段：整条放不下时只有"窗口对准命中点"的裁剪才看得见它
+      const at = Math.floor(filler.length * 0.65)
+      return `${head}${filler.slice(0, at)}${marker}${filler.slice(at)}`
+    }
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `${entry('事实', i, 520 + (i % 7) * 70, i === 11 ? 'HITMARKERMIDDLE' : '')}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `${entry('进度', i, 520 + (i % 5) * 90, i === 22 ? 'HITMARKERMIDDLE' : '')}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+    await writeFile(join(cwd, 'MEMORY.md'), '# MEMORY.md\n\n> 用户手写的项目定位。\n\n## 开工\n\n- 开工条目\n', 'utf8')
+    await writeFile(
+      join(dir, 'sessions', '2026-11-05_history.md'),
+      '# 会话记录\n\n- 会话：session-history-02\n\n## 第 1 轮 · 2026-11-05 10:00:00\n- 用户：HITMARKERMIDDLE 怎么做\n- 助手：先按文件轮流取样\n- 状态：完成\n',
+      'utf8',
+    )
+
+    const realConfig = t.resolveConfig({ maxInjectChars: 8000, injectMode: 'relevance' })
+    const digest = await t.buildDigest(
+      {
+        cwd,
+        dir,
+        sessionId: 'session-real-size-0001',
+        slug: t.sessionSlug('session-real-size-0001'),
+        agent: {
+          session: {
+            deriveMessages: () => [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'HITMARKERMIDDLE' }] },
+            ],
+          },
+        },
+      },
+      realConfig,
+    )
+    const section = (heading) => {
+      const start = digest.indexOf(heading)
+      assert.ok(start >= 0, `${heading} must be injected`)
+      const rest = digest.slice(start + heading.length)
+      const next = rest.indexOf('\n\n## ')
+      return next < 0 ? rest : rest.slice(0, next)
+    }
+    const memorySection = section('## 长期记忆')
+    const progressSection = section('## 任务进度')
+
+    assert.ok(digest.length <= realConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    // ① 查询命中的中间条目必须进得来（旧实现被 clipDoc 二次硬裁后 100% 丢失）
+    assert.match(memorySection, /HITMARKERMIDDLE/u, 'the scored middle MEMORY entry must reach the section')
+    assert.match(progressSection, /HITMARKERMIDDLE/u, 'the scored middle PROGRESS entry must reach the section')
+    // ② 一个段里只允许一种省略语义：不能再出现 clipDoc 的"中间内容已省略"
+    assert.doesNotMatch(memorySection, /中间内容已省略/u, 'MEMORY must use the entry-level marker only')
+    assert.doesNotMatch(progressSection, /中间内容已省略/u, 'PROGRESS must use the entry-level marker only')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'omitted entries must still be announced')
+    // ③ 真实尺寸下 MEMORY 段必须保住可读条数（计划验收 ≥ 6）。
+    // 计的是"条目片段"：按份额裁剪后的片段可能以 `…` 开头（窗口移到了命中点），
+    // 只数 `^- ` 会把它们漏掉；省略标记行当然不算条目。
+    const fragments = memorySection
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '' && !/^…（另有 \d+ 条记忆未注入/u.test(line))
+    assert.ok(fragments.length >= 6, `MEMORY section must keep at least 6 entries, got ${fragments.length}`)
+  })
+
+  await test('pickEntries never returns more than charLimit (markers included)', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(520 + i * 10)}`)
+    const body = entries.join('\n')
+    for (const charLimit of [400, 871, 1120, 1633, 1680, 2823, 3000]) {
+      const picked = t.pickEntries(body, '第 11 条', { charLimit, keepHead: 2, keepTail: 3, scoreLimit: 3 })
+      assert.ok(picked.text.length <= charLimit, `pickEntries ${charLimit} returned ${picked.text.length}`)
+      assert.match(picked.text, /另有 \d+ 条记忆未注入/u, 'omitted entries must be announced')
+    }
+  })
+
+  await test('injected digest never exceeds maxInjectChars across a budget sweep', async () => {
+    // 固定夹具：固定段与历史段都必须真的有料，否则"未用配额重复回流"造成的越界不会显形。
+    const cwd = join(root, 'budget-sweep-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    let rootMemory = '# MEMORY.md\n\n> 用户手写的项目定位。\n\n## 开工\n\n- 开工条目\n\n## 详细历史\n\n'
+    for (let i = 1; i <= 120; i += 1) rootMemory += `- 归档链接 ${i} ${'乙'.repeat(30)}\n`
+    await writeFile(join(cwd, 'MEMORY.md'), rootMemory, 'utf8')
+    let memory = '# 长期记忆\n\n'
+    for (let i = 1; i <= 21; i += 1) memory += `- 2026-11-01 [事实] 第 ${i} 条事实 ${'丙'.repeat(560)}\n`
+    await writeFile(join(dir, 'MEMORY.md'), memory, 'utf8')
+    let progress = '# 任务进度\n\n'
+    for (let i = 1; i <= 43; i += 1) progress += `- 2026-11-02 [进度] 第 ${i} 条进度 ${'丁'.repeat(560)}\n`
+    await writeFile(join(dir, 'PROGRESS.md'), progress, 'utf8')
+    const sweepNow = new Date()
+    const sweepPad = (n) => String(n).padStart(2, '0')
+    const sweepStamp = `${sweepNow.getFullYear()}-${sweepPad(sweepNow.getMonth() + 1)}-${sweepPad(sweepNow.getDate())} ${sweepPad(sweepNow.getHours())}:${sweepPad(sweepNow.getMinutes())}:${sweepPad(sweepNow.getSeconds())}`
+    let todos = `# 当前待办\n\n- 会话：session-old\n- 更新：${sweepStamp}\n\n`
+    for (let i = 1; i <= 20; i += 1) todos += `- [ ] 待办条目 ${i} ${'戊'.repeat(30)}\n`
+    await writeFile(join(dir, 'TODOS.md'), todos, 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    let recap = '# 会话摘要 · 2026-11-20\n\n- 轮数：3\n\n'
+    for (let i = 1; i <= 20; i += 1) recap += `- 摘要条目 ${i} ${'己'.repeat(25)}\n`
+    await writeFile(join(dir, 'recaps', '2026-11-20_old00001.md'), recap, 'utf8')
+    await writeFile(
+      join(dir, 'index.md'),
+      `# 会话索引\n\n> 由 dsh-memory 自动维护：每行一个会话。\n\n${Array.from(
+        { length: 30 },
+        (_, i) => `- 2026-11-0${(i % 9) + 1} slug${String(i).padStart(4, '0')}：第 ${i} 个会话`,
+      ).join('\n')}\n`,
+      'utf8',
+    )
+    // 历史段必须真的有十几 KB：否则历史文本根本吃不满额度，越界无从发生
+    for (let s = 1; s <= 6; s += 1) {
+      let log = `# 会话记录 · 2026-11-0${s}\n\n- 会话：session-sweep-000${s}\n\n`
+      for (let t = 1; t <= 3; t += 1) {
+        log += `## 第 ${t} 轮 · 2026-11-0${s} 1${t}:00:00\n`
+        log += `- 用户：第 ${s} 个会话第 ${t} 轮的问题 ${'庚'.repeat(700)}\n`
+        log += `- 助手：第 ${s} 个会话第 ${t} 轮的结论 ${'辛'.repeat(700)}\n`
+        log += '- 状态：完成\n\n'
+      }
+      await writeFile(join(dir, 'sessions', `2026-11-0${s}_sweep000${s}.md`), log, 'utf8')
+    }
+
+    const sweepState = {
+      cwd,
+      dir,
+      sessionId: 'session-sweep-9999',
+      slug: t.sessionSlug('session-sweep-9999'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第 3 个会话第 2 轮的问题' }] },
+          ],
+        },
+      },
+    }
+    // 取点：既覆盖等比缩放区，也覆盖 scale === 1 的大预算区（后者正是"未用配额"被双计的地带）。
+    // 历史文本一旦超过"正确的历史额度"，多计的那一份就会把总长顶破；而这个临界预算取决于
+    // 夹具的历史长度，所以临界带（20k–28k）按 100 步长密集扫，其余按 2000 粗扫 + 审查方实测点。
+    const points = [1000, 5000, 10000, 14000, 18000, 21250, 30000, 47000, 49500, 56000, 58400, 60000]
+    for (let v = 20000; v <= 28000; v += 100) points.push(v)
+    for (let v = 1000; v <= 60000; v += 2000) points.push(v)
+    const overflows = []
+    for (const budget of [...new Set(points)].sort((a, b) => a - b)) {
+      const sweepConfig = t.resolveConfig({ maxInjectChars: budget, injectMode: 'relevance' })
+      const digest = await t.buildDigest(sweepState, sweepConfig)
+      if (digest.length > budget) overflows.push(`${budget}→${digest.length}`)
+    }
+    assert.deepEqual(overflows, [], `digest must never exceed maxInjectChars, overflows: ${overflows.join(', ')}`)
+  })
+
+  await test('a one-line body is injected even when its section room is tiny', async () => {
+    // 1000 预算是配置允许的最小值：此时 todos 段 room 只有 ~49 字符，
+    // 而"已全部完成"提示本身只有 30 字符——装得下却被 `room < MIN_SECTION_CHARS` 整段丢掉，
+    // 输出变成了"本工作区暂无历史记忆"，等于把用户唯一的一条记忆藏起来。
+    const cwd = join(root, 'tiny-line-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const tinyNow = new Date()
+    const tinyPad = (n) => String(n).padStart(2, '0')
+    const tinyStamp = `${tinyNow.getFullYear()}-${tinyPad(tinyNow.getMonth() + 1)}-${tinyPad(tinyNow.getDate())} ${tinyPad(tinyNow.getHours())}:${tinyPad(tinyNow.getMinutes())}:${tinyPad(tinyNow.getSeconds())}`
+    await writeFile(
+      join(dir, 'TODOS.md'),
+      `# 当前待办\n\n- 会话：session-old\n- 更新：${tinyStamp}\n\n- [x] 唯一一条已完成项\n`,
+      'utf8',
+    )
+    const tinyConfig = t.resolveConfig({ maxInjectChars: 1000 })
+    const digest = await t.buildDigest({ cwd, dir, sessionId: 'session-tiny-line-0001', slug: 'tinyline' }, tinyConfig)
+    assert.ok(digest.length <= tinyConfig.maxInjectChars, `digest ${digest.length} must fit ${tinyConfig.maxInjectChars}`)
+    assert.doesNotMatch(digest, /暂无历史记忆/u, 'a body that fits must not be dropped as if the workspace were empty')
+    assert.match(digest, /已全部完成/u, 'the one-line snapshot must reach the digest')
+  })
+
+  await test('user quote blocks survive injection while the generated header line is dropped', async () => {
+    // 仓库既有规则：只有 `> 由 (workspace-memory|dsh-memory) 维护：…` 是生成行。
+    // 按 `trimmed.startsWith('>')` 一刀切会把用户手写的项目定位/开工指引整段吞掉。
+    const cwd = join(root, 'quote-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    await writeFile(
+      join(cwd, 'MEMORY.md'),
+      [
+        '# MEMORY.md — 项目定位',
+        '',
+        '> RAGFlow：用户手写的项目定位，注入里必须照常出现。',
+        '> 开发指引以 AGENTS.md 为准。',
+        '',
+        '## 开工',
+        '',
+        '- 开工条目',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n> 由 dsh-memory 维护：跨会话的长期事实。\n> 工作区：D:\\x\n\n## 现状\n\n- 现状条目\n',
+      'utf8',
+    )
+    const digest = await t.buildDigest({ cwd, dir, sessionId: 'session-quote-0001', slug: 'quote0001' }, config)
+    assert.match(digest, /用户手写的项目定位/u, 'user quote lines in the workspace MEMORY.md must survive')
+    assert.match(digest, /开发指引以 AGENTS\.md 为准/u, 'every user quote line must survive, not just the first')
+    assert.match(digest, /## 开工/u, 'markdown sections must still survive')
+    assert.doesNotMatch(digest, /# MEMORY\.md — 项目定位/u, 'the first H1 must still be dropped')
+    assert.doesNotMatch(digest, /由 dsh-memory 维护/u, 'the plugin-generated header line must still be dropped')
+  })
+
+  await test('the ## heading prefix is escaped with the body', async () => {
+    // 标题也拼了来自文件的字符串（dirName / recap 文件名 / archiveDirs），基线是整段含标题一起
+    // 转义；只转义正文等于留了一条伪造块边界的旁路。这条只能做源码级断言：`<` `>` 在 Windows
+    // 上不能出现在目录名里，端到端夹具在 CI 上根本造不出来。
+    const source = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+    assert.match(
+      source,
+      /const headingOf = \(heading\) => `## \$\{escapeMemoryTags\(heading\)\}\\n`/u,
+      'the block heading must go through escapeMemoryTags()',
+    )
+    assert.match(source, /const prefix = headingOf\(heading\)/u, 'addBlock must render headings through headingOf()')
+  })
+
+  await test('stale or fully completed todo snapshots are downgraded to one line', () => {
+    const fresh = [
+      '# 当前待办（最近一次 todo_write 快照）',
+      '',
+      '- 会话：session-x',
+      '- 更新：2026-12-06 10:00:00',
+      '',
+      '- [x] 已完成项',
+      '- [ ] 未完成项',
+      '',
+    ].join('\n')
+    const freshOut = t.todoSnapshotForDigest(fresh, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    // "原文注入"必须按行锚定断言：宽松的 /未完成项/ 在"已全部完成…无未完成项"那一行里同样成立，
+    // 错误地降级成一行也照样通过（上一版就是这样漏的）。
+    assert.match(freshOut, /^- \[ \] 未完成项$/mu, 'fresh snapshot with pending items must be injected verbatim')
+    assert.doesNotMatch(freshOut, /已全部完成|已过期/u, 'fresh snapshot with pending items must not be downgraded')
+
+    const allDone = fresh.replace('- [ ] 未完成项', '- [x] 另一个已完成项')
+    const doneOut = t.todoSnapshotForDigest(allDone, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    assert.match(doneOut, /已全部完成/u)
+    assert.ok(doneOut.length < 60, 'fully completed snapshot must collapse to one short line')
+
+    const stale = fresh.replace('2026-12-06', '2026-11-20')
+    const staleOut = t.todoSnapshotForDigest(stale, { now: new Date('2026-12-07T10:00:00').getTime(), maxAgeDays: 7 })
+    assert.match(staleOut, /已过期/u)
+    assert.match(staleOut, /未完成 1 项/u)
+
+    assert.equal(t.todoSnapshotForDigest('', {}), '')
+  })
+
+  await test('todoMaxAgeDays is wired into the digest (0 expires even a fresh snapshot)', async () => {
+    // 这条守的是"配置 → 函数"的接线：纯函数测过了，但把 buildDigest 里那句
+    // todoSnapshotForDigest(todosBody, { maxAgeDays: config.todoMaxAgeDays }) 写死成 7，
+    // 上一版的断言一条都不会红（接线不能只靠纯函数用例守）。另一半断言（默认 7 天时原文注入）
+    // 顺带守住反方向：别把新鲜的快照也降级了。
+    const todoAgeCwd = join(root, 'todo-age-workspace')
+    const todoAgeDir = await t.ensureRoot({ cwd: todoAgeCwd, dir: '' }, config)
+    // 更新时刻取 2 秒前：对默认的 7 天当然算新鲜，对 maxAgeDays: 0 则确定地 ageDays > 0，
+    // 从而绕开"同一秒内写的快照不降级"那条已知边界（本轮明确不处理它）。
+    const todoAgeAt = new Date(Date.now() - 2000)
+    const todoPad2 = (n) => String(n).padStart(2, '0')
+    const todoAgeStamp = `${todoAgeAt.getFullYear()}-${todoPad2(todoAgeAt.getMonth() + 1)}-${todoPad2(todoAgeAt.getDate())} ${todoPad2(todoAgeAt.getHours())}:${todoPad2(todoAgeAt.getMinutes())}:${todoPad2(todoAgeAt.getSeconds())}`
+    await writeFile(
+      join(todoAgeDir, 'TODOS.md'),
+      `# 当前待办\n\n- 会话：session-old\n- 更新：${todoAgeStamp}\n\n- [ ] 待办条目 TODOAGE_KEY\n`,
+      'utf8',
+    )
+    const todoAgeState = {
+      ...state,
+      cwd: todoAgeCwd,
+      dir: todoAgeDir,
+      sessionId: 'session-todo-age-0001',
+      slug: t.sessionSlug('session-todo-age-0001'),
+    }
+    const digestWithDefaultAge = await t.buildDigest(todoAgeState, config)
+    assert.match(
+      digestWithDefaultAge,
+      /待办条目 TODOAGE_KEY/u,
+      'default todoMaxAgeDays must keep a fresh snapshot verbatim',
+    )
+    const digestWithZeroAge = await t.buildDigest(todoAgeState, { ...config, todoMaxAgeDays: 0 })
+    assert.match(digestWithZeroAge, /待办快照已过期/u, 'todoMaxAgeDays: 0 must expire a snapshot that has an update time')
+    assert.match(digestWithZeroAge, /未完成 1 项/u, 'the expired line must still report the pending count')
+    assert.doesNotMatch(digestWithZeroAge, /待办条目 TODOAGE_KEY/u, 'an expired snapshot must not be injected verbatim')
+  })
+
+  await test('index injection keeps the newest sessions, not the oldest', () => {
+    const header = '# 会话索引\n\n> 由 dsh-memory 自动维护。\n> 细节用 memory_search 检索。\n\n'
+    const entries = Array.from({ length: 50 }, (_, i) => `- 2026-11-${String((i % 28) + 1).padStart(2, '0')} slug${String(i).padStart(4, '0')}：第 ${i} 个会话的问题`)
+    const text = `${header}${entries.join('\n')}\n`
+
+    const clipped = t.clipIndexForDigest(text, 600)
+    // 输出长度 = 表头 + 提示行 + 装下的条目，可比 limit 多出表头长度
+    assert.ok(clipped.length <= 700, `clipped ${clipped.length}`)
+    assert.match(clipped, /第 49 个会话的问题/u, 'newest entry must be kept')
+    assert.doesNotMatch(clipped, /第 0 个会话的问题/u, 'oldest entry must be dropped first')
+    assert.match(clipped, /更早的 \d+ 个会话见 index\.md/u)
+    assert.match(clipped, /# 会话索引/u, 'header must survive')
+
+    // 额度够大时原样保留全部条目、不插提示
+    const roomy = t.clipIndexForDigest(text, 100000)
+    assert.equal((roomy.match(/^- /gmu) ?? []).length, 50)
+    assert.doesNotMatch(roomy, /更早的/u)
+
+    // 单条比额度还长：靠兜底留最新一条的**裁剪片段**，不能只剩一句指路行。
+    // 生产路径的正文没有表头，所以此时上界就是 limit 本身。
+    const longEntries = Array.from(
+      { length: 5 },
+      (_, i) => `- 2026-11-0${i + 1} slug000${i}：第 ${i} 个会话的问题${'补充'.repeat(30)}`,
+    )
+    const tight = t.clipIndexForDigest(longEntries.join('\n'), 60)
+    assert.match(tight, /第 4 个会话/u, 'the newest entry must survive even when it cannot fit whole')
+    assert.doesNotMatch(tight, /第 0 个会话/u, 'the oldest entry must stay out when the budget is gone')
+    assert.ok(tight.length <= 60, `tight ${tight.length} must stay within the limit`)
+
+    // 带表头时上界放宽到 limit + 表头长度：表头与条目共享 limit，但表头任何情况下都会输出
+    const headerLines = '# 会话索引\n> 由 dsh-memory 自动维护。\n> 细节用 memory_search 检索。'
+    const tightWithHeader = t.clipIndexForDigest(`${headerLines}\n${longEntries.join('\n')}\n`, 40)
+    assert.ok(tightWithHeader.length <= 40 + headerLines.length, `header clipped ${tightWithHeader.length}`)
+    assert.match(tightWithHeader, /2026-11-05/u, 'the newest entry fragment must survive under the header too')
+    assert.doesNotMatch(tightWithHeader, /2026-11-01/u, 'the oldest entry must stay out under the header too')
+
+    // 只有一条会话时没有"更早的会话"：折叠行必须缺席，否则会输出"更早的 0 个会话"，
+    // 既误导又白吃 23 个字符额度
+    const single = t.clipIndexForDigest(`- 2026-11-05 slug0000：唯一一个会话的问题${'补'.repeat(60)}`, 40)
+    assert.doesNotMatch(single, /更早的/u, 'a single entry must not announce "更早的 0 个会话"')
+    assert.match(single, /- 2026-11-05/u, 'the only entry must still be kept as a clipped fragment')
+    assert.ok(single.length <= 40, `single ${single.length} must stay within the limit`)
+  })
+
+  await test('index injection rejects a non-finite budget', () => {
+    const entries = Array.from({ length: 5 }, (_, i) => `- 2026-11-0${i + 1} slug000${i}：第 ${i} 个会话的问题`)
+    const body = entries.join('\n')
+    // NaN 不是"装得下"：`size + len > NaN` 恒为 false，没有守卫就会静默全量返回
+    assert.equal(t.clipIndexForDigest(body, Number.NaN), '')
+    assert.equal(t.clipIndexForDigest(body, Number.POSITIVE_INFINITY), '')
+  })
+
   await test('digest is capped by maxInjectChars', async () => {
     const tiny = { ...config, maxInjectChars: 1000 }
     const digest = await t.buildDigest({ ...state, sessionId: 'session-gamma-7777', slug: 'gamma777' }, tiny)
-    assert.ok(digest.length <= tiny.maxInjectChars + 200, `digest length ${digest.length}`)
+    assert.ok(digest.length <= tiny.maxInjectChars, `digest ${digest.length} must not exceed ${tiny.maxInjectChars}`)
   })
 
   await test('empty workspace digest is still informative', async () => {

@@ -82,7 +82,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 
 骨架文件只有标题和说明，**正文为空时不会注入上下文**（不会把空模板塞给模型）；第一次 `memory_note` 或手动编辑后正文才开始出现。可用 `scaffoldDocs: false` 关掉自动建骨架。
 
-**`index.md` 是整份重建的**：每行 `日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入摘要`，由插件按 `sessions/*.md` 原子重写，**手工加进去的行会被丢弃**。行里的 slug 是历史遗留的第二标识，**完整会话 id 才是主键**（按它归并、去重、排序）。新写入的行必带完整会话 id；极老的行在对应日志已不存在时可能只有 slug，那种行不会被自动修复，只能手工删掉那一行（删掉后不会再被加回来）。**注意孤儿 slug 行的另一种形状**：这种"无完整 id 且 slug 已无对应日志"的老行，如果该会话后来又结束了并写了 recap（索引行按完整 id 升级），索引里就会出现两行——一行无 id、一行带 id。插件不会自动收拾，手工删掉无 id 那行即可（删除后不会再被加回来）。重建前有个"是否需要"判据：索引不存在 / 为零字节 / **只有表头而 `sessions/` 里已有日志** / 或 `sessions/` 里存在比索引 mtime 更新的日志时才重建，**索引比所有会话日志新时直接跳过**（省掉一次全量扫描）。索引的 mtime 就是"已扫到的最晚日志时间"（水位，clamp 到墙钟）。刚写过日志的两条路径（每轮落盘的首轮、会话结束）**不问判据**：它们知道自己刚改了内容，直接整份重建——否则日志与索引落在同一毫秒时，"日志比水位新"会为假，那一行就永远进不了索引。
+**`index.md` 是整份重建的**：每行 `日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入摘要`，由插件按 `sessions/*.md` 原子重写，**手工加进去的行会被丢弃**。行里的 slug 是历史遗留的第二标识，**完整会话 id 才是主键**（按它归并、去重、排序）。新写入的行必带完整会话 id；极老的行在对应日志已不存在时可能只有 slug，那种行不会被自动修复，只能手工删掉那一行（删掉后不会再被加回来）。**注意孤儿 slug 行的另一种形状**：这种"无完整 id 且 slug 已无对应日志"的老行，如果该会话后来又结束了并写了 recap（索引行按完整 id 升级），索引里就会出现两行——一行无 id、一行带 id。插件不会自动收拾，手工删掉无 id 那行即可（删除后不会再被加回来）。重建前有个"是否需要"判据：索引不存在 / 为零字节 / **只有表头而 `sessions/` 里已有日志** / 或 `sessions/` 里存在比索引 mtime 更新的日志时才重建，**索引比所有会话日志新时直接跳过**（省掉一次全量扫描）。索引的 mtime 就是"已扫到的最晚日志时间"（水位，clamp 到墙钟 + 50ms 时间戳量化容差）。刚写过日志的两条路径（每轮落盘的首轮、会话结束）**不问判据**：它们知道自己刚改了内容，直接整份重建——否则日志与索引落在同一毫秒时，"日志比水位新"会为假，那一行就永远进不了索引。
 
 > **逃生口**：如果索引内容陈旧（手工删过日志、从备份恢复了旧日志），**删掉 `index.md`** 即可——它会在**下一次 root 会话的首次落盘（首轮 `turn/end`）或该会话结束（`agent/disposed`）**时按现有 `sessions/*.md` 重建（子代理会话两条都不触发，索引本来就归 root 所有）；会话记录本体不受影响。注意**装载路径只在同一进程内对该工作区的第一个会话**重建一次（记忆目录在进程内有缓存），所以删完后紧接着开的新会话不会立刻重建；想马上恢复、又不想等落盘，重启 Harness 让缓存失效即可（缓存的首装不是原子的：两个会话在同一 tick 各自 `agent/created` 时可能都 miss、各跑一次 `ensureRoot`，于是多扫一次——只影响性能，正确性由路径写锁与幂等重建保证）。`capture: false` 或整场没有真人轮次时上面两条都不会触发，同样需要重启。
 
@@ -145,6 +145,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
   config:
     injectMode: relevance     # relevance=按本轮问题相关度挑选历史（默认）；recent=固定最近会话
     maxInjectChars: 8000      # 注入上下文总上限（字符）
+    historyReserveRatio: 0.3   # 给"相关历史"留的预算保底（0 = 不给）
     recentSessions: 2         # recent 模式：注入最近几个历史会话
     recentTurns: 3            # recent 模式：每个历史会话注入最近几轮
     relevanceScanSessions: 20 # relevance 模式：扫描多少个会话文件
@@ -153,12 +154,13 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     injectRefresh: turn       # turn=每轮重建（默认）；session=会话开始构建一次（利于前缀缓存）
     archiveDirs: []           # 人工归档目录（如 ["docs/session-log"]）：注入最近归档 + 纳入检索
     archiveRecent: 3          # “最近归档”注入几个文件
+    todoMaxAgeDays: 7          # 待办快照过期天数
     scaffoldDocs: true        # 新工作区自动创建 MEMORY.md / PROGRESS.md 骨架
     captureSubagents: false   # 是否也记录子代理会话
     injectSubagents: false    # 是否也向子代理会话注入记忆
 ```
 
-全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
+全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ### 注入方式：recent 与 relevance
 
@@ -174,7 +176,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | 工具 | 作用 |
 | --- | --- |
 | `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true` |
-| `memory_search` | 在 MEMORY / PROGRESS / sessions 里按关键字检索（大小写不敏感的子串匹配），返回命中位置 |
+| `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里按关键字检索（大小写不敏感的子串匹配）。返回命中位置与**含关键词的上下文片段**，多个文件按轮转分配结果，并报告总命中数；`limit` 默认 20、上限 50 |
 | `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理” |
 
 ## 隐私与安全

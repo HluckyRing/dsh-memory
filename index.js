@@ -56,6 +56,8 @@ const DEFAULTS = {
   includeWorkspaceMemoryDoc: true,
   /** 注入内容总上限（字符） */
   maxInjectChars: 8000,
+  /** 注入预算里给"相关历史轮次"留的保底比例；0 = 退回旧行为（历史段可能为 0） */
+  historyReserveRatio: 0.3,
   /** 注入最近几个历史会话 */
   recentSessions: 2,
   /** 每个历史会话注入最近几轮 */
@@ -80,6 +82,8 @@ const DEFAULTS = {
   archiveDirs: [],
   /** “最近归档”注入的文件数 */
   archiveRecent: 3,
+  /** 待办快照超过这么多天就不原文注入，只留一行提示 */
+  todoMaxAgeDays: 7,
   /** 工作区不可写时的备用存放目录（留空则用 ~/.dsh/dsh-memory） */
   fallbackDir: '',
 }
@@ -109,6 +113,12 @@ const clampInt = (value, fallback, min, max) => {
   const n = Number(value)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+const clampFloat = (value, fallback, min, max) => {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
 }
 
 const str = (value, fallback = '') =>
@@ -157,6 +167,7 @@ function resolveConfig(raw) {
     scaffoldDocs: c.scaffoldDocs !== false,
     includeWorkspaceMemoryDoc: c.includeWorkspaceMemoryDoc !== false,
     maxInjectChars: clampInt(c.maxInjectChars, DEFAULTS.maxInjectChars, 1000, 60000),
+    historyReserveRatio: clampFloat(c.historyReserveRatio, DEFAULTS.historyReserveRatio, 0, 0.8),
     recentSessions: clampInt(c.recentSessions, DEFAULTS.recentSessions, 0, 10),
     recentTurns: clampInt(c.recentTurns, DEFAULTS.recentTurns, 1, 10),
     userTextLimit: clampInt(c.userTextLimit, DEFAULTS.userTextLimit, 80, 4000),
@@ -168,6 +179,7 @@ function resolveConfig(raw) {
     relevanceHalfLifeDays: clampInt(c.relevanceHalfLifeDays, DEFAULTS.relevanceHalfLifeDays, 0, 3650),
     injectRefresh: c.injectRefresh === 'session' ? 'session' : 'turn',
     archiveDirs: normalizeArchiveDirs(c.archiveDirs),
+    todoMaxAgeDays: clampInt(c.todoMaxAgeDays, DEFAULTS.todoMaxAgeDays, 0, 365),
     archiveRecent: clampInt(c.archiveRecent, DEFAULTS.archiveRecent, 1, 10),
     fallbackDir: str(c.fallbackDir),
   }
@@ -214,6 +226,221 @@ function clipTail(text, max) {
   const lineBreak = value.indexOf('\n', start)
   if (lineBreak >= 0 && lineBreak - start < 120) start = lineBreak + 1
   return `${marker}${value.slice(start)}`
+}
+
+/** 把追加流水切成条目（以 `- ` 开头，缩进的续行并入上一条）。 */
+function splitMemoryEntries(body) {
+  const entries = []
+  for (const line of String(body ?? '').split(/\r?\n/u)) {
+    if (line.startsWith('- ')) entries.push(line)
+    else if (entries.length > 0 && line.trim() !== '') entries[entries.length - 1] += `\n${line}`
+  }
+  return entries
+}
+
+/** 条目被按份额裁剪时，片段短于这个长度就没有信息量：宁可整条丢掉，把额度让给别的条目。 */
+const MIN_ENTRY_FRAGMENT = 80
+
+/** 跳过条目的省略标记：一个段里只允许这一种省略语义（不再叠 clipDoc 的“中间内容已省略”）。 */
+const entryOmitMarker = (count) => `…（另有 ${count} 条记忆未注入，可用 memory_search 检索）…`
+
+/**
+ * 把一条超长条目裁到 `cap` 个字符以内。
+ * 命中条目的窗口必须罩住命中词：整条塞不下时“按份额裁剪”是保住可见条数的唯一出路，
+ * 而按条首裁会把关键词留在窗口之外——检索命中了却看不见，等于没命中。
+ */
+function clipEntry(entry, cap, terms) {
+  if (entry.length <= cap) return entry
+  const lower = entry.toLowerCase()
+  let hit = -1
+  for (const term of terms) {
+    const index = lower.indexOf(term)
+    if (index >= 0 && (hit < 0 || index < hit)) hit = index
+  }
+  // 命中点落在前 1/4 之外才需要移窗：前面留 1/4 额度当上下文，其余给命中点之后。
+  // cap < 8 时窗口连两个省略号都放不下，退回条首裁剪（二分要靠 render 的单调性，别在这里抖动）。
+  if (cap >= 8 && hit > Math.floor(cap / 4)) {
+    const start = Math.max(0, hit - Math.floor(cap / 4))
+    const end = Math.min(entry.length, start + cap - 2)
+    return `${start > 0 ? '…' : ''}${entry.slice(start, end)}${end < entry.length ? '…' : ''}`
+  }
+  // clip() 会额外补一个 '…'，先减 1 才能保证总长不超过 cap
+  return clip(entry, cap - 1)
+}
+
+/**
+ * 条目级挑选：头部锚点 + 尾部锚点（保证“最新条目一定可见”）+ 按本轮问题打分最高的几条。
+ * 取代“整份文档按字符头尾剪”——后者会把中间那些真正相关的条目和章节一起剪掉。
+ *
+ * `charLimit` 是**输出**上限，`…（另有 N 条…）…` 标记的长度也算在里面。旧实现只累计条目
+ * 长度，于是调用方拿到 1749 字符去填 1633 的额度，再由 `clipDoc` 二次硬裁：命中条目被
+ * 整条剔掉、条目被从中间切断、两套省略标记同段并存。
+ * 装不下时先按“份额”裁每一条（保住可见条数）；份额短到没有信息量（< MIN_ENTRY_FRAGMENT）
+ * 才按“打分条目 → 尾锚点 → 头锚点”的顺序整条剔除——锚点也必须可剔，否则连硬上限都保不住。
+ */
+function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3 } = {}) {
+  const text = String(body ?? '')
+  const limit = Number.isFinite(charLimit) ? Math.max(0, Math.trunc(charLimit)) : 0
+  const entries = splitMemoryEntries(text)
+  if (entries.length === 0 || text.length <= limit) return { text, omitted: 0 }
+  if (limit <= 0) return { text: '', omitted: entries.length }
+
+  const terms = queryTerms(query)
+  const scored = entries.map((entry, index) => ({
+    index,
+    score: terms.length === 0 ? 0 : scoreTerms(entry, terms),
+  }))
+  const headPins = new Set()
+  for (let i = 0; i < Math.min(keepHead, entries.length); i += 1) headPins.add(i)
+  const tailPins = new Set()
+  for (let i = Math.max(0, entries.length - keepTail); i < entries.length; i += 1) tailPins.add(i)
+  const chosen = new Set([...headPins, ...tailPins])
+  const ranked = scored
+    .filter((item) => item.score > 0 && !chosen.has(item.index))
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+  for (const item of ranked.slice(0, scoreLimit)) chosen.add(item.index)
+
+  // 剔除顺序：打分条目（分数低的先走）→ 尾锚点（越旧越先走，最新的一定留到最后）
+  // → 头锚点（越靠后越先走，开头的约定留到最后）。
+  const dropOrder = [
+    ...[...chosen]
+      .filter((index) => !headPins.has(index) && !tailPins.has(index))
+      .sort((a, b) => scored[a].score - scored[b].score || a - b),
+    ...[...chosen].filter((index) => tailPins.has(index)).sort((a, b) => a - b),
+    ...[...chosen].filter((index) => headPins.has(index)).sort((a, b) => b - a),
+  ]
+  const maxLength = entries.reduce((max, entry) => Math.max(max, entry.length), 0)
+
+  // 两个计数器分工不同：`run` 是“当前这段连续跳过”的条数，flush 时写进标记并归零；
+  // `totalOmitted` 是整份文档被跳过的总条数，也就是返回值 `omitted` 的语义。
+  const render = (cap) => {
+    const lines = []
+    let run = 0
+    let totalOmitted = 0
+    for (let i = 0; i < entries.length; i += 1) {
+      if (chosen.has(i)) {
+        if (run > 0) {
+          lines.push(entryOmitMarker(run))
+          run = 0
+        }
+        lines.push(clipEntry(entries[i], cap, terms))
+      } else {
+        run += 1
+        totalOmitted += 1
+      }
+    }
+    if (run > 0) lines.push(entryOmitMarker(run))
+    return { text: lines.join('\n'), omitted: totalOmitted }
+  }
+
+  // 最大的“每条份额”上限：render 的输出长度随 cap 单调不减，二分就够，不必手算标记位数
+  // （手算漏掉的那几个字符正是旧实现突破 charLimit 的地方）。
+  const bestCap = () => {
+    let low = 1
+    let high = maxLength
+    let best = 0
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2)
+      if (render(mid).text.length <= limit) {
+        best = mid
+        low = mid + 1
+      } else {
+        high = mid - 1
+      }
+    }
+    return best
+  }
+
+  let result = render(Number.POSITIVE_INFINITY)
+  while (result.text.length > limit) {
+    const cap = bestCap()
+    if (cap >= MIN_ENTRY_FRAGMENT) {
+      result = render(cap)
+      break
+    }
+    if (dropOrder.length === 0) {
+      // 连一条的份额都留不出来：退化成一次 clip()，仍是同一种省略语义（不引入第二种标记）
+      result = { text: clip(result.text, Math.max(0, limit - 1)), omitted: result.omitted }
+      break
+    }
+    chosen.delete(dropOrder.shift())
+    result = render(Number.POSITIVE_INFINITY)
+  }
+  return result
+}
+
+/**
+ * 索引注入：保留表头 + 从**尾部**（最新会话）往前装，装不下的旧行折叠成一行提示。
+ * 索引是按时间正序追加的，用 clipDoc 会先保最旧的行，与"发现最近历史"的目的相反。
+ * 额度语义：表头与条目**共享** `limit`（`size` 从表头长度起算），但表头属于既有契约、
+ * 任何情况下都会输出，所以实际输出上界比 `limit` 宽出表头长度，即 `limit + 表头长度`。
+ */
+function clipIndexForDigest(text, limit) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  const header = lines.filter((line) => line.startsWith('#') || line.startsWith('>'))
+  const entries = lines.filter((line) => line.startsWith('- '))
+  if (!Number.isFinite(limit) || limit <= 0 || entries.length === 0) return ''
+  const headerText = header.join('\n')
+  // 折叠行也是真实输出：它不占额度的话，"条目刚好装满 + 一行提示"就会越过
+  // `limit + 表头长度` 这个上界。先按最坏位数给它留位置重算一遍；全部条目都装得下时
+  // 不会有折叠行，第一遍就够了。
+  const collapseReserve = 22 + String(entries.length).length
+  let kept = []
+  for (let pass = 0; pass < 2; pass += 1) {
+    kept = []
+    let size = headerText.length + (pass === 0 ? 0 : collapseReserve)
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (size + entries[i].length + 1 > limit) break
+      kept.unshift(entries[i])
+      size += entries[i].length + 1
+    }
+    if (kept.length === entries.length) break
+  }
+  // 一条都装不下时，至少留最新一条的**裁剪片段**：只剩"更早的 N 个会话见 index.md"这句
+  // 指路行，等于在预算最紧的时候把最新会话丢掉——而"保留最新会话"正是本函数存在的理由。
+  // 折叠行与表头优先，条目吃剩下的额度；连提示都留不出片段时让提示给条目让位。
+  // `entries.length === 1` 时没有"更早的会话"，折叠行既误导又白吃额度，直接不构造。
+  // `clip()` 截断后至少吐 1 个字符，所以额度连"分隔换行 + 1 字符"都放不下时只能整段不注入，
+  // 否则兜底反而会把 `limit + 表头长度` 这个上界撑破。
+  if (kept.length === 0) {
+    const newest = entries[entries.length - 1]
+    if (entries.length > 1) {
+      const marker = `…（更早的 ${entries.length - 1} 个会话见 index.md）…`
+      const withMarker = [...header, marker]
+      const room = limit + headerText.length - withMarker.join('\n').length - 1
+      if (room > 4) return [...withMarker, clip(newest, room - 1)].join('\n')
+    }
+    const bareRoom = limit - (header.length > 0 ? 1 : 0)
+    if (bareRoom < 2) return ''
+    return [...header, clip(newest, bareRoom - 1)].join('\n')
+  }
+  const dropped = entries.length - kept.length
+  const body = [...header]
+  if (dropped > 0) body.push(`…（更早的 ${dropped} 个会话见 index.md）…`)
+  body.push(...kept)
+  return body.join('\n')
+}
+
+/**
+ * 截一段"关键词一定在里面"的片段：命中点向前 80、向后 220 字符。
+ * 为什么不能"从行首截 300 字符"：记忆条目是 500–1000 字符的整行，关键词常常落在 300 之后，
+ * 于是检索结果里有一半片段看不见自己命中在哪（实测查 `HyDE` 时 20 条命中里 10 条看不到关键词）——
+ * 命中被检索到却不可读，等于白检索。所以先定位命中点再向两侧取窗口，并在被裁掉的一侧标 `…`。
+ *
+ * 判定与定位必须同一套归一化：调用方用**原始行**判 `includes()`，这里却只在 `collapse()` 之后的
+ * 串上定位，那么 query 含连续空白 / 制表符时（如 `"foo  bar"`）就会"判定命中、定位失败"，
+ * 兜底吐出的行首片段里根本没有关键词——片段不含关键词是本任务第一条要消灭的缺陷，
+ * 所以 needle 也要先 `collapse()`（两侧都折叠后再定位）。
+ * 兜底只在"两侧归一化后仍定位不到"时生效（例如调用方拿非命中行调它），保证不抛错也不返回整行。
+ */
+function snippetAround(line, needleLower, { before = 80, after = 220 } = {}) {
+  const collapsed = collapse(line)
+  const needle = collapse(needleLower).toLowerCase()
+  const index = collapsed.toLowerCase().indexOf(needle)
+  if (index < 0) return clip(collapsed, before + after)
+  const start = Math.max(0, index - before)
+  const end = Math.min(collapsed.length, index + needle.length + after)
+  return `${start > 0 ? '…' : ''}${collapsed.slice(start, end)}${end < collapsed.length ? '…' : ''}`
 }
 
 /** 记忆文本里的标签不能伪造注入块边界（`</dsh_memory>` 等） */
@@ -263,6 +490,31 @@ function docBody(text) {
     })
     .join('\n')
     .trim()
+}
+
+/**
+ * 去掉骨架头部（首个 H1 标题行与插件生成的那行 `> 由 … 维护：`），但保留 `##` 章节标题
+ * 与**用户手写的引用行**。与 docBody 的区别：docBody 连 `##` 一起吃，用于判断"文件是否
+ * 只有骨架"；注入时要用本函数，否则用户手工整理的章节结构会在注入里消失。
+ * 引用行不能一刀切：仓库既有规则只有 `> 由 (workspace-memory|dsh-memory) 维护：…` 是生成行
+ * （见 `isGeneratedHeaderLine()`）。真实工作区根 `MEMORY.md` 头几行是用户写的项目定位与开工
+ * 指引，按 `startsWith('>')` 全删会让它们从注入里整体消失，而基线是注入的。
+ * "首个 H1"按**首个非空行**判定：文件带前导空行时，物理首行不是标题，按行号判会把 H1 漏进注入。
+ */
+function stripScaffoldHeader(text) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  const kept = []
+  let seenContent = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (trimmed === '') continue
+    if (!seenContent && trimmed.startsWith('# ')) continue
+    // 只认插件自己生成的那行说明；用户写的引用块原样保留
+    if (isGeneratedHeaderLine(trimmed)) continue
+    seenContent = true
+    kept.push(line)
+  }
+  return kept.join('\n').trim()
 }
 
 const pad2 = (n) => String(n).padStart(2, '0')
@@ -371,8 +623,14 @@ async function readIfExists(path) {
  *
  * 常量名字取中性的是因为 `utimes`（写索引水位，见 stampIndexWatermark）碰到的
  * 也是同一组瞬时错误码，两处共用同一个重试预算。
+ *
+ * 预算取 25 次、退避封顶 40ms：`RENAME` 要等的是"读句柄关掉"那一下，窗口由
+ * 读者决定而不是由我们决定。真实工作区里 `buildDigest` / `memory_search` 会在
+ * 一次 recap 重写期间连续读同一份文件，CI 上曾出现 10 次预算被整段吃光、
+ * 最后把一次正常的 recap 重写降级成 EPERM；总等待上限约 0.6s，仍远短于一次
+ * 工具调用的可接受延迟。
  */
-const TRANSIENT_RETRY_ATTEMPTS = 10
+const TRANSIENT_RETRY_ATTEMPTS = 25
 async function writeFileAtomic(path, text) {
   const temp = `${path}.tmp-${process.pid}-${Date.now()}`
   try {
@@ -390,7 +648,7 @@ async function writeFileAtomic(path, text) {
         const code = error?.code
         const transient = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
         if (!transient || attempt >= TRANSIENT_RETRY_ATTEMPTS - 1) throw error
-        await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+        await new Promise((resolve) => setTimeout(resolve, Math.min(40, 2 + attempt * 2)))
       }
     }
   } catch (error) {
@@ -523,7 +781,10 @@ async function scaffoldDocs(dir, state, config) {
  * （里面是真实路径，路径里出现旧插件名时改写它就等于改用户的目录名）。
  */
 function isGeneratedHeaderLine(line) {
-  return /^> 由 (?:workspace-memory|dsh-memory) 维护：/u.test(line.trimStart())
+  // 冒号可省：早期或手工补写过的骨架行可能只有 `> 由 dsh-memory 维护`。判别靠的是
+  // 被授权的插件名（`workspace-memory` / `dsh-memory`），不是那个冒号；用户写的
+  // `> 由 张三维护：…` 因为插件名对不上，永远不会被误伤。
+  return /^> 由 (?:workspace-memory|dsh-memory) 维护[:：]?/u.test(line.trimStart())
 }
 
 /**
@@ -715,6 +976,8 @@ function sessionStartOf(text) {
  * 容差只有 0.01 ms，比任何真实竞态窗口（一次重建是百毫秒级）小几个数量级。
  */
 const INDEX_WATERMARK_SLACK_MS = 0.01
+/** 水位允许超前墙钟多少毫秒（覆盖平台时间戳量化误差，见 stampIndexWatermark 的注释） */
+const INDEX_WATERMARK_SKEW_ALLOWANCE_MS = 50
 
 /**
  * 索引的 mtime 不是"最后写盘时刻"，而是**水位**：上一次扫描看到的最晚日志 mtime。
@@ -727,9 +990,15 @@ const INDEX_WATERMARK_SLACK_MS = 0.01
  * 向下取整后"已经扫过的日志"会比水位新不到 1 ms，判据就又恒为真了。
  * 水位**不能落到未来**：日志 mtime 会因时钟回拨、快照恢复、共享盘时钟偏差而超前于墙钟，
  * 若把它原样写成水位，之后所有正常时钟写入的日志都会被压在下面 → 永久漏索引。
- * 所以这里统一 clamp 到 `Date.now() + 1`：宁可多扫几次，不可漏行（失败方向必须偏向"多扫"）。
- * `+1` 正好抵消 `Date.now()` 的向下截断（同一毫秒内写下的日志 mtime 会比它大不到 1 ms），
- * 上界因此仍是"同一毫秒内"，不会放大成可观测的漏索引窗口。
+ * 所以这里统一 clamp 到一个远小于"漏索引可观察"量级的容差：宁可多扫几次，不可漏行。
+ *
+ * 容差为什么是 50ms 而不是 1ms：Windows 的文件时间戳量化在系统时钟 tick 上（实测
+ * 写盘后立刻 stat，mtime 最多比 `Date.now()` **超前 1.1ms**，与墙钟的偏差实测可到
+ * ±15ms；200 次写里有 15% 超前 "before + 1ms"）。1ms 的容差因此会把"刚刚才扫过的
+ * 那份日志"当成比水位新，判据恒为真 —— CI 上表现为 `indexNeedsRebuild` 偶发为 true
+ * 的假红，生产上表现为每次装载都白扫一遍索引。50ms 覆盖了平台量化误差，同时把
+ * "水位落在未来"造成的最大抑制窗口压到 50ms：这段时间里落盘的日志只是**暂时**看不
+ * 到（追加路径本来就带 force 兜底），远优于"永久漏行"。
  * 刻意不引入任何时钟全局（`performance` 之类）：那是裸全局，一旦运行时没有或异常，
  * 错误会穿透 reconcile、被 ensureRoot 的 catch 误判成"目录不可写"而把整个工作区的记忆
  * 悄悄搬到 fallback 目录（P2 级降级）。
@@ -738,7 +1007,7 @@ const INDEX_WATERMARK_SLACK_MS = 0.01
  */
 async function stampIndexWatermark(path, mtimeMs) {
   if (!(mtimeMs > 0)) return
-  const seconds = Math.min(mtimeMs, Date.now() + 1) / 1000
+  const seconds = Math.min(mtimeMs, Date.now() + INDEX_WATERMARK_SKEW_ALLOWANCE_MS) / 1000
   for (let attempt = 0; ; attempt += 1) {
     try {
       await utimes(path, seconds, seconds)
@@ -750,7 +1019,7 @@ async function stampIndexWatermark(path, mtimeMs) {
         warn(`索引水位更新失败（下次装载会重扫一次）：${error instanceof Error ? error.message : error}`)
         return
       }
-      await new Promise((resolve) => setTimeout(resolve, 2 + attempt * 2))
+      await new Promise((resolve) => setTimeout(resolve, Math.min(40, 2 + attempt * 2)))
     }
   }
 }
@@ -1065,6 +1334,36 @@ function renderTodoLines(todos) {
     .join('\n')
 }
 
+/**
+ * 待办快照的注入形态：全完成 → 一行；过期 → 一行；否则原文。
+ * 真实工作区里一份 3 天前、10 项全 [x] 的快照会白占 419 字符并误导"手上还有活"。
+ */
+function todoSnapshotForDigest(text, { now = Date.now(), maxAgeDays = 7 } = {}) {
+  const body = docBody(text)
+  if (body === '') return ''
+  const items = body.split(/\r?\n/u).filter((line) => /^- \[[ x~]\] /u.test(line))
+  const pending = items.filter((line) => !line.startsWith('- [x]'))
+  if (items.length > 0 && pending.length === 0) {
+    return `（上一会话的待办已全部完成：${items.length} 项，无未完成项）`
+  }
+  const stamped = /^- 更新：(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/mu.exec(String(text ?? ''))
+  if (stamped !== null) {
+    const at = new Date(
+      Number(stamped[1]),
+      Number(stamped[2]) - 1,
+      Number(stamped[3]),
+      Number(stamped[4]),
+      Number(stamped[5]),
+      Number(stamped[6]),
+    )
+    const ageDays = (now - at.getTime()) / 86400000
+    if (Number.isFinite(ageDays) && ageDays > maxAgeDays) {
+      return `（待办快照已过期：更新于 ${stamped[1]}-${stamped[2]}-${stamped[3]}，未完成 ${pending.length} 项）`
+    }
+  }
+  return body
+}
+
 async function writeTodoSnapshot(state) {
   const todos = state.lastTodos
   if (!Array.isArray(todos) || todos.length === 0) return
@@ -1278,50 +1577,159 @@ async function relevanceHistorySections(state, config, query) {
 }
 
 /**
+ * 注入段落配额表。历史轮次不在表里：它拿"预算减去所有固定段实际用量"的剩余，
+ * 并额外享有 historyReserveRatio 的保底——否则成熟工作区里它恒为 0。
+ */
+const DIGEST_SECTIONS = [
+  { key: 'rootMemory', quota: 2000 },
+  { key: 'memory', quota: 3000 },
+  { key: 'progress', quota: 1600 },
+  { key: 'todos', quota: 900 },
+  { key: 'recap', quota: 700 },
+  { key: 'index', quota: 1200 },
+  { key: 'archives', quota: 600 },
+]
+
+/** 小于这个额度的段落不值得注入（只够装一个省略标记），直接跳过、把额度让给历史。 */
+const MIN_SECTION_CHARS = 60
+
+/**
+ * 把总预算切成"每段上限 + 历史保底"。纯函数，方便自检锁定数字。
+ * 规则：先按 ratio 扣出历史保底，剩余额度按配额表等比缩放（配额表之和大于额度时）。
+ */
+function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
+  const total = Math.max(0, Math.trunc(Number(maxInjectChars) || 0))
+  const ratio = Math.min(Math.max(Number(historyReserveRatio) || 0, 0), 0.8)
+  const reserve = Math.trunc(total * ratio)
+  const docsBudget = Math.max(0, total - reserve)
+  const quotaSum = DIGEST_SECTIONS.reduce((sum, section) => sum + section.quota, 0)
+  const scale = quotaSum > 0 ? Math.min(1, docsBudget / quotaSum) : 0
+  const sections = DIGEST_SECTIONS.map((section) => ({
+    key: section.key,
+    limit: Math.trunc(section.quota * scale),
+  }))
+  const used = sections.reduce((sum, section) => sum + section.limit, 0)
+  return { sections, docsBudget, historyLimit: Math.max(0, total - used) }
+}
+
+/**
  * 组装一段可注入的 <dsh_memory> 文本。
  * 只读取文本文件；任何读取失败都降级为“没有该部分”，绝不抛错。
  * 历史部分由 config.injectMode 决定：relevance（默认，按本轮问题打分）或 recent（最近会话）。
  */
 async function buildDigest(state, config) {
   const { cwd, dir } = state
-  const include = []
+  const query = config.injectMode === 'relevance' ? latestHumanText(state.agent?.session) : ''
+  const head = ['<dsh_memory>', HISTORY_NOTICE, '']
+  const footer = `> 检索更多细节：memory_search；主动记录事实/决定/进度/错误：memory_note。记忆目录：${dir}`
+  const tail = ['', footer, '</dsh_memory>']
+  const overflowMarker = '…（更多历史记录已省略，可用 memory_search 检索）'
+  // 边框也要占字符：正文前后各一个换行，末尾还可能多一个 marker。只扣 head+tail 会让
+  // 严格上限从这几处漏出去，所以先把最坏情况的边框开销整体留出来。
+  const overhead = head.join('\n').length + tail.join('\n').length
+  const bodyBudget = Math.max(0, config.maxInjectChars - overhead - overflowMarker.length - 3)
+  const plan = planBudget(bodyBudget, config.historyReserveRatio)
+  const limitOf = new Map(plan.sections.map((section) => [section.key, section.limit]))
+  const blocks = []
+  let docsUsed = 0
+  const headingOf = (heading) => `## ${escapeMemoryTags(heading)}\n`
+  /**
+   * 这一段真正能用的正文字符数：段配额、剩余文档额度、段间空行与 `## 标题`（含转义）
+   * 都是真实输出，逐项扣掉。pickEntries / clipIndexForDigest 拿到的必须是这个数——
+   * 拿裸段配额会让它们算出一份装不下的正文，最后只能由二次硬裁收场。
+   */
+  const roomOf = (key, heading) => {
+    const gap = blocks.length === 0 ? 0 : '\n\n'.length
+    return Math.min(limitOf.get(key) ?? 0, plan.docsBudget - docsUsed - gap - headingOf(heading).length)
+  }
+  /**
+   * 段落正文判据用“这一段真实能装下的长度”而不是 room：一行 30 字符的提示在 room=49 时
+   * 装得下，只跟 MIN_SECTION_CHARS 比 room 会把它整段丢掉（1000 预算下就是这样变成
+   * “本工作区暂无历史记忆”的）。
+   * `rendered: true` 表示正文已经由 pickEntries / clipIndexForDigest 按各自的省略语义裁过，
+   * 这里**禁止**再叠一次 clipDoc：二次硬裁会把命中条目和“另有 N 条”标记一起剪掉、
+   * 把条目从中间切断，还会让一段里同时出现两种省略标记。只留同语义的 clip() 兜底——
+   * 它只在转义把正文撑长时才真正动手。
+   */
+  const addBlock = (key, heading, body, { rendered = false } = {}) => {
+    const text = escapeMemoryTags(body)
+    if (text === '') return
+    const prefix = headingOf(heading)
+    const gap = blocks.length === 0 ? 0 : '\n\n'.length
+    const room = Math.min(limitOf.get(key) ?? 0, plan.docsBudget - docsUsed - gap - prefix.length)
+    if (room < Math.min(text.length, MIN_SECTION_CHARS)) return
+    const clipped = rendered
+      ? (text.length > room ? clip(text, room - 1) : text)
+      : clipDoc(text, room)
+    blocks.push(`${prefix}${clipped}`)
+    docsUsed += gap + prefix.length + clipped.length
+  }
+
   try {
     if (config.includeWorkspaceMemoryDoc) {
       const rootMemory = await readIfExists(join(cwd, 'MEMORY.md'))
       // 只有骨架/标题的不算内容，避免把空模板注入上下文
       if (docBody(rootMemory) !== '') {
-        include.push(`## 工作区根目录 MEMORY.md（既有约定）\n${clipDoc(rootMemory.trim(), 2000)}`)
+        // 根 MEMORY.md 的 `# 标题` 与插件生成的说明行过去白占了配额：剥掉它们，
+        // `##` 章节与用户手写的引用行保留。
+        addBlock('rootMemory', '工作区根目录 MEMORY.md（既有约定）', stripScaffoldHeader(rootMemory))
       }
     }
+    const memoryHeading = `长期记忆（${config.dirName}/MEMORY.md）`
     const memoryDoc = await readIfExists(join(dir, 'MEMORY.md'))
-    const memoryBody = docBody(memoryDoc)
-    if (memoryBody !== '') {
-      include.push(`## 长期记忆（${config.dirName}/MEMORY.md）\n${clipDoc(memoryBody, 3000)}`)
+    if (docBody(memoryDoc) !== '') {
+      addBlock(
+        'memory',
+        memoryHeading,
+        pickEntries(stripScaffoldHeader(memoryDoc), query, {
+          charLimit: roomOf('memory', memoryHeading),
+          keepHead: 2,
+          keepTail: 3,
+          scoreLimit: 3,
+        }).text,
+        { rendered: true },
+      )
     }
+    const progressHeading = `任务进度（${config.dirName}/PROGRESS.md）`
     const progressDoc = await readIfExists(join(dir, 'PROGRESS.md'))
-    const progressBody = docBody(progressDoc)
-    if (progressBody !== '') {
-      include.push(`## 任务进度（${config.dirName}/PROGRESS.md）\n${clipTail(progressBody, 1600)}`)
+    if (docBody(progressDoc) !== '') {
+      addBlock(
+        'progress',
+        progressHeading,
+        pickEntries(stripScaffoldHeader(progressDoc), query, {
+          charLimit: roomOf('progress', progressHeading),
+          keepHead: 0,
+          keepTail: 3,
+          scoreLimit: 2,
+        }).text,
+        { rendered: true },
+      )
     }
     // 待办快照：最近一次 todo_write 的状态，比翻历史轮次更快看到“手上还有什么”。
     const todosBody = docBody(await readIfExists(join(dir, TODOS_FILE)))
     if (todosBody !== '') {
-      include.push(`## 待办快照（${config.dirName}/TODOS.md）\n${clipDoc(todosBody, 900)}`)
+      addBlock(
+        'todos',
+        `待办快照（${config.dirName}/TODOS.md）`,
+        todoSnapshotForDigest(todosBody, { maxAgeDays: config.todoMaxAgeDays }),
+      )
     }
     // 上次会话摘要：会话结束时由插件确定性生成，直接回答“上次停在哪”。
     const recap = await latestRecap(state)
     if (recap !== null) {
       const recapBody = docBody(recap.text)
-      if (recapBody !== '') {
-        include.push(`## 上次会话摘要（${recap.name}）\n${clipDoc(recapBody, 700)}`)
-      }
+      if (recapBody !== '') addBlock('recap', `上次会话摘要（${recap.name}）`, recapBody)
     }
     // 会话索引：只给“有哪些历史会话”的导航线索，细节仍靠 memory_search 检索。
+    // 注入正文必须是剥掉骨架（`# 标题` 与 `>` 说明行）之后的条目本身：index.md 的表头是
+    // 文件自身的结构，塞进上下文只会重复段标题、白吃宝贵的 index 配额。
+    // 索引按时间正序追加，所以取尾部（最新会话）——clipDoc 会先保最旧的行，正好相反。
+    const indexHeading = '会话索引（日期 会话短id：首条用户输入；细节用 memory_search 检索）'
     const indexBody = docBody(await readIfExists(join(dir, INDEX_FILE)))
     if (indexBody !== '') {
-      include.push(
-        `## 会话索引（日期 slug [完整会话 id]：摘要；细节用 memory_search 检索）\n${clipDoc(indexBody, 1200)}`,
-      )
+      addBlock('index', indexHeading, clipIndexForDigest(indexBody, roomOf('index', indexHeading)), {
+        rendered: true,
+      })
     }
     // 最近归档：人工维护的 docs/ 长文（session-log 之类），只给文件名与标题。
     if (config.archiveDirs.length > 0) {
@@ -1338,35 +1746,41 @@ async function buildDigest(state, config) {
             `- ${dayStamp(new Date(item.mtime))} ${item.rel}：${clip(collapse(title.replace(/^#+\s*/u, '')), 100)}`,
           )
         }
-        include.push(
-          `## 最近归档（${config.archiveDirs.join('、')}；细节用 memory_search 或读文件）\n${archiveLines.join('\n')}`,
+        addBlock(
+          'archives',
+          `最近归档（${config.archiveDirs.join('、')}；细节用 memory_search 或读文件）`,
+          archiveLines.join('\n'),
         )
-      }
-    }
-
-    if (config.injectMode === 'relevance') {
-      const query = latestHumanText(state.agent?.session)
-      const picked = await relevanceHistorySections(state, config, query)
-      if (picked.sections.length > 0) {
-        include.push(picked.mode === 'related' ? RELATED_HEADING : RECENT_HEADING)
-        include.push(...picked.sections)
-      }
-    } else {
-      const sections = await recentHistorySections(state, config)
-      if (sections.length > 0) {
-        include.push(RECENT_HEADING)
-        include.push(...sections)
       }
     }
   } catch (error) {
     warn(`读取工作区记忆失败：${error instanceof Error ? error.message : error}`)
   }
 
-  const footer =
-    `> 检索更多细节：memory_search；主动记录事实/决定/进度/错误：memory_note。` +
-    `记忆目录：${dir}`
+  const fixedText = blocks.join('\n\n')
+  // 历史额度只能有一个真源：总预算减去固定段真实占用（再扣掉拼接用的两个换行）。
+  // `plan.historyLimit` 本身已经包含“配额表没吃满”的部分（= bodyBudget - ΣsectionLimits），
+  // 再把 `unusedDocQuota` 加一遍就是重复计入——大预算下历史段凭空多拿一份额度，硬上限必破。
+  const historyLimit = Math.max(0, bodyBudget - fixedText.length - 2)
+  let historyText = ''
+  try {
+    if (historyLimit >= MIN_SECTION_CHARS) {
+      if (config.injectMode === 'relevance') {
+        const picked = await relevanceHistorySections(state, config, query)
+        if (picked.sections.length > 0) {
+          const heading = picked.mode === 'related' ? RELATED_HEADING : RECENT_HEADING
+          historyText = `${heading}\n\n${picked.sections.join('\n\n')}`
+        }
+      } else {
+        const sections = await recentHistorySections(state, config)
+        if (sections.length > 0) historyText = `${RECENT_HEADING}\n\n${sections.join('\n\n')}`
+      }
+    }
+  } catch (error) {
+    warn(`挑选历史轮次失败：${error instanceof Error ? error.message : error}`)
+  }
 
-  if (include.length === 0) {
+  if (fixedText === '' && historyText === '') {
     return [
       '<dsh_memory>',
       '本工作区暂无历史记忆（dsh-memory 已启用，本轮起自动记录每一轮关键信息）。',
@@ -1375,19 +1789,49 @@ async function buildDigest(state, config) {
     ].join('\n')
   }
 
-  const head = ['<dsh_memory>', HISTORY_NOTICE, '']
-  const tail = ['', footer, '</dsh_memory>']
-  let budget = config.maxInjectChars - (head.join('\n').length + tail.join('\n').length)
-  const kept = []
-  const sections = include.map(escapeMemoryTags)
-  for (const section of sections) {
-    if (budget <= 0) break
-    const piece = budget >= section.length ? section : clip(section, budget)
-    kept.push(piece)
-    budget -= piece.length
+  let truncated = false
+  if (historyText !== '') {
+    // 转义放在裁剪之前：`&lt;dsh_memory&gt;` 比原文长，先转义才对得上预算。
+    const escaped = escapeMemoryTags(historyText)
+    const clipped = clipDoc(escaped, historyLimit)
+    truncated = clipped.length < escaped.length
+    historyText = clipped
+  } else if (plan.historyLimit > 0 && historyLimit < MIN_SECTION_CHARS) {
+    truncated = true
   }
-  if (kept.length < sections.length) kept.push('…（更多历史记录已省略，可用 memory_search 检索）')
-  return [...head, kept.join('\n\n'), ...tail].join('\n')
+
+  const render = () => {
+    const body = [fixedText, historyText].filter((text) => text !== '').join('\n\n')
+    const parts = [...head, body]
+    if (truncated) parts.push(overflowMarker)
+    parts.push(...tail)
+    return parts.join('\n')
+  }
+
+  let digest = render()
+  // 收敛循环：每轮按“实际超出量 + 末尾标记的长度”收缩历史正文，直到真的装得下。
+  // 旧实现只裁一遍、还写死 `- excess - 8`：它比随后加回的省略标记（30 字符 + 换行）还短，
+  // 裁完再渲染又会长回去，硬上限照样破（实测真实工作区 47000 → 47025、58400 → 58700）。
+  while (digest.length > config.maxInjectChars && historyText !== '') {
+    const excess = digest.length - config.maxInjectChars
+    const next = historyText.length - excess - overflowMarker.length - 2
+    historyText = next >= MIN_SECTION_CHARS ? shrinkHistory(historyText, next) : ''
+    truncated = true
+    digest = render()
+  }
+  return digest
+}
+
+/**
+ * 收缩历史段：段标题（`## 相关历史记录…`）是导航锚点，永远保留，只裁正文尾部。
+ * 用 clipTail 而不是 clipDoc：历史段是追加流水，该丢的是“更早的轮次”，
+ * 而且收敛循环会反复调用，clipDoc 的中间省略标记只会让每一轮都换一次切点。
+ */
+function shrinkHistory(text, next) {
+  const headingEnd = text.indexOf('\n\n')
+  const room = headingEnd < 0 ? next : next - headingEnd - 2
+  if (headingEnd < 0 || room <= 0) return clipTail(text, next)
+  return `${text.slice(0, headingEnd)}\n\n${clipTail(text.slice(headingEnd + 2), room)}`
 }
 
 /* ────────────────────────────── 每轮记录 ────────────────────────────── */
@@ -1991,7 +2435,7 @@ export function apply(ctx, rawConfig) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['matches', 'truncated', 'dir'],
+        required: ['matches', 'truncated', 'totalMatches', 'files', 'dir'],
         properties: {
           matches: {
             type: 'array',
@@ -2007,6 +2451,19 @@ export function apply(ctx, rawConfig) {
             },
           },
           truncated: { type: 'boolean' },
+          totalMatches: { type: 'integer' },
+          files: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['file', 'hits'],
+              properties: {
+                file: { type: 'string' },
+                hits: { type: 'integer' },
+              },
+            },
+          },
           dir: { type: 'string' },
         },
       },
@@ -2016,9 +2473,9 @@ export function apply(ctx, rawConfig) {
           text:
             value.matches.length === 0
               ? `没有在工作区记忆中找到匹配项（${value.dir}）`
-              : value.matches
+              : `${value.matches
                   .map((match) => `${match.file}:${match.line}: ${match.text}`)
-                  .join('\n'),
+                  .join('\n')}\n\n（共 ${value.totalMatches} 处命中，返回 ${value.matches.length} 处）`,
         },
       ],
     },
@@ -2030,8 +2487,6 @@ export function apply(ctx, rawConfig) {
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_search requires a live agent session with a workspace')
       const needle = query.toLowerCase()
-      const matches = []
-      let truncated = false
 
       const files = []
       const rootMemory = join(state.cwd, 'MEMORY.md')
@@ -2054,11 +2509,10 @@ export function apply(ctx, rawConfig) {
         for (const item of archives.slice(0, 100)) files.push(item.path)
       }
 
+      // 阶段一：逐文件收集全部命中（不提前截断，否则后面的文件永远轮不到）
+      const perFile = []
+      let totalMatches = 0
       for (const path of files) {
-        if (matches.length >= limit) {
-          truncated = true
-          break
-        }
         let text = ''
         try {
           text = await readIfExists(path)
@@ -2068,20 +2522,37 @@ export function apply(ctx, rawConfig) {
         if (text === '') continue
         const file = displayPath(state.cwd, path)
         const lines = text.split(/\r?\n/u)
+        const hits = []
         for (let i = 0; i < lines.length; i += 1) {
           if (!lines[i].toLowerCase().includes(needle)) continue
-          matches.push({
-            file,
-            line: i + 1,
-            text: clip(collapse(lines[i]), 300),
-          })
-          if (matches.length >= limit) {
-            truncated = true
-            break
-          }
+          hits.push({ file, line: i + 1, text: snippetAround(lines[i], needle) })
         }
+        if (hits.length === 0) continue
+        totalMatches += hits.length
+        perFile.push({ file, hits })
       }
-      return { matches, truncated, dir: state.dir }
+
+      // 阶段二：文件轮转（round-robin），每次每个文件取一条，保证多文件都能出头。
+      // 为什么必须轮转：旧实现"边收边截断"，第一个命中多的文件（例如最新那份会话日志）
+      // 一口气吃满 limit，其它文件即使命中也不会出现在结果里，检索退化成"只看最新文件"。
+      const matches = []
+      for (let round = 0; matches.length < limit; round += 1) {
+        let added = false
+        for (const item of perFile) {
+          if (matches.length >= limit) break
+          if (round >= item.hits.length) continue
+          matches.push(item.hits[round])
+          added = true
+        }
+        if (!added) break
+      }
+      return {
+        matches,
+        truncated: totalMatches > matches.length,
+        totalMatches,
+        files: perFile.map((item) => ({ file: item.file, hits: item.hits.length })),
+        dir: state.dir,
+      }
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -2270,6 +2741,11 @@ export const __test = {
   decayFactor,
   redactSensitive,
   docBody,
+  stripScaffoldHeader,
+  splitMemoryEntries,
+  pickEntries,
+  clipIndexForDigest,
+  snippetAround,
   clip,
   clipDoc,
   clipTail,
@@ -2279,10 +2755,13 @@ export const __test = {
   finalizeRecap,
   writeTodoSnapshot,
   renderTodoLines,
+  todoSnapshotForDigest,
   updateIndexLine,
   parseIndexEntries,
   indexNeedsRebuild,
   reconcileSessionIndex,
   sessionHeader,
   NOTE_TEXT_LIMIT,
+  planBudget,
+  DIGEST_SECTIONS,
 }
