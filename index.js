@@ -238,6 +238,43 @@ function splitMemoryEntries(body) {
   return entries
 }
 
+/**
+ * 一条记忆的键是**标题**：`- <时间> [<标签>] <标题>：<正文>`。
+ *
+ * 同名标题 = 同一条记忆，覆盖时旧行（含手工写下的续行）整块换掉并移到末尾，
+ * 于是文件里的顺序就是"最近确认顺序"，`pickEntries()` 的"最新 3 条"锚点也因此对得上。
+ * 不带标题的条目不参与覆盖，退回老语义：同一份正文出现过就不再写。
+ *
+ * 纯函数（整份文本进 → 整份文本出 + 动作），让自检能直接锁语义，不必开工作区。
+ *
+ * @param {string} current 现有文件全文
+ * @param {{line: string, signature: string, title: string}} note `- 时间 [标签] 正文` 行、`[标签] 正文` 签名、标题键
+ * @returns {{text: string, action: 'created'|'updated'|'duplicate'}}
+ */
+function upsertNoteEntry(current, { line, signature, title }) {
+  const text = String(current ?? '')
+  // 只吞掉"最后那个换行终止符"：表头后的空行、条目之间的空行都是排版，不该被顺手抹掉。
+  const body = text.endsWith('\n') ? text.slice(0, -1) : text
+  const lines = body === '' ? [] : body.split(/\r?\n/u)
+  // 键标记带冒号后缀，标题互为前缀时不会误伤（`] 部署：` 不匹配 `] 部署流程：`）。
+  const needle = title === '' ? null : `] ${title}：`
+  const start = needle === null ? -1 : lines.findIndex((item) => item.startsWith('- ') && item.includes(needle))
+  if (start < 0) {
+    const duplicate = lines.some((item) => item.startsWith('- ') && item.includes(signature))
+    if (duplicate) return { text, action: 'duplicate' }
+    return { text: `${[...lines, line].join('\n')}\n`, action: 'created' }
+  }
+  // 条目可能被手工写成多行：吞掉后续所有"非空且不以 `- ` 开头"的续行，
+  // 否则覆盖只换首行、续行会作为半条孤儿留在文件里。
+  let end = start + 1
+  while (end < lines.length && lines[end].trim() !== '' && !lines[end].startsWith('- ')) end += 1
+  const previous = lines.slice(start, end).join('\n')
+  // 同一句话又说一遍不算更新：别让时间戳空转、也别把条目无意义地挪到末尾。
+  if (previous.includes(signature)) return { text, action: 'duplicate' }
+  const rest = [...lines.slice(0, start), ...lines.slice(end)]
+  return { text: `${[...rest, line].join('\n')}\n`, action: 'updated' }
+}
+
 /** 条目被按份额裁剪时，片段短于这个长度就没有信息量：宁可整条丢掉，把额度让给别的条目。 */
 const MIN_ENTRY_FRAGMENT = 80
 
@@ -2324,6 +2361,8 @@ export function apply(ctx, rawConfig) {
     description:
       'Write one durable note into THIS workspace\'s cross-session text memory, so future sessions in the same workspace can recall it. ' +
       'Use it for decisions, constraints, verified facts, task progress, and errors worth remembering across sessions — not for transient chatter. ' +
+      'A note with a `title` is keyed by that title: writing the same title again REPLACES the previous entry in the same file, so keep one short ' +
+      'title per durable fact/decision and re-state it instead of piling up duplicates. Put the conclusion in `text`, the evidence in `reason`. ' +
       'Triggers: 记住, 记录到记忆, 长期记忆, 跨会话, workspace memory, remember this.',
     parameters: {
       type: 'object',
@@ -2332,7 +2371,7 @@ export function apply(ctx, rawConfig) {
       properties: {
         text: {
           type: 'string',
-          description: 'The note body. One concise sentence or a short list; plain text only.',
+          description: 'The conclusion — one concise sentence or a short list; plain text only (superseded when the same title is written again).',
         },
         kind: {
           type: 'string',
@@ -2342,7 +2381,14 @@ export function apply(ctx, rawConfig) {
         },
         title: {
           type: 'string',
-          description: 'Optional short label prefixed to the note.',
+          description:
+            'Stable label that IS the entry key. The same title written again replaces the earlier entry in that file (its text, kind label and ' +
+            'timestamp are rewritten and the entry moves to the end). Omit it for append-only notes, which are only deduplicated by exact text.',
+        },
+        reason: {
+          type: 'string',
+          description:
+            'Optional evidence for the note — the why, the measurement, or how it was verified. Rendered as `（依据：…）` on the entry.',
         },
       },
     },
@@ -2356,15 +2402,19 @@ export function apply(ctx, rawConfig) {
           file: { type: 'string' },
           kind: { type: 'string' },
           truncated: { type: 'boolean' },
+          action: { type: 'string', enum: ['created', 'updated', 'duplicate'] },
+          updated: { type: 'boolean' },
           duplicate: { type: 'boolean' },
         },
       },
       render: (_args, value) => [
         {
           type: 'text',
-          text: `已记录到工作区记忆：${value.file}（${value.kind}）${
+          text: `${
+            value.action === 'duplicate' ? '已存在相同内容，跳过写入' : value.action === 'updated' ? '已覆盖同名条目' : '已记录到工作区记忆'
+          }：${value.file}（${value.kind}）${
             value.truncated === true ? `（原文超过 ${NOTE_TEXT_LIMIT} 字符，已截断）` : ''
-          }${value.duplicate === true ? '（已存在相同内容，跳过重复写入）' : ''}`,
+          }`,
         },
       ],
     },
@@ -2375,32 +2425,43 @@ export function apply(ctx, rawConfig) {
       const truncated = raw.length > NOTE_TEXT_LIMIT
       const text = truncated ? `${raw.slice(0, NOTE_TEXT_LIMIT)}…` : raw
       const kind = KINDS.includes(args?.kind) ? args.kind : 'note'
-      const title = typeof args?.title === 'string' ? args.title.trim() : ''
+      // title 是条目的键（同名覆盖），reason 是可选的依据；两者都按单行折叠。
+      const title = typeof args?.title === 'string' ? collapse(args.title) : ''
+      const reason = typeof args?.reason === 'string' ? collapse(args.reason) : ''
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_note requires a live agent session with a workspace')
       const target = kind === 'progress' || kind === 'error' || kind === 'todo' ? 'PROGRESS.md' : 'MEMORY.md'
       const file = join(state.dir, target)
       const label = KIND_LABELS[kind] ?? KIND_LABELS.note
-      const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}`
-      // 查重：同一 kind 下正文完全相同就不重复写，避免同一结论反复占用注入预算。
-      const marker = `[${label}] ${body}`
-      const line = `- ${stamp()} ${marker}\n`
-      // 「读 → 补表头 → 查重 → 追加」必须与迁移这类整份重写共用同一把路径写锁：
-      // 追加本身不会覆盖，但整份写回会把锁外追加的行抹掉，那是静默丢数据。
-      const added = await withPathLock(file, async () => {
+      // 正文 = 结论，依据跟在后面且随覆盖一起更新。
+      const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}${
+        reason !== '' ? `（依据：${reason}）` : ''
+      }`
+      // 签名锁"同一句话不重复写"，title 锁"同名覆盖"。
+      const signature = `[${label}] ${body}`
+      const line = `- ${stamp()} ${signature}`
+      // 「读 → 补表头 → 覆盖/追加」必须与迁移这类整份重写共用同一把路径写锁：
+      // 覆盖本身是整份写回，锁外追加的行会被它静默抹掉。
+      const outcome = await withPathLock(file, async () => {
         const current = await readIfExists(file)
         // 骨架文件可能已由新会话创建；只有缺失或为空时才补表头。
-        if (current.trim() === '') await writeFileAtomic(file, docHeader(target, state))
-        const duplicate = current
-          .split(/\r?\n/u)
-          .some((item) => item.startsWith('- ') && item.includes(marker))
-        if (duplicate) return false
-        await appendFile(file, line, 'utf8')
-        return true
+        const base = current.trim() === '' ? docHeader(target, state) : current
+        const next = upsertNoteEntry(base, { line, signature, title })
+        if (next.action === 'duplicate') return next
+        await writeFileAtomic(file, next.text)
+        return next
       })
-      if (added) await refreshDigest(state)
-      return { ok: true, file: displayPath(state.cwd, file), kind, truncated, duplicate: added === false }
+      if (outcome.action !== 'duplicate') await refreshDigest(state)
+      return {
+        ok: true,
+        file: displayPath(state.cwd, file),
+        kind,
+        truncated,
+        action: outcome.action,
+        updated: outcome.action === 'updated',
+        duplicate: outcome.action === 'duplicate',
+      }
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -2593,6 +2654,7 @@ export function apply(ctx, rawConfig) {
           'query',
           'origin',
           'delegationDepth',
+          'notes',
         ],
         properties: {
           dir: { type: 'string' },
@@ -2612,6 +2674,19 @@ export function apply(ctx, rawConfig) {
           // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
           origin: { type: 'string' },
           delegationDepth: { type: 'integer' },
+          // 条目卫生：带标题的条目才能被同名覆盖，无标题的只会堆叠；重复标题是"下次写只会覆盖到一条"的键。
+          notes: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['entries', 'titled', 'untitled', 'duplicateTitleCount', 'duplicateTitles'],
+            properties: {
+              entries: { type: 'integer' },
+              titled: { type: 'integer' },
+              untitled: { type: 'integer' },
+              duplicateTitleCount: { type: 'integer' },
+              duplicateTitles: { type: 'array', items: { type: 'string' } },
+            },
+          },
         },
       },
       render: (_args, value) => [
@@ -2626,6 +2701,13 @@ export function apply(ctx, rawConfig) {
             `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
             `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
             `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
+            `记忆条目：共 ${value.notes.entries} 条（带标题 ${value.notes.titled} / 无标题 ${value.notes.untitled}）${
+              value.notes.untitled > 0 ? '；无标题条目只追加、不会被同名覆盖' : ''
+            }${
+              value.notes.duplicateTitleCount > 0
+                ? `；同名键重复 ${value.notes.duplicateTitleCount} 个（下次写该键只会覆盖一条，建议手工合并）：${value.notes.duplicateTitles.join('、')}`
+                : ''
+            }`,
             '—— 注入内容 ——',
             value.digest,
           ].join('\n'),
@@ -2639,6 +2721,10 @@ export function apply(ctx, rawConfig) {
       await refreshDigest(state)
       const memoryBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'MEMORY.md')), 'utf8')
       const progressBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'PROGRESS.md')), 'utf8')
+      const notes = noteHygiene(
+        await readIfExists(join(state.dir, 'MEMORY.md')),
+        await readIfExists(join(state.dir, 'PROGRESS.md')),
+      )
       const sessions = (await listSessionFiles(join(state.dir, 'sessions'))).length
       const digest = state.digest ?? ''
       return {
@@ -2658,6 +2744,7 @@ export function apply(ctx, rawConfig) {
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
         origin: state.origin ?? 'unknown',
         delegationDepth: state.delegationDepth ?? 0,
+        notes,
       }
     },
     presentCall: () => ({ card: 'generic', title: '查看工作区记忆', kind: 'read' }),
@@ -2696,6 +2783,56 @@ export function apply(ctx, rawConfig) {
     statesBySession.clear()
     recapsBySession.clear()
     memoryRootCache.clear()
+  }
+}
+
+/** 条目行里的标题：`- <时间> [<标签>] <标题>：<正文>`，标题取到第一个冒号为止。 */
+const NOTE_TITLE = /^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u
+
+/**
+ * 条目卫生统计（`memory_status` 用）：回答"标题这个键有没有被用起来"。
+ *
+ * 口径与 `upsertNoteEntry()` 的键标记同一套：条目 = `- ` 开头的行；标题 = `[标签] ` 之后到
+ * **第一个冒号**为止的部分。所以"重复标题"就是"下次写这个键只会覆盖到其中一条"的那些键，
+ * 需要人工合并；而同名标题分别落在 `MEMORY.md` / `PROGRESS.md` 里**不算重复**（键的作用域是单文件）。
+ *
+ * @param {string} memoryText `MEMORY.md` 全文
+ * @param {string} progressText `PROGRESS.md` 全文
+ * @returns {{entries: number, titled: number, untitled: number, duplicateTitleCount: number, duplicateTitles: string[]}}
+ */
+function noteHygiene(memoryText, progressText) {
+  let entries = 0
+  let titled = 0
+  let untitled = 0
+  const counts = new Map()
+  for (const [file, text] of [
+    ['MEMORY.md', memoryText],
+    ['PROGRESS.md', progressText],
+  ]) {
+    for (const line of String(text ?? '').split(/\r?\n/u)) {
+      if (!line.startsWith('- ')) continue
+      entries += 1
+      const title = (line.match(NOTE_TITLE) ?? [])[1]?.trim() ?? ''
+      if (title === '') {
+        untitled += 1
+        continue
+      }
+      titled += 1
+      const key = `${file}\u0000${title}`
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+  }
+  const duplicated = [...counts.entries()].filter(([, count]) => count > 1)
+  return {
+    entries,
+    titled,
+    untitled,
+    duplicateTitleCount: duplicated.length,
+    // 只给前 5 个：这是给人看的线索，不是完整清单（要全文用 memory_search）。
+    duplicateTitles: duplicated.slice(0, 5).map(([key, count]) => {
+      const [file, title] = key.split('\u0000')
+      return `${file}：${title}（${count} 条）`
+    }),
   }
 }
 
@@ -2743,6 +2880,8 @@ export const __test = {
   docBody,
   stripScaffoldHeader,
   splitMemoryEntries,
+  upsertNoteEntry,
+  noteHygiene,
   pickEntries,
   clipIndexForDigest,
   snippetAround,
