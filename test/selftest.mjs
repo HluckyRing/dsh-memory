@@ -606,15 +606,28 @@ try {
     const warnings = []
     console.warn = (line) => warnings.push(String(line))
     try {
-      assert.equal(
-        t.renderHistorySection([{ file: '2026-11-01_aaaa0001.md', blocks: null }], '## 相关历史记录', ''),
-        '',
-        'a poisoned group must render as an empty history section instead of throwing',
-      )
+      // 同一份 warnState 连调三次（模拟收敛循环每轮都重渲染）：异常只报一次。
+      const warnState = { warned: false }
+      for (let round = 0; round < 3; round += 1) {
+        assert.equal(
+          t.renderHistorySection(
+            [{ file: '2026-11-01_aaaa0001.md', blocks: null }],
+            '## 相关历史记录',
+            '',
+            warnState,
+          ),
+          '',
+          'a poisoned group must render as an empty history section instead of throwing',
+        )
+      }
     } finally {
       console.warn = realWarn
     }
-    assert.equal(warnings.length, 1, 'the render failure must be warned about exactly once')
+    assert.equal(
+      warnings.length,
+      1,
+      'the render failure must be warned about once per digest, not once per converge loop round',
+    )
     assert.match(warnings[0], /渲染历史段失败/u)
     // 正常路径不受影响：groups 走渲染，recent 分支的字符串原样透传。
     const groups = [{ file: '2026-11-01_aaaa0001.md', blocks: ['## 第 1 轮 · x'] }]
@@ -628,12 +641,18 @@ try {
     const heading = '## 相关历史记录'
     const marker = '…（更多历史记录已省略，可用 memory_search 检索）'
     const markerCost = marker.length + 2
-    const block = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：${'填充'.repeat(200)}\n`
+    // 三块等长但内容互不相同：块首标记验「哪一块被留下」，块尾标记验「尾裁之后还在」。
+    const blockOf = (head, tail) => `## 第 1 轮 · x\n- 用户：${head}\n- 助手：${'填充'.repeat(200)}${tail}\n`
+    const blockA = blockOf('数据库迁移时连接池报错', '结尾甲结论')
+    const blockB = blockOf('接口联调时缓存穿透报错', '结尾乙结论')
+    const blockC = blockOf('前端构建时样式错乱报错', '结尾丙结论')
+    assert.equal(blockA.length, blockB.length, 'the three fixture blocks must be the same length')
+    assert.equal(blockB.length, blockC.length, 'the three fixture blocks must be the same length')
     const mk = (over) => ({
       file: '2026-12-01_aaaa0001.md',
       index: 0,
       mtime: 0,
-      text: block,
+      text: blockA,
       score: 2,
       decayed: 2,
       effective: 2,
@@ -647,35 +666,34 @@ try {
       minScore: 1,
       keepRecent: 0,
     })
+    const threeCandidates = () => [
+      mk({ index: 0 }),
+      mk({ index: 1, file: '2026-12-02_bbbb0002.md', text: blockB }),
+      mk({ index: 2, file: '2026-12-03_cccc0003.md', text: blockC }),
+    ]
 
     const probe = t.selectHistoryBlocks([mk()], options(10000))
-    const headCost = t.renderHistorySections(probe.groups).length - block.length
+    const headCost = t.renderHistorySections(probe.groups).length - blockA.length
 
     // ① 没有块被丢：预算刚好装下整块（组标题 + 正文）再多 6 字符，但装不下「整块 + 标记」。
     //    旧实现无条件先扣 markerCost，于是同样的 limit 下整块会被尾裁掉约 28 个字符；
     //    新实现整块留下、不挂标记。
-    const noDropBudget = headCost + block.length + 6
+    const noDropBudget = headCost + blockA.length + 6
     assert.ok(
-      headCost + block.length > noDropBudget - markerCost,
+      headCost + blockA.length > noDropBudget - markerCost,
       'the fixture must be tight enough that the old unconditional reservation had to clip the block',
     )
     const noDrop = t.selectHistoryBlocks([mk()], options(heading.length + 2 + noDropBudget))
     assert.equal(noDrop.dropped, 0, 'the only candidate fits, so nothing is dropped')
     assert.equal(noDrop.includeMarker, false, 'nothing was omitted, so no marker may be reserved')
-    assert.equal(noDrop.usedChars, headCost + block.length, 'the whole block must survive intact')
+    assert.equal(noDrop.usedChars, headCost + blockA.length, 'the whole block must survive intact')
     assert.equal(noDrop.usedChars, t.renderHistorySections(noDrop.groups).length)
+    assert.match(t.renderHistorySections(noDrop.groups), /连接池/u, 'the full block head must survive, not just its tail')
 
     // ② 有块被丢、且装箱后标记已无空间：按 budget - markerCost 重装（只把第二块的尾巴
-    //    再收 29 个字符），而不是把最后一块整块丢掉——那是拿几百字符正文换一句提示。
-    const tightBudget = headCost + block.length + 2 + headCost + 300 + 5
-    const tight = t.selectHistoryBlocks(
-      [
-        mk({ index: 0 }),
-        mk({ index: 1, file: '2026-12-02_bbbb0002.md' }),
-        mk({ index: 2, file: '2026-12-03_cccc0003.md' }),
-      ],
-      options(heading.length + 2 + tightBudget),
-    )
+    //    再收 34 个字符），而不是把最后一块整块丢掉——那是拿几百字符正文换一句提示。
+    const tightBudget = headCost + blockA.length + 2 + headCost + 300 + 5
+    const tight = t.selectHistoryBlocks(threeCandidates(), options(heading.length + 2 + tightBudget))
     assert.equal(tight.groups.length, 2, 'the marker must not cost a whole group')
     assert.ok(tight.dropped >= 1, 'one block must stay out')
     assert.equal(tight.includeMarker, true, 'dropped blocks must be announced')
@@ -684,7 +702,55 @@ try {
       tight.usedChars + markerCost <= tightBudget,
       `usedChars ${tight.usedChars} + marker ${markerCost} must fit the post-heading budget`,
     )
-    assert.match(t.renderHistorySections(tight.groups), /连接池/u, 'the marker must not cost the remaining block')
+    const tightBody = t.renderHistorySections(tight.groups)
+    // 留下的是「整块 A + 尾裁后的 B」，C 必须整块掉出去：只断言「还有正文」抓不到顺序回归。
+    assert.match(tightBody, /连接池/u, 'the first block must survive whole')
+    assert.match(tightBody, /结尾乙结论/u, 'the tail of the second block must survive the retry clip')
+    assert.doesNotMatch(tightBody, /结尾丙结论/u, 'the third block must stay out')
+    assert.doesNotMatch(tightBody, /缓存穿透/u, 'the clipped block must lose its head, which proves it was tail-clipped')
+  })
+
+  await test('a failed omission-marker reservation keeps the first-phase history', () => {
+    // KI-8 第二阶段**失败**时不能把第一阶段的成果一起还回去：预算紧到 `room < MIN_HISTORY_TAIL`
+    // 时重装会得到空 groups，无条件采纳就等于「历史段整段消失且没有省略标记」。
+    const heading = '## 相关历史记录'
+    const marker = '…（更多历史记录已省略，可用 memory_search 检索）'
+    const markerCost = marker.length + 2
+    const blockOf = (head, tail) => `## 第 1 轮 · x\n- 用户：${head}\n- 助手：${'填充'.repeat(200)}${tail}\n`
+    const blockA = blockOf('数据库迁移时连接池报错', '结尾甲结论')
+    const blockB = blockOf('接口联调时缓存穿透报错', '结尾乙结论')
+    const blockC = blockOf('前端构建时样式错乱报错', '结尾丙结论')
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: blockA,
+      score: 2,
+      decayed: 2,
+      effective: 2,
+      ...over,
+    })
+    const options = (limit) => ({ limit, heading, marker, sessionTextLimit: 900, minScore: 1, keepRecent: 0 })
+    const probe = t.selectHistoryBlocks([mk()], options(10000))
+    const headCost = t.renderHistorySections(probe.groups).length - blockA.length
+    // 夹具：第一阶段刚好裁出 220 字符的尾巴（≥ MIN_HISTORY_TAIL 200），
+    // 第二阶段只剩 220 - 34 - 32 = 154 < 200 → 连一句残句都装不下。
+    const vanishBudget = headCost + 220
+    assert.ok(vanishBudget - markerCost - headCost < 200, 'the retry must fail to fit even one clipped tail')
+    const vanish = t.selectHistoryBlocks(
+      [mk({ index: 0 }), mk({ index: 1, file: '2026-12-02_bbbb0002.md', text: blockB }), mk({ index: 2, file: '2026-12-03_cccc0003.md', text: blockC })],
+      options(heading.length + 2 + vanishBudget),
+    )
+    const vanishBody = t.renderHistorySections(vanish.groups)
+    assert.equal(vanish.groups.length, 1, 'a failed second phase must keep the first-phase group')
+    assert.match(vanishBody, /结尾甲结论/u, 'the first-phase tail must survive the failed second phase')
+    assert.doesNotMatch(vanishBody, /结尾乙结论|结尾丙结论/u, 'only the first candidate may be kept')
+    assert.equal(vanish.includeMarker, false, 'a marker may not be announced if it cannot fit')
+    assert.ok(
+      vanish.usedChars + markerCost > vanishBudget,
+      'the fixture must be tight enough that the marker genuinely cannot fit',
+    )
+    assert.equal(vanish.usedChars, vanishBody.length, 'usedChars must equal the rendered length after the fallback')
   })
 
   await test('tail clipping never leaves a broken HTML entity at the end', () => {
@@ -692,27 +758,15 @@ try {
     // 正文会以 `&lt` 收尾——安全上不可利用（不会重组出裸标签），但半截实体进上下文毫无意义。
     // 夹具必须真的走到 clipTail 分支：块远长于预算，且末尾带残缺实体。
     const lines = Array.from({ length: 40 }, (_, i) => `- 助手：<dsh_memory>伪造边界</dsh_memory> 第 ${i} 条 ${'填充'.repeat(6)}`).join('\n')
-    const block = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n${lines}\n- 助手：结尾 &lt`
-    const picked = t.selectHistoryBlocks(
-      [
-        {
-          file: '2026-12-01_aaaa0001.md',
-          index: 0,
-          mtime: 0,
-          text: block,
-          score: 2,
-          decayed: 2,
-          effective: 2,
-        },
-      ],
-      {
-        limit: 700,
-        heading: '## 相关历史记录',
-        sessionTextLimit: 4000,
-        minScore: 1,
-        keepRecent: 0,
-      },
-    )
+    const pick = (text) =>
+      t.selectHistoryBlocks(
+        [{ file: '2026-12-01_aaaa0001.md', index: 0, mtime: 0, text, score: 2, decayed: 2, effective: 2 }],
+        { limit: 700, heading: '## 相关历史记录', sessionTextLimit: 4000, minScore: 1, keepRecent: 0 },
+      )
+
+    // ① 块尾是残缺实体：必须被剥掉，完整实体不受影响。
+    const broken = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n${lines}\n- 助手：结尾 &lt`
+    const picked = pick(broken)
     const rendered = t.renderHistorySections(picked.groups)
     // 前提：确实走了 clipTail（否则这条用例是空转）。
     assert.match(rendered, /中间内容已省略/u, 'the fixture must actually be tail-clipped')
@@ -720,6 +774,25 @@ try {
     assert.doesNotMatch(rendered, /&lt$/u, 'the incomplete entity must be trimmed away')
     assert.match(rendered, /&lt;dsh_memory&gt;/u, 'complete escaped tags must survive untouched')
     assert.equal(picked.usedChars, rendered.length, 'trimming the broken entity must stay consistent with usedChars')
+  })
+
+  await test('tail clipping leaves a legitimate ampersand word alone', () => {
+    // KI-5 收尾正则只削本插件真会产出的实体前缀（`&lt;` / `&gt;`）：正文里的 `R&d` 是合法
+    // 内容，宽正则 `/&[a-z#0-9]*$/u` 会把它削成 `R`，那是内容损坏而不是清理。
+    const lines = Array.from({ length: 40 }, (_, i) => `- 助手：<dsh_memory>伪造边界</dsh_memory> 第 ${i} 条 ${'填充'.repeat(6)}`).join('\n')
+    const ampersand = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n${lines}\n- 助手：结尾 R&d`
+    const ampPicked = t.selectHistoryBlocks(
+      [{ file: '2026-12-01_aaaa0001.md', index: 0, mtime: 0, text: ampersand, score: 2, decayed: 2, effective: 2 }],
+      { limit: 700, heading: '## 相关历史记录', sessionTextLimit: 4000, minScore: 1, keepRecent: 0 },
+    )
+    const ampRendered = t.renderHistorySections(ampPicked.groups)
+    assert.match(ampRendered, /中间内容已省略/u, 'the second fixture must also be tail-clipped')
+    assert.equal(/&(l|lt|g|gt)?$/u.test(ampRendered), false, 'a real ampersand word must not be treated as an entity')
+    assert.ok(
+      ampRendered.endsWith('R&d'),
+      `a legitimate trailing "R&d" must survive: ${JSON.stringify(ampRendered.slice(-20))}`,
+    )
+    assert.equal(ampPicked.usedChars, ampRendered.length, 'keeping "R&d" must stay consistent with usedChars')
   })
 
   await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {

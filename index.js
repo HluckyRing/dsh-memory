@@ -1504,8 +1504,10 @@ function renderHistorySections(groups) {
  * 异常必须在这里就地兜住：三个调用点（空工作区判定、收敛循环、最终 assemble）都在
  * `buildDigest()` 外层 try 之外，沿调用链抛出去会让整份 digest 不生成（连固定段都没了），
  * 而正确语义只是「渲染失败 = 历史段为空」。
+ * `warnState` 由调用方按「一次 digest 装配」传入（形如 `{ warned: false }`）：收敛循环会
+ * 反复调它，同一个异常只该报一次，否则日志会被同一条堆栈刷满。
  */
-function renderHistorySection(groups, heading, recentText) {
+function renderHistorySection(groups, heading, recentText, warnState = { warned: false }) {
   try {
     if (Array.isArray(groups) && groups.length > 0) {
       const rendered = renderHistorySections(groups)
@@ -1513,7 +1515,10 @@ function renderHistorySection(groups, heading, recentText) {
     }
     return typeof recentText === 'string' ? recentText : ''
   } catch (error) {
-    warn(`渲染历史段失败（本次只丢历史段）：${error instanceof Error ? error.message : error}`)
+    if (!warnState.warned) {
+      warnState.warned = true
+      warn(`渲染历史段失败（本次只丢历史段）：${error instanceof Error ? error.message : error}`)
+    }
     return ''
   }
 }
@@ -1617,10 +1622,11 @@ function selectHistoryBlocks(candidates, options) {
         const blocks = groups.get(item.file) ?? []
         // clipTail 会在起点后 120 字符内有换行时把起点前移，返回值可能短于 room：
         // 按实际长度记账，usedChars 才等于真实注入长度（否则是虚高值）。
-        // 它作用在**已转义**的文本上，可能把 `&lt;` 切成 `&l…` 这样的碎实体。安全上不可
+        // 它作用在**已转义**的文本上，可能把 `&lt;` 切成 `&lt` 这样的碎实体。安全上不可
         // 利用（不会重组出裸标签），但半截实体进上下文毫无意义，所以收尾把不完整的实体
-        // 残片去掉：`/&[a-z#0-9]*$/u` 只在「& 之后全是实体名字符且没有 `;`」时命中。
-        const tail = clipTail(body, room).replace(/&[a-z#0-9]*$/u, '')
+        // 残片去掉。只认本插件真会产出的两个实体（`&lt;` / `&gt;`）的不完整前缀：
+        // 宽成 `[a-z#0-9]*` 会把用户正文里的 `R&d` 削成 `R`（那是合法内容，不是实体）。
+        const tail = clipTail(body, room).replace(/&(l|lt|g|gt)?$/u, '')
         if (tail !== '') {
           blocks.push(tail)
           groups.set(item.file, blocks)
@@ -1638,12 +1644,19 @@ function selectHistoryBlocks(candidates, options) {
   // 第二阶段：确认「确实有块被丢」才为标记腾空间。腾空间的做法是按
   // `budget - markerCost` **重装一次**（等价于从尾部最小幅度收缩被裁的残块），而不是把
   // 最后一块整块丢掉：一块正文有 200~900 字符，为了一句 34 字符的「还有更多」丢掉它
-  // 是纯亏损。装完仍然放不下标记（例如连一块都装不下的极端预算）就不挂标记，
-  // 也不去动已经装进去的正文。
+  // 是纯亏损。重装只有在**仍然留下块**时才采纳：预算紧到重装后连一句残句都装不下时
+  //（`room < MIN_HISTORY_TAIL`），采纳它等于把第一阶段已经装好的正文一起还回去、
+  // 历史段整段消失——那种情况保留第一阶段成果、只是不挂标记。
   let includeMarker = packed.groups.size > 0 && packed.dropped > 0 && markerCost > 0
   if (includeMarker && packed.used + markerCost > budget) {
-    packed = pack(Math.max(0, budget - markerCost))
-    includeMarker = packed.groups.size > 0 && packed.dropped > 0 && packed.used + markerCost <= budget
+    const retry = pack(Math.max(0, budget - markerCost))
+    const retryUsable = retry.groups.size > 0 && retry.dropped > 0 && retry.used + markerCost <= budget
+    if (retryUsable) {
+      packed = retry
+      includeMarker = true
+    } else {
+      includeMarker = false
+    }
   }
 
   result.groups = [...packed.groups.entries()].map(([file, blocks]) => ({ file, blocks }))
@@ -2030,8 +2043,11 @@ async function buildDigest(state, config) {
    * renderHistorySection()（见上方注释），这里只把 buildDigest 的三个状态绑进去。
    * 过去 historyGroups 与已渲染的 historyText 靠手工双写同步，收敛循环里还要再把
    * `${heading}\n\n${rendered}` 模板写一遍——同一份状态两份表示，模板两处写必然漂。
+   * warnState 每次 buildDigest 一份，保证同一个渲染异常在收敛循环里只报一次。
    */
-  const renderHistory = () => renderHistorySection(historyGroups, historyHeading, recentHistoryText)
+  const historyRenderWarnState = { warned: false }
+  const renderHistory = () =>
+    renderHistorySection(historyGroups, historyHeading, recentHistoryText, historyRenderWarnState)
   try {
     if (historyLimit >= MIN_SECTION_CHARS) {
       if (config.injectMode === 'relevance') {
