@@ -149,12 +149,12 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     recentSessions: 2         # recent 模式：注入最近几个历史会话
     recentTurns: 3            # recent 模式：每个历史会话注入最近几轮
     relevanceScanSessions: 20 # relevance 模式：扫描多少个会话文件
-    relevanceKeepRecent: 1    # relevance 模式：最近块仅在通过分数门槛时才无条件保留
+    relevanceKeepRecent: 1    # relevance 模式：最近块仅在通过分数门槛时才无条件保留；0=不要锚点（恢复旧口径需同时 relevanceMinScore: 0）
     relevanceHalfLifeDays: 30 # relevance 打分的时间衰减半衰期（天）；0 = 不衰减
     relevanceMinScore: 1      # relevance 模式：命中块入选的分数门槛；0 = 旧行为
     relevanceTemplatePenalty: 0.25 # relevance 模式：派发简报类轮次块的降权系数；1 = 关闭
     relevanceAnchorTurns: 1   # 无命中时注入最近几轮作锚点；0 = 整段不注入
-    injectRefresh: turn       # turn=每轮重建（默认）；session=会话开始构建一次（利于前缀缓存）
+    injectRefresh: turn       # turn=每轮重建（默认）；session=会话开始构建一次（利于前缀缓存；历史段查询为空，恒为 anchor 块）
     archiveDirs: []           # 人工归档目录（如 ["docs/session-log"]）：注入最近归档 + 纳入检索
     archiveRecent: 3          # “最近归档”注入几个文件
     todoMaxAgeDays: 7          # 待办快照过期天数
@@ -173,6 +173,10 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | `recent` | 固定取最近 `recentSessions` 个会话 × 每个会话最近 `recentTurns` 轮 | 想完全可预测，或会话之间强连续 |
 
 `relevance` 不调用模型、不增加网络请求，只在本地读文本打分；两种模式共用 `maxInjectChars` 上限。
+
+**`injectRefresh: 'session'` 的已知语义**：注入在 `agent/created` 时构建一次，之后不再刷新，历史段的查询因此恒为空，`relevance` 模式会恒走 anchor 分支——历史段恒为最近 `relevanceAnchorTurns` 块（默认 1）。想保留前缀缓存收益又需要更多上下文，建议同时把 `relevanceAnchorTurns` 调到 3–5。
+
+**恢复 1.2 旧口径**：要「零分块也可能入选、最近块无条件保留」，必须同时设 `relevanceMinScore: 0` **且** `relevanceKeepRecent: 1`；只设 `relevanceKeepRecent: 0` 是「不要锚点」，不是旧行为。
 
 ## 模型工具
 

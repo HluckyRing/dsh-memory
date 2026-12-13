@@ -1514,11 +1514,14 @@ function selectHistoryBlocks(candidates, options = {}) {
   result.dropped = passed.length
 
   const keyOf = (item) => `${item.file}#${item.index}`
-  // 锚点：最近 N 块跳过排名强制入选（仍需先过 minScore 门槛，零分最近块正是要挡掉的那类噪音）
+  // 锚点：最近 N 块跳过排名强制入选（仍需先过 minScore 门槛，零分最近块正是要挡掉的那类噪音）。
+  // mtime 是文件级时间，同一会话里所有块相等，所以必须用 index 降序取尾部——升序取到的是
+  // 这个会话最**早**的几轮，与「最近 N 轮」的名字和文档相反。选完再还原成时间正序供渲染。
   const anchors = passed
     .slice()
-    .sort((a, b) => b.mtime - a.mtime || a.index - b.index)
+    .sort((a, b) => b.mtime - a.mtime || b.index - a.index)
     .slice(0, Math.max(0, Math.trunc(keepRecent) || 0))
+    .sort((a, b) => a.mtime - b.mtime || a.index - b.index)
   const anchorKeys = new Set(anchors.map(keyOf))
   const ranked = passed
     .filter((item) => !anchorKeys.has(keyOf(item)))
@@ -1566,7 +1569,9 @@ function selectHistoryBlocks(candidates, options = {}) {
 
   result.groups = [...groups.entries()].map(([file, blocks]) => ({ file, blocks }))
   result.usedChars = used
-  result.includeMarker = result.dropped > 0 && marker !== ''
+  // 没有任何组就不能挂省略标记：否则装配出一个「更多历史记录已省略」却没有任何历史段的
+  // 悬空标记，模型会以为被省略的内容之前出现过。
+  result.includeMarker = groups.size > 0 && result.dropped > 0 && marker !== ''
   return result
 }
 
@@ -1720,8 +1725,11 @@ async function historyCandidates(state, config, query) {
   }
   const anchor = candidates
     .slice()
-    .sort((a, b) => b.mtime - a.mtime || a.index - b.index)
+    // 先按「最近」取尾部：mtime 降序 + index 降序，同会话里取到的是最后几轮而不是开头几轮。
+    .sort((a, b) => b.mtime - a.mtime || b.index - a.index)
     .slice(0, Math.max(0, config.relevanceAnchorTurns))
+    // 还原时间正序：渲染时最早在前，读起来才是连贯的历史。
+    .sort((a, b) => a.mtime - b.mtime || a.index - b.index)
   return { candidates: anchor, mode: 'anchor' }
 }
 
@@ -1940,7 +1948,17 @@ async function buildDigest(state, config) {
           historyHeading = RECENT_HEADING
           // relevance 分支的转义在 selectHistoryBlocks() 里做；recent 分支不经过选块器，
           // 这里必须自己转义——旧实现是靠装配后整段 escapeMemoryTags 兜的，不能丢掉。
-          historyText = `${RECENT_HEADING}\n\n${escapeMemoryTags(sections.join('\n\n'))}`
+          const escaped = escapeMemoryTags(`${RECENT_HEADING}\n\n${sections.join('\n\n')}`)
+          // recent 分支不再原样拼进 historyText：recentSessions×recentTurns×sessionTextLimit
+          // 默认就是 5400 字符，一旦超过 historyLimit，收敛循环没有 groups 可丢、只剩整段让位，
+          // 历史会无声消失（连「已省略」标记都没有）。恢复 base 的预算执法：按两端裁剪，
+          // 并为装配阶段追加的 overflowMarker 与换行预留空间；真裁了才置标记。
+          if (escaped.length > historyLimit) {
+            historyText = clipDoc(escaped, Math.max(0, historyLimit - overflowMarker.length - 1))
+            historyMarker = true
+          } else {
+            historyText = escaped
+          }
         }
       }
     }
@@ -1975,7 +1993,8 @@ async function buildDigest(state, config) {
     if (rendered === '') historyMarker = false
     digest = assemble()
   }
-  // injectMode: 'recent' 不经过选块器、没有可丢的组：兜底整段让位，保证硬上限不被破。
+  // 兜底整段让位：recent 分支已按 historyLimit 裁剪并预留标记，这里理论上不再触发；
+  // 保留它是为了任何未预见的越界都绝不破硬上限（relevance 侧同理，只是那边通常先丢组）。
   if (digest.length > config.maxInjectChars) {
     historyText = ''
     historyMarker = false
