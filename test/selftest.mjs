@@ -662,6 +662,32 @@ try {
     assert.equal(picked.candidates.length, 1, 'missing relevanceAnchorTurns must fall back to the default of 1')
   })
 
+  await test('an explicit NaN relevanceAnchorTurns falls back to the default anchor count', async () => {
+    const cwd = join(root, 'nan-anchor-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const file = join(dir, 'sessions', '2026-11-12_yyyy0012.md')
+    await writeFile(
+      file,
+      '# 会话记录\n\n- 会话：session-nan-0001\n\n## 第 1 轮 · 10:00\n- 用户：第一次会话的问题\n- 助手：第一次回答\n',
+      'utf8',
+    )
+    await utimes(file, new Date('2026-11-12T10:00:00Z'), new Date('2026-11-12T10:00:00Z'))
+    const state = { cwd, dir, sessionId: 'session-nan-9999' }
+    // `??` 只兜 null / undefined；显式 NaN 会一路走到 Math.max(0, NaN) === NaN，
+    // `.slice(0, NaN)` 同样静默清空锚点。非有限值必须回退默认值 1。
+    const nanConfig = {
+      ...t.resolveConfig({ relevanceScanSessions: 10, relevanceHalfLifeDays: 0 }),
+      relevanceAnchorTurns: Number.NaN,
+    }
+    const picked = await t.historyCandidates(state, nanConfig, '今天几号')
+    assert.equal(picked.mode, 'anchor')
+    assert.equal(
+      picked.candidates.length,
+      1,
+      'an explicit NaN must fall back to the default of 1, not close the anchor branch',
+    )
+  })
+
   await test('an over-high relevanceMinScore falls back to the anchor branch instead of dropping history', async () => {
     const cwd = join(root, 'min-score-workspace')
     const dir = await t.ensureRoot({ cwd, dir: '' }, config)

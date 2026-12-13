@@ -39,7 +39,7 @@
 | `relevanceHalfLifeDays` | number | `30` | 0–3650 | `relevance` 打分的时间衰减半衰期（天）；`0` = 不衰减。老块权重 = 命中数 × 0.5^(年龄天数 / 半衰期) |
 | `relevanceMinScore` | number | `1` | 0–50 | `relevance` 模式：命中块入选的分数门槛（`score >= 门槛` 才进入候选）；`0` = 旧行为（零分块也能入选，回退开关）。门槛高于所有候选的分数时降级到锚点分支（最近 `relevanceAnchorTurns` 轮照常注入），不会把历史段静默清空 |
 | `relevanceTemplatePenalty` | number | `0.25` | 0–1 | `relevance` 模式：派发简报类轮次块的降权系数。块首条 `- 用户：` 行命中 `BRIEF_PATTERN`（任务板/子代理派发的简报原文）时，有效分 = 衰减分 × 该系数；`1` = 关闭降权。只降权不删除 |
-| `relevanceAnchorTurns` | number | `1` | 0–10 | 无命中时注入最近几轮作锚点（标题降级为 `## 最近历史记录（按时间）`）；`0` = 历史段整段不注入 |
+| `relevanceAnchorTurns` | number | `1` | 0–10 | 无命中时（含「有命中但全部低于 `relevanceMinScore`」的情形）注入最近几轮作锚点（标题降级为 `## 最近历史记录（按时间）`）；`0` = 历史段整段不注入 |
 | `injectRefresh` | string | `turn` | `turn` \| `session` | 注入刷新时机：`turn` 每轮重建（相关度跟随本轮问题）；`session` 会话开始构建一次（省重算、利于 prompt 前缀缓存，但相关度不随本轮问题变化）。**注意**：`session` 时历史段查询为空，`relevance` 模式因此恒走 anchor 分支，历史段恒为最近 `relevanceAnchorTurns` 块（默认 1）；需要更多上下文时建议同时调大该值 |
 | `archiveDirs` | string[] | `[]` | 工作区内相对目录，最多 5 个 | 人工归档目录（如 `["docs/session-log"]`）：注入“最近归档”（文件名 + 标题）并纳入 `memory_search`；绝对路径与含 `..` 的写法会被忽略 |
 | `archiveRecent` | number | `3` | 1–10 | “最近归档”注入的文件数 |
