@@ -818,6 +818,23 @@ try {
     // 夹具：每行两个伪标签 `<dsh_memory>`（转义成 `&lt;dsh_memory&gt;`），且第二个标签之后
     // 还有约 180 字符填充——这样「切口落在标签内」时到下一个换行的距离仍 ≥ 120 字符，
     // clipTail() 才不会把起点前移到行首（前移了切口永远碰不到实体，用例就空转了）。
+    // ⓪ 前提自证：下面「实体字母表只有 lt/gt」这条前提，index.js 的 dropEntityFragmentAtCut() 也依赖，
+    //    但仓内没有别的断言钉住它。将来 escapeMemoryTags() 若多产出一种实体（`&amp;` / `&#39;` …），
+    //    这里先红——否则实现按「只认 lt|gt」判定，两边会一起静默失去覆盖。
+    const escapedSample = t.escapeMemoryTags('<dsh_memory></dsh_memory>')
+    const entityNames = [...escapedSample.matchAll(/&([a-z]+|#\d+);/gu)].map((match) => match[1])
+    assert.deepEqual(
+      [...new Set(entityNames)].sort(),
+      ['gt', 'lt'],
+      'escapeMemoryTags() may only emit &lt; / &gt;, and it must escape both',
+    )
+    // 光是上面那条还不够：样本里没有别的可转义字符。这里再钉住「除那两个标签外一个字符都不动」，
+    // 于是多产出 `&#39;` / `&amp;` 这类实体也会当场红（那正是让两边一起失去覆盖的路径）。
+    assert.equal(
+      t.escapeMemoryTags("a&b'c<d>e &amp; &#39; &lt;"),
+      "a&b'c<d>e &amp; &#39; &lt;",
+      'escapeMemoryTags() must not touch anything except the two <dsh_memory> tags',
+    )
     const omit = '…（中间内容已省略，完整内容可用 memory_search 检索）…'
     const lines = Array.from(
       { length: 10 },
@@ -871,11 +888,10 @@ try {
     // 只覆盖了 `t;` / `lt;` 而漏掉它，而它在这个夹具里占全部样本的 1/3（45/137）。
     const semicolonOnly = cases.filter((item) => item.cutIndex === item.semiIndex)
     assert.ok(semicolonOnly.length > 0, 'the fixture must cover the `;`-only fragment case as well')
-    // ① 标记之后不许以残片开头：只有一个 `;` 是残片，`[a-z]{1,8};` / `#数字;` 也是。
-    const dirty = cases.filter(
-      (item) =>
-        item.injected === null || item.injected.startsWith(';') || /^(?:[a-z]{1,8}|#\d{1,8});/u.test(item.injected),
-    )
+    // ① 标记之后不许以残片开头。残片形状由**实体名集合**决定：`&lt;` / `&gt;` 被前切只可能剩下
+    //    `lt;` / `gt;` / `t;`（切口在字母上）或孤零零一个 `;`（切口在分号上），所以谓词也只认这几种
+    //    ——宽成 `[a-z]{1,8};` 会与实现已收窄的 `lt|gt` 判据脱节（也可能把正文 `use;` 误判成残片）。
+    const dirty = cases.filter((item) => item.injected === null || /^(?:(?:lt|gt|t);|;)/u.test(item.injected))
     assert.deepEqual(
       dirty.map((item) => `room=${item.room} raw=${JSON.stringify(item.rawFragment)} injected=${JSON.stringify((item.injected ?? '').slice(0, 12))}`),
       [],
@@ -5185,7 +5201,7 @@ try {
     assert.match(architectureDoc, /memoryRootCache/u, 'ARCHITECTURE must name the per-process root cache behind the load-path trigger')
   })
 
-  await test('the known-issues ledger is machine-checkable and holds no open items', async () => {
+  await test('the known-issues ledger is machine-checkable and its open-item count matches the frozen expectation', async () => {
     // 重要：把「S 不过夜」「只有 M/L 能开放」「关闭必须写版本」这类规则只写在文档里，等于没有闸门——
     // 本补丁之前正是「一行恒真的 grep + 用例筛选器自证」把一条没修完的 KI 写成了已关闭。
     // 这条用例直接读 docs/KNOWN-ISSUES.md，把台账变成可执行断言：列齐全、ID 唯一、取值合法、
@@ -5197,6 +5213,7 @@ try {
     ])
     // 解析：行过滤只要求「trim 后以 `|` 开头」，**不锁 `| KI-` 前缀**——否则 `|KI-14 | … | 开放 | …`
     // 这种没写空格的行走不进解析，开放项就能静默绕过机检（这条逃生口本身也要被测住）。
+    // 故意保守：台账里任何以 `|` 开头的行都会被当成条目行（表格外的示例行会误报），宁误报不漏检。
     const table = ledger
       .split(/\r?\n/u)
       .map((line) => line.trimStart())

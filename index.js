@@ -3183,6 +3183,7 @@ export const __test = {
   pickEntries,
   clipIndexForDigest,
   snippetAround,
+  escapeMemoryTags,
   clip,
   clipDoc,
   clipTail,
