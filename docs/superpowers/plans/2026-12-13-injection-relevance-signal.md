@@ -843,7 +843,7 @@ const state = { cwd, dir: cwd + '/.dsh-memory', sessionId: 'session-probe-0001',
   agent: { session: { deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: q }] }] } } }
 const d = await buildDigest(state, config)
 console.log('total', d.length, '/', config.maxInjectChars)
-console.log((d.slice(d.indexOf('## 相关历史') ).match(/^## 第 \d+ 轮/gu) ?? []).length, 'history blocks')
+console.log((d.slice(d.indexOf('## 相关历史') ).match(/^## 第 \d+ 轮/gmu) ?? []).length, 'history blocks')
 " --input-type=module
 ```
 
@@ -855,17 +855,17 @@ console.log((d.slice(d.indexOf('## 相关历史') ).match(/^## 第 \d+ 轮/gu) ?
 
 1. `total ≤ 8000`
 2. 历史段里的块全部是命中块——把输出粘出来 `grep -E "你正在(审查|复审|实现)一个任务|^## 第 \d+ 轮"`，不该出现简报块
-3. `MEMORY.md` 可见条目数相比改造前不下降（历史段省下的额度会回流给它）
+3. `MEMORY.md` 可见条目数相比改造前不下降、实测持平——历史段省下的额度**不会回流**给它（记忆段仍受 `planBudget` 配额表 × scale 约束）
 
 - [ ] **步骤 4：把复核结论写进任务 7 的 CHANGELOG body**
 
 任务 7 的 commit message body 里用一句实测对照收尾，例如：
 
 ```
-复核（ai_rag_project, 8000 预算）：改造前历史段 3312 字符 / 4 块中 3 块零分；改造后零分块 0。
+复核（ai_rag_project, 8000 预算）：注入总长 7990 → 7905，历史段 3312 → 3086 字符（基线为早先时点记录值；扫描窗口随会话新增漂移，今日 v1.2.0 复跑结构一致但字符数偏低 4–6%）；同样预算内 4 块全部换成命中块，派发简报块 有 → 0（窗口内 16 个简报候选全部降权出局），`MEMORY.md` 可见条目 3 / 21 → 3 / 21 持平（省下的额度没有回流）。
 ```
 
-`docs/superpowers/plans/2026-12-13-injection-relevance-signal.md` 本身不写入运行期数字——计划里的常量（84%、3312、4 块中 3 块）都是改造前已实测的基线值。
+计划里的基线常量（3312、4 块中 3 块等）是早先时点的记录值；引用基线字符数时必须带上窗口漂移注。
 
 ---
 
@@ -945,6 +945,6 @@ git commit -m "docs(release): v1.3.0 注入相关性优化（零分块过滤 + �
 
 - [ ] `npm run check` 全绿（语法 + 密钥扫描 + 自检）
 - [ ] `grep -n "relevanceHistorySections\|shrinkHistory" index.js` 无输出
-- [ ] 真实工作区复核：历史段零分块 = 0 块，总长 ≤ `maxInjectChars`
+- [ ] 真实工作区复核：历史段只剩通过门槛的命中块（零分块为 0 是双重过滤的结构性保证，不作为独立证据），派发简报块 = 0，总长 ≤ `maxInjectChars`；`MEMORY.md` 可见条目持平（历史段省下的额度没有回流）
 - [ ] `relevanceMinScore: 0` 能把行为切回旧口径（零分块重新入选）
 - [ ] `CHANGELOG.md` 里 `relevanceKeepRecent` 的语义变更被显式登记

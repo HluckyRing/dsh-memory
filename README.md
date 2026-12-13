@@ -28,7 +28,7 @@ DSH 开新会话时，agent 对上一个会话聊了什么一无所知：为什�
 | 主动记录 | 模型调用 `memory_note` | 写进 `MEMORY.md`（事实/决定/偏好）或 `PROGRESS.md`（进度/错误/待办）；**带 `title` 的条目按标题唯一，同名再写是覆盖而不是堆叠** |
 | 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里按关键字检索，返回 `文件:行号: 内容` |
 | 查看状态 | 模型调用 `memory_status` | 显示记忆目录、会话数、以及新会话将看到的确切注入内容 |
-| 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，同样的字符预算装更相关的内容 |
+| 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，**零分过滤 + 派发简报降权**，同样的字符预算装更相关的内容 |
 | 会话索引 | 自动，幂等重建 `index.md`（会话首轮落盘 + 会话结束；装载时仅对该工作区的第一个会话） | 日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入（完整 id 才是主键），让新会话发现超出扫描范围的更早历史；同一会话跨日多份日志只保留一行、按会话开始时间排序 |
 | 会话摘要 | 自动，会话结束（`agent/disposed`） | 轮数 / 首末问 / 最后结论 / 状态写入 `recaps/`，下次会话注入“上次会话摘要” |
 | 待办快照 | 自动，收到 `todo/write` | root 会话把最近待办写成 `TODOS.md`，开工就能看到“手上还有什么” |
@@ -149,8 +149,11 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     recentSessions: 2         # recent 模式：注入最近几个历史会话
     recentTurns: 3            # recent 模式：每个历史会话注入最近几轮
     relevanceScanSessions: 20 # relevance 模式：扫描多少个会话文件
-    relevanceKeepRecent: 1    # relevance 模式：始终保留最近几块（上下文连贯）
+    relevanceKeepRecent: 1    # relevance 模式：最近块仅在通过分数门槛时才无条件保留
     relevanceHalfLifeDays: 30 # relevance 打分的时间衰减半衰期（天）；0 = 不衰减
+    relevanceMinScore: 1      # relevance 模式：命中块入选的分数门槛；0 = 旧行为
+    relevanceTemplatePenalty: 0.25 # relevance 模式：派发简报类轮次块的降权系数；1 = 关闭
+    relevanceAnchorTurns: 1   # 无命中时注入最近几轮作锚点；0 = 整段不注入
     injectRefresh: turn       # turn=每轮重建（默认）；session=会话开始构建一次（利于前缀缓存）
     archiveDirs: []           # 人工归档目录（如 ["docs/session-log"]）：注入最近归档 + 纳入检索
     archiveRecent: 3          # “最近归档”注入几个文件
@@ -160,13 +163,13 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     injectSubagents: false    # 是否也向子代理会话注入记忆
 ```
 
-全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
+全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`relevanceMinScore`、`relevanceTemplatePenalty`、`relevanceAnchorTurns`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ### 注入方式：recent 与 relevance
 
 | 模式 | 如何挑选历史 | 适合 |
 | --- | --- | --- |
-| `relevance`（默认） | 用本轮用户输入做**本地关键词打分**：中文按相邻二字、英文按词，对所有历史轮次块打分，取分高的块；最近 1 块始终保留；查询为空或全部 0 分时自动退回 `recent` | 长期项目、历史会话多，想在同样的字符预算里装更相关的内容 |
+| `relevance`（默认） | 用本轮用户输入做**本地关键词打分**：中文按相邻二字、英文按词，对所有历史轮次块打分，只取过 `relevanceMinScore` 门槛的块；派发简报类块按 `relevanceTemplatePenalty` 降权；最近 `relevanceKeepRecent` 块仅在过门槛时无条件保留；全部 0 分时降级为最近 `relevanceAnchorTurns` 轮作锚点（标题 `## 最近历史记录（按时间）`） | 长期项目、历史会话多，想在同样的字符预算里装更相关的内容 |
 | `recent` | 固定取最近 `recentSessions` 个会话 × 每个会话最近 `recentTurns` 轮 | 想完全可预测，或会话之间强连续 |
 
 `relevance` 不调用模型、不增加网络请求，只在本地读文本打分；两种模式共用 `maxInjectChars` 上限。

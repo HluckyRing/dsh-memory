@@ -35,8 +35,11 @@
 | `recentSessions` | number | `2` | 0–10 | `recent` 模式：注入最近几个历史会话 |
 | `recentTurns` | number | `3` | 1–10 | `recent` 模式：每个历史会话注入最近几轮 |
 | `relevanceScanSessions` | number | `20` | 1–200 | `relevance` 模式：最多扫描多少个会话文件 |
-| `relevanceKeepRecent` | number | `1` | 0–5 | `relevance` 模式：无条件保留的最近轮次块数量，保证上下文连贯 |
+| `relevanceKeepRecent` | number | `1` | 0–5 | `relevance` 模式：无条件保留的最近轮次块数量，保证上下文连贯。**语义变更（1.3.0）：仅当该块通过 `relevanceMinScore` 门槛时才无条件保留**；`0` = 不保留锚点 |
 | `relevanceHalfLifeDays` | number | `30` | 0–3650 | `relevance` 打分的时间衰减半衰期（天）；`0` = 不衰减。老块权重 = 命中数 × 0.5^(年龄天数 / 半衰期) |
+| `relevanceMinScore` | number | `1` | 0–50 | `relevance` 模式：命中块入选的分数门槛（`score >= 门槛` 才进入候选）；`0` = 旧行为（零分块也能入选，回退开关） |
+| `relevanceTemplatePenalty` | number | `0.25` | 0–1 | `relevance` 模式：派发简报类轮次块的降权系数。块首条 `- 用户：` 行命中 `BRIEF_PATTERN`（任务板/子代理派发的简报原文）时，有效分 = 衰减分 × 该系数；`1` = 关闭降权。只降权不删除 |
+| `relevanceAnchorTurns` | number | `1` | 0–10 | 无命中时注入最近几轮作锚点（标题降级为 `## 最近历史记录（按时间）`）；`0` = 历史段整段不注入 |
 | `injectRefresh` | string | `turn` | `turn` \| `session` | 注入刷新时机：`turn` 每轮重建（相关度跟随本轮问题）；`session` 会话开始构建一次（省重算、利于 prompt 前缀缓存，但相关度不随本轮问题变化） |
 | `archiveDirs` | string[] | `[]` | 工作区内相对目录，最多 5 个 | 人工归档目录（如 `["docs/session-log"]`）：注入“最近归档”（文件名 + 标题）并纳入 `memory_search`；绝对路径与含 `..` 的写法会被忽略 |
 | `archiveRecent` | number | `3` | 1–10 | “最近归档”注入的文件数 |
@@ -51,7 +54,7 @@
 ## 注入截断策略
 
 - `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段额度时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）。整条装不下时先按**份额**把每条裁成片段（命中条目把窗口对准命中词，保证片段里看得见关键词）；份额短于 80 字符才按「打分条目 → 尾锚点 → 头锚点」的顺序整条剔除。被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。段内**只有这一种省略标记**（渲染结果不再叠 `中间内容已省略`），段落长度严格不超过该段可用额度（标记也算在里面）。工作区根 `MEMORY.md` 先剥掉插件生成的 `> 由 … 维护：` 行与首个 H1 标题（`##` 章节与**用户手写的引用行**保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
-- 历史轮次块超过 `sessionTextLimit` 时保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态。
+- 历史轮次块超过 `sessionTextLimit` 时单块保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态；但历史段**在预算层面不再整段走 `clipDoc`**——`selectHistoryBlocks()` 按相关度名次贪心装箱，放不下时残量 ≥ `MIN_HISTORY_TAIL`（200）才 `clipTail` 收尾，否则整块放弃，超硬上限时按**组**从尾丢弃。
 - 被省略的内容仍可用 `memory_search` 检索原始文件；注入块内来自文件的 `<dsh_memory>` / `</dsh_memory>` 会被转义成 HTML 实体，不能伪造块边界。
 
 ## 典型组合
