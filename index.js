@@ -239,24 +239,33 @@ function clipTail(text, max) {
 
 /**
  * 去掉 clipTail() 切口处留下的转义实体残片。clipTail() 是**前切**（保留尾部），切口可能落在
- * 转义实体中间：转义后的 `&lt;` 被切成 `t;` / `lt;`，于是省略标记后面紧跟半截实体
- * （`t;` / `lt;` / `gt;` / `amp;` / `#39;` 之类）。安全上不可利用（不会重组出裸
- * 标签），但半截实体进上下文毫无意义。
+ * 转义实体中间：`&lt;` 会被切成 `t;` / `lt;`，甚至只剩一个 `;`，于是省略标记后面紧跟半截实体
+ * （如 `;dsh_memory&gt;…`）。安全上不可利用（不会重组出裸标签），但半截实体进上下文毫无意义。
  *
- * 剪口位置只有选块器知道，而 clipTail() 被多条路径共用、不该为这个局部需求改签名，
- * 所以在这里就地清理：只认「省略标记紧跟 1~6 个字母或 #数字 + ;」这个精确形状，
- * 且只在省略标记**正后面**这一处生效。代价是正文恰好以「1~6 个小写字母 + ;」开头时
- * 那几个字符会被当成残片削掉——但真实实体的名字只有 lt / gt / amp / #数字，切口又必然
- * 落在它们中间，所以这个形状在标记之后基本不可能是正常内容；`R&d;` 这类正文不在标记后，不受影响。
+ * 判据必须**按切口位置**算，不能靠「标记后面那截文本长什么样」去猜：残片最小时只有一个 `;`，
+ * 而「标记后紧跟 1~8 个字母 + `;`」这种宽判据又会把正文里合法的 `use;` / `note;` 一并削掉。
+ * clipTail() 的返回值恒是 body 的后缀，所以切口 = `body.length - 正文长度`；从切口往回找 `&`、
+ * 再往后找 `;`，中间若正好是一个完整实体名，就精确删掉 `body.slice(cutIndex, semi + 1)`。
+ * 剪口位置只有选块器知道，而 clipTail() 被 clipDoc 等多条路径共用、不该为这个局部需求改签名。
  */
-function dropLeadingEntityFragment(text) {
-  const value = String(text ?? '')
+function dropEntityFragmentAtCut(clipped, source) {
+  const value = String(clipped ?? '')
+  const body = String(source ?? '')
   const prefix = `${OMIT_MARKER}\n`
   if (!value.startsWith(prefix)) return value
   const rest = value.slice(prefix.length)
-  const fragment = /^(?:[a-z]{1,6}|#\d{1,6});/u.exec(rest)
-  if (fragment === null) return value
-  const kept = rest.slice(fragment[0].length)
+  // 只处理「确实是 body 的后缀切口」的输入：长度或内容对不上就原样返回，绝不猜。
+  const cutIndex = body.length - rest.length
+  if (cutIndex <= 0 || !body.endsWith(rest)) return value
+  // 切口之前最近的 `&`，和它之后第一个 `;`：只有「`&` 在切口前、`;` 在切口上或之后」才是
+  // 被切开的实体（`;` 正好落在切口上时残片就是孤零零一个 `;`）。实体名不是
+  // `[a-z]{1,8}` / `#[0-9]{1,8}` 就只是正文里的普通 `&` / `;`，一个字都不动。
+  const amp = body.lastIndexOf('&', cutIndex - 1)
+  if (amp < 0) return value
+  const semi = body.indexOf(';', amp + 1)
+  if (semi < 0 || semi < cutIndex) return value
+  if (!/^(?:[a-z]{1,8}|#\d{1,8})$/u.test(body.slice(amp + 1, semi))) return value
+  const kept = rest.slice(semi + 1 - cutIndex)
   // 残片后面什么都不剩 = 这块没有正文可言：返回空串让调用方按「没装下」处理，
   // 而不是往上下文里塞一行光秃秃的省略标记。
   return kept === '' ? '' : `${prefix}${kept}`
@@ -1654,9 +1663,10 @@ function selectHistoryBlocks(candidates, options) {
         // 它作用在**已转义**的文本上，两端的切口都可能切碎转义实体：收尾侧用下面的正则
         // 去掉不完整实体（只认本插件真会产出的两个实体 `&lt;` / `&gt;` 的不完整前缀，
         // 宽成 `[a-z#0-9]*` 会把用户正文里的 `R&d` 削成 `R`——那是合法内容，不是实体）；
-        // 起点侧的残片形状完全不同（省略标记后面紧跟 `t;` 之类），交给
-        // dropLeadingEntityFragment() 处理。
-        const tail = dropLeadingEntityFragment(clipTail(body, room).replace(/&(l|lt|g|gt)?$/u, ''))
+        // 起点侧的残片形状完全不同（省略标记后面紧跟 `t;` / `lt;` / 甚至只有一个 `;`），
+        // 而且没法靠形状安全识别（宽判据会削掉正文里的 `use;`），所以按**切口位置**精确清理：
+        // dropEntityFragmentAtCut() 从 body 与裁剪结果反推切口，只删被切开的那截实体。
+        const tail = dropEntityFragmentAtCut(clipTail(body, room), body).replace(/&(l|lt|g|gt)?$/u, '')
         if (tail !== '') {
           blocks.push(tail)
           groups.set(item.file, blocks)
@@ -3175,7 +3185,7 @@ export const __test = {
   clip,
   clipDoc,
   clipTail,
-  dropLeadingEntityFragment,
+  dropEntityFragmentAtCut,
   displayPath,
   normalizeArchiveDirs,
   updateRecap,

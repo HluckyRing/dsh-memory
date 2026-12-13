@@ -744,12 +744,15 @@ try {
     const options = (limit) => ({ limit, heading, marker, sessionTextLimit: 900, minScore: 1, keepRecent: 0 })
     const probe = t.selectHistoryBlocks([mk()], options(10000))
     const headCost = t.renderHistorySections(probe.groups).length - blockA.length
-    // 夹具：`headCost` 这个测量值是 32 —— 真实组标题 33 字符减去块尾被 trim 掉的 1 个换行；
-    // 选块器按 33 记账，所以第一阶段 room = vanishBudget - 33 = 219，clipTail 刚好裁出 219
+    // `headCost` 这个测量值比真实组标题少 1（块尾换行被 trim 掉），所以单列一个 realHeadCost：
+    // 选块器按它记账，注释里的推导与紧随其后的断言都用同一个口径，别再出现「注释 185、断言 186」。
+    const realHeadCost = probe.usedChars - blockA.trim().length
+    assert.equal(realHeadCost, headCost + 1, 'the fixture arithmetic below assumes the 1-char trim offset')
+    // 夹具：真实组标题 33 字符，第一阶段 room = vanishBudget - 33 = 219，clipTail 刚好裁出 219
     // 字符的尾巴（≥ MIN_HISTORY_TAIL 200）；第二阶段 room = 219 - markerCost 34 = 185 < 200，
     // 连一句残句都装不下。
     const vanishBudget = headCost + 220
-    assert.ok(vanishBudget - markerCost - headCost < 200, 'the retry must fail to fit even one clipped tail')
+    assert.ok(vanishBudget - markerCost - realHeadCost < 200, 'the retry must fail to fit even one clipped tail')
     const vanish = t.selectHistoryBlocks(
       [mk({ index: 0 }), mk({ index: 1, file: '2026-12-02_bbbb0002.md', text: blockB }), mk({ index: 2, file: '2026-12-03_cccc0003.md', text: blockC })],
       options(heading.length + 2 + vanishBudget),
@@ -810,13 +813,12 @@ try {
 
   await test('start-side tail clipping never leaves an html entity fragment after the marker', () => {
     // KI-11：clipTail() 是**前切**（保留尾部），切口也可能落在转义实体中间——转义后的
-    // `&lt;` 会被切成 `t;` / `lt;`，注入正文于是在省略标记之后以残片开头。安全上不可利用
-    // （不会重组出裸标签），但半截实体进上下文毫无意义。
+    // `&lt;` 会被切成 `t;` / `lt;`，甚至只剩下一个 `;`，注入正文于是在省略标记之后以残片开头。
+    // 安全上不可利用（不会重组出裸标签），但半截实体进上下文毫无意义。
     // 夹具：每行两个伪标签 `<dsh_memory>`（转义成 `&lt;dsh_memory&gt;`），且第二个标签之后
     // 还有约 180 字符填充——这样「切口落在标签内」时到下一个换行的距离仍 ≥ 120 字符，
     // clipTail() 才不会把起点前移到行首（前移了切口永远碰不到实体，用例就空转了）。
     const omit = '…（中间内容已省略，完整内容可用 memory_search 检索）…'
-    const entityFragment = /^(?:[a-z]{1,6}|#\d{1,6});/u
     const lines = Array.from(
       { length: 10 },
       (_, i) =>
@@ -829,44 +831,62 @@ try {
     const wide = t.selectHistoryBlocks([candidate], options(100000))
     const body = wide.groups[0].blocks[0]
     const headCost = t.renderHistorySections(wide.groups).length - body.length
-    // 逐点扫 room：只有 clipTail() 真的在实体中间下刀的档位（切出来的残片非空）才进断言——
-    // 用例自己证明切口落在实体中间，不靠写死偏移量；换夹具也不会变成空转。
+    // 判据必须**独立于被测实现**。上一版在测试里复用了实现那条「省略标记后面长什么样」的正则
+    // 去筛样本，于是实现漏掉哪种形状，用例就把那种形状的样本一并筛掉——KI-11 的 `;` 残片正是
+    // 这样漏掉的（137 个「切口在实体内部」的样本里 45 个被筛掉，占 1/3）。这里改成按**切口
+    // 位置**判断：clipTail() 的返回值恒是 body 的后缀，切口 = body.length - 正文长度；再在
+    // body 里独立枚举完整实体，「`&` 在切口前、`;` 在切口上或之后」即「切口落在实体内部」。
+    const entities = [...body.matchAll(/&(?:[a-z]{1,8}|#\d{1,8});/gu)].map((match) => ({
+      start: match.index,
+      semi: match.index + match[0].length - 1,
+    }))
     const cases = []
     for (let room = 250; room <= body.length + 20; room += 1) {
       const clipped = t.clipTail(body, room)
       if (!clipped.startsWith(`${omit}\n`)) continue
       const after = clipped.slice(omit.length + 1)
-      const fragment = entityFragment.exec(after)
-      if (fragment === null) continue
+      if (!body.endsWith(after)) continue
+      const cutIndex = body.length - after.length
+      const hit = entities.find((item) => item.start < cutIndex && item.semi >= cutIndex)
+      if (hit === undefined) continue
       // 选块器里的 room = limit - 段标题 - 2 - 组标题；反推同一个 room 才能对上同一次裁剪。
       const picked = t.selectHistoryBlocks([candidate], options('## 相关历史记录'.length + 2 + headCost + room))
       const tail = picked.groups[0].blocks[0]
       cases.push({
         room,
-        // 裁剪前的样子：省略标记后面紧跟 `t;` / `lt;` 这类残片（报告里的切口证据）。
-        fragment: fragment[0],
-        injected: tail.slice(omit.length + 1),
-        expected: after.slice(fragment[0].length),
+        cutIndex,
+        entityStart: hit.start,
+        semiIndex: hit.semi,
+        // 修复前会漏进正文的那截残片（`t;` / `lt;` / 只有一个 `;`）；只用于自证与报告，不参与筛选。
+        rawFragment: body.slice(cutIndex, hit.semi + 1),
+        injected: tail.startsWith(`${omit}\n`) ? tail.slice(omit.length + 1) : null,
         used: picked.usedChars,
         renderedLength: t.renderHistorySections(picked.groups).length,
       })
     }
     assert.ok(cases.length > 0, 'the fixture must really cut inside an escaped entity, otherwise this case is a no-op')
-    // ① 切口落在实体中间时，注入正文在省略标记之后不许以残片开头。
-    const dirty = cases.filter((item) => entityFragment.test(item.injected))
+    // 夹具自证：切口正好落在实体 `;` 上的那一类（残片只有一个 `;`）必须被覆盖到——上一版就是
+    // 只覆盖了 `t;` / `lt;` 而漏掉它，而它在这个夹具里占全部样本的 1/3（45/137）。
+    const semicolonOnly = cases.filter((item) => item.cutIndex === item.semiIndex)
+    assert.ok(semicolonOnly.length > 0, 'the fixture must cover the `;`-only fragment case as well')
+    // ① 标记之后不许以残片开头：只有一个 `;` 是残片，`[a-z]{1,8};` / `#数字;` 也是。
+    const dirty = cases.filter(
+      (item) =>
+        item.injected === null || item.injected.startsWith(';') || /^(?:[a-z]{1,8}|#\d{1,8});/u.test(item.injected),
+    )
     assert.deepEqual(
-      dirty.map((item) => `room=${item.room} fragment=${item.fragment} injected=${item.injected.slice(0, 12)}`),
+      dirty.map((item) => `room=${item.room} raw=${JSON.stringify(item.rawFragment)} injected=${JSON.stringify((item.injected ?? '').slice(0, 12))}`),
       [],
       'no injected body may start with an escaped-entity fragment after the omission marker',
     )
-    // ② 只削那截残片，不多削一个字符：标记后面的正文必须与裁剪结果完全一致。
-    const overTrimmed = cases.filter((item) => item.injected !== item.expected)
+    // ② 只删被切开的那截实体、不多删一个字符：标记后面剩下的正文必须正好等于实体之后的那段。
+    const overTrimmed = cases.filter((item) => item.injected !== body.slice(item.semiIndex + 1))
     assert.deepEqual(
-      overTrimmed.map((item) => `room=${item.room} injected=${item.injected.slice(0, 12)}`),
+      overTrimmed.map((item) => `room=${item.room} injected=${JSON.stringify((item.injected ?? '').slice(0, 12))}`),
       [],
-      'the cleanup may remove the fragment and nothing else',
+      'the cleanup may remove the split entity and nothing else',
     )
-    // ③ 起点清理必须与记账同步：削掉的那 2~3 个字符不能留在 usedChars 里。
+    // ③ 起点清理必须与记账同步：削掉的几个字符不能留在 usedChars 里。
     const drifted = cases.filter((item) => item.used !== item.renderedLength)
     assert.deepEqual(
       drifted.map((item) => `room=${item.room} used=${item.used} rendered=${item.renderedLength}`),
@@ -875,11 +895,13 @@ try {
     )
     // ④ 清理不许把省略标记本身或全部正文吃掉（那等于把「内容被截断」静默成空）。
     assert.ok(cases.every((item) => item.injected !== ''), 'the cleanup must never leave the marker with no body')
-    // ⑤ 单元级边界：残片之后什么都不剩时返回空串（宁可让这块按「没装下」处理，也不留一行
-    //    光秃秃的省略标记）；不在标记正后面的同样文本一律不动（正文里的 `R&d;` 不是残片）。
-    assert.equal(t.dropLeadingEntityFragment(`${omit}\n#39;`), '', 'a fragment that is the whole tail must collapse to nothing')
-    assert.equal(t.dropLeadingEntityFragment(`${omit}\nt;dsh_memory`), `${omit}\ndsh_memory`, 'only the fragment may be removed')
-    assert.equal(t.dropLeadingEntityFragment('正文里的 R&d; 不是残片'), '正文里的 R&d; 不是残片', 'text outside the marker stays untouched')
+    // ⑤ 单元级边界（按切口位置判定，所以零误伤）：切成多个形态都能修，正文里的 `use;` /
+    //    `R&d;` 一个字都不动，切口之前完整保留的实体也不动。
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\n;dsh`, '前缀&lt;dsh'), `${omit}\ndsh`, 'the `;`-only fragment must go')
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\nlt;dsh`, '前缀&lt;dsh'), `${omit}\ndsh`, 'the `lt;` fragment must go')
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\n;`, '前缀&lt;'), '', 'a fragment that is the whole tail must collapse to nothing')
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\nuse;`, '正文 use;'), `${omit}\nuse;`, 'a legitimate word before `;` must survive intact')
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\n&lt;dsh`, '正文&lt;dsh'), `${omit}\n&lt;dsh`, 'a whole entity at the cut is not a fragment')
   })
 
   await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {
@@ -5158,6 +5180,66 @@ try {
     assert.match(architectureDoc, /memoryRootCache/u, 'ARCHITECTURE must name the per-process root cache behind the load-path trigger')
   })
 
+  await test('the known-issues ledger is machine-checkable and holds no open items', async () => {
+    // 重要：把「S 不过夜」「只有 M/L 能开放」「关闭必须写版本」这类规则只写在文档里，等于没有闸门——
+    // 本补丁之前正是「一行恒真的 grep + 用例筛选器自证」把一条没修完的 KI 写成了已关闭。
+    // 这条用例直接读 docs/KNOWN-ISSUES.md，把台账变成可执行断言：列齐全、ID 唯一、取值合法、
+    // 已关闭的版本必须在 CHANGELOG 里有对应小节，并且**开放条目数必须等于一个写死的期望值**。
+    const readRepo = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8')
+    const [ledger, changelog] = await Promise.all([
+      readRepo('docs/KNOWN-ISSUES.md'),
+      readRepo('CHANGELOG.md'),
+    ])
+    // ① 列必须齐全（少一列，成本/状态这些新维度就会在重构里静默消失）。
+    const header = '| ID | 级别 | 成本 | 状态 | 问题 | 修它的触发条件 |'
+    assert.ok(ledger.includes(header), `the ledger must keep its full column set: ${header}`)
+    const rows = ledger
+      .split(/\r?\n/u)
+      .filter((line) => line.startsWith('| KI-'))
+      .map((line) => line.split('|').slice(1, -1).map((cell) => cell.trim()))
+    assert.ok(rows.length >= 13, `the ledger must keep every entry, found ${rows.length}`)
+    // ② 取值集合按台账**实际用到**的收敛：新增取值要在同一提交里显式放宽这里，不能悄悄写进来。
+    const levels = new Set(['中', '低', '极低', '文档', '杂'])
+    const costs = new Set(['S', 'M', 'L', '—'])
+    const statusOk = (status) =>
+      status === '开放' || status === '不修（有意）' || /^已关闭（v\d+\.\d+\.\d+.*）$/u.test(status)
+    const problems = []
+    const seen = new Set()
+    const open = []
+    for (const cells of rows) {
+      if (cells.length !== 6) {
+        problems.push(`${cells[0]}: expected 6 columns, got ${cells.length}`)
+        continue
+      }
+      const [id, level, cost, status, problem, trigger] = cells
+      if (!/^KI-\d+$/u.test(id)) problems.push(`${id}: id must look like KI-<number>`)
+      if (seen.has(id)) problems.push(`${id}: duplicate id`)
+      seen.add(id)
+      if (!levels.has(level)) problems.push(`${id}: unknown level ${level}`)
+      if (!costs.has(cost)) problems.push(`${id}: unknown cost ${cost}`)
+      if (problem === '') problems.push(`${id}: empty problem cell`)
+      if (!statusOk(status)) problems.push(`${id}: unknown status ${status}`)
+      if (status === '开放') {
+        open.push(id)
+        // 规则 ⑥⑧：S 类不许挂开放，开放条目必须写清楚它等的触发条件。
+        if (cost !== 'M' && cost !== 'L') problems.push(`${id}: an open item must be M or L, not ${cost}`)
+        if (trigger === '') problems.push(`${id}: an open item must state its trigger condition`)
+      }
+      // ③ 状态里写的版本必须真的存在：CHANGELOG 里要有 `## [x.y.z]` 小节。
+      const version = /^已关闭（v(\d+\.\d+\.\d+)/u.exec(status)
+      if (version !== null && !changelog.includes(`## [${version[1]}]`)) {
+        problems.push(`${id}: CHANGELOG has no ## [${version[1]}] section`)
+      }
+    }
+    assert.deepEqual(problems, [], 'the ledger must stay machine-checkable')
+    // ④ 开放存量：这个数字**只允许单调下降**；上调必须在这里改数字并在提交信息里说明理由
+    //    （例如当轮新记入一条 M/L 级发现）。v1.3.3 起应为 0 —— 这就是「清到零」的可执行证明，
+    //    也是「同义状态绕开开放 = 0」那类回退的闸门。
+    const expectedOpenItems = 0
+    assert.deepEqual(open, [], `open ledger items are not allowed to remain: ${open.join(', ')}`)
+    assert.equal(open.length, expectedOpenItems, 'the open-item count must equal the frozen expectation')
+  })
+
   await test('归属门控与表头迁移说明都与实现同一口径', async () => {
     const readRepo = (rel) => readFile(new URL(`../${rel}`, import.meta.url), 'utf8')
     const [indexSource, architectureDoc] = await Promise.all([readRepo('index.js'), readRepo('docs/ARCHITECTURE.md')])
@@ -5488,8 +5570,16 @@ try {
     // 可重复性：所有夹具文件的 mtime 都用 utimes() 钉在写死的日期上，并用 relevanceHalfLifeDays: 0
     // 关掉时间衰减、用 todoMaxAgeDays: 0 + 2020 年的时间戳把待办快照钉在「已过期」一行——
     // 于是这些 digest 与跑测试的日期、时刻完全无关（用例里连跑两次逐字节比对）。
-    const k2cwd = join(root, 'history-structure-workspace')
+    // digest 的 footer 里带记忆目录的绝对路径，而它的长度会进 bodyBudget
+    // （`maxInjectChars - overhead - marker - 3`）——紧预算档的装箱结果因此与机器临时目录的
+    // 长短有关。下面要写死六组 digest 长度，所以先把工作区叶子名补长，把 dir 的总长度钉成常量
+    // （否则同一份夹具在本机与 /tmp 更短的 CI 机器上会得到两个不同的长度，写死的数字必然假红）。
+    const fixedDirLength = 160
+    const nameBase = join(root, 'history-structure-workspace', '.dsh-memory').length
+    assert.ok(nameBase <= fixedDirLength, `TMPDIR is too long for a fixed-length fixture: ${nameBase} > ${fixedDirLength}`)
+    const k2cwd = join(root, `history-structure-workspace${'x'.repeat(fixedDirLength - nameBase)}`)
     const k2dir = await t.ensureRoot({ cwd: k2cwd, dir: '' }, config)
+    assert.equal(k2dir.length, fixedDirLength, 'the fixture must pin the memory dir path length')
     const related = '## 相关历史记录（按本轮问题相关度挑选）'
     const recent = '## 最近历史记录（按时间）'
     const overflow = '…（更多历史记录已省略，可用 memory_search 检索）'
@@ -5646,6 +5736,13 @@ try {
       relevance: { 1000: 0, 4000: 6, 8000: 8 },
       recent: { 1000: 0, 4000: 5, 8000: 5 },
     }
+    // digest 归一化长度（记忆目录路径换成 <memory-dir> 之后）：同一份夹具 + 同一组配置下，
+    // 这六个数字由「固定段配额 + 历史段装箱结果」唯一确定，改任何一处（含悄悄引入 now()）都会变。
+    // （dir 长度已钉成 160，量的是「把记忆目录换成 <memory-dir> 之后」的长度。）
+    const expectedDigestLengths = {
+      relevance: { 1000: 595, 4000: 3627, 8000: 4524 },
+      recent: { 1000: 719, 4000: 3086, 8000: 3086 },
+    }
     // 「完整历史」= 预算放到最大时的历史段：用来判「有省略标记 ⇔ 确有内容被省略」。
     const fullHistory = {}
     for (const injectMode of ['relevance', 'recent']) {
@@ -5673,6 +5770,19 @@ try {
         // 与运行时刻无关：同一夹具连跑两次必须逐字节相同（跨进程一致性另在报告里给证据）。
         assert.equal(await build(budget, injectMode), digest, `${label}: two consecutive builds must be identical`)
         const { history, heading, historyLimit } = splitDigest(digest, budget)
+        // ⑥ digest 的**长度**也写死：`new Date()` / 时间戳 / 排序不稳定都会改变它，而「连跑两次
+        //    相等」是**同一次运行**里的比较——两边会一起漂，抓不到这类回归。
+        //    footer 里带记忆目录的绝对路径，长度随机器与临时目录变化，所以先把目录归一化成占位符，
+        //    写死的数字才跨机器稳定（否则换一台 CI 机器必然假红）。
+        // ⑥ digest 的**长度**也写死：`new Date()` / 时间戳 / 排序不稳定都会改变它，而「连跑两次
+        //    相等」是**同一次运行**里的比较——两边会一起漂，抓不到这类回归。记忆目录的绝对路径
+        //    已在固定夹具里钉成定长，这里再把它归一化成占位符，六个数才跨机器成立。
+        assert.equal(digest.split(k2dir).length - 1, 1, 'the memory dir must appear exactly once for the length check')
+        assert.equal(
+          digest.split(k2dir).join('<memory-dir>').length,
+          expectedDigestLengths[injectMode][budget],
+          `${label}: digest length drifted`,
+        )
         // ② 历史段是否存在：1000 档允许没有（固定段可能吃满预算），有则必须结构完整；
         //    4000/8000 档在固定夹具下必然存在 —— 静默消失正是这条要拦的回归。
         if (budget === 1000) {
@@ -5733,8 +5843,11 @@ try {
         } else {
           // recent 分支不走选块器（整段文本由 clipDoc 两端裁，见 buildDigest 注释），
           // 所以这里锁它自己的两条不变式：不越预算、标记与「确有内容被省略」一致。
+          // recentHistoryText 恒 ≤ historyLimit（要么整段本来就装得下，要么 clipDoc 裁到
+          // historyLimit - overflow.length - 1 再挂标记），所以这里必须卡死 historyLimit 本身，
+          // 多留 marker 的额度等于把 36 字符的越界放过去。
           assert.ok(
-            history.length <= historyLimit + overflow.length + 1,
+            history.length <= historyLimit,
             `${label}: recent history ${history.length} exceeds its budget ${historyLimit}`,
           )
           const omitted = history.length !== fullHistory[injectMode].length
