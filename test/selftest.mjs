@@ -274,6 +274,23 @@ try {
     assert.equal(t.decayFactor(now - 365 * day, now, 0), 1, 'halfLife=0 disables decay')
   })
 
+  await test('relevance config exposes min score, template penalty and anchor turns', () => {
+    const defaults = t.resolveConfig({})
+    assert.equal(defaults.relevanceMinScore, 1, 'zero-score blocks must be gated by default')
+    assert.equal(defaults.relevanceTemplatePenalty, 0.25)
+    assert.equal(defaults.relevanceAnchorTurns, 1)
+    // 回退杠杆：minScore 0 恢复旧行为，penalty 1 关闭降权，anchorTurns 0 关掉锚点段
+    const loose = t.resolveConfig({ relevanceMinScore: 0, relevanceTemplatePenalty: 1, relevanceAnchorTurns: 0 })
+    assert.equal(loose.relevanceMinScore, 0)
+    assert.equal(loose.relevanceTemplatePenalty, 1)
+    assert.equal(loose.relevanceAnchorTurns, 0)
+    // 越界一律夹取，不抛错
+    const clamped = t.resolveConfig({ relevanceMinScore: -3, relevanceTemplatePenalty: 9, relevanceAnchorTurns: -1 })
+    assert.equal(clamped.relevanceMinScore, 0)
+    assert.equal(clamped.relevanceTemplatePenalty, 1)
+    assert.equal(clamped.relevanceAnchorTurns, 0)
+  })
+
   await test('tool error detail is redacted before it reaches the session log', () => {
     const buffer = t.newBuffer(1)
     t.applyEvent(buffer, {

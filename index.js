@@ -76,6 +76,12 @@ const DEFAULTS = {
   relevanceKeepRecent: 1,
   /** relevance 打分的时间衰减半衰期（天）；0 = 不衰减 */
   relevanceHalfLifeDays: 30,
+  /** relevance 模式：块入选的分数门槛；0 = 零分块也入选（旧行为，回退开关） */
+  relevanceMinScore: 1,
+  /** relevance 模式：派发简报类轮次块的降权系数（0~1）；1 = 关闭降权 */
+  relevanceTemplatePenalty: 0.25,
+  /** 无命中时注入最近几轮作锚点；0 = 历史段整段不注入 */
+  relevanceAnchorTurns: 1,
   /** 注入刷新时机：turn=每轮重建（默认，相关度跟随本轮问题）；session=会话开始构建一次（省重算，利于 prompt 前缀缓存） */
   injectRefresh: 'turn',
   /** 人工归档目录（相对工作区根），用于注入“最近归档”并纳入 memory_search；默认空 */
@@ -177,6 +183,9 @@ function resolveConfig(raw) {
     relevanceScanSessions: clampInt(c.relevanceScanSessions, DEFAULTS.relevanceScanSessions, 1, 200),
     relevanceKeepRecent: clampInt(c.relevanceKeepRecent, DEFAULTS.relevanceKeepRecent, 0, 5),
     relevanceHalfLifeDays: clampInt(c.relevanceHalfLifeDays, DEFAULTS.relevanceHalfLifeDays, 0, 3650),
+    relevanceMinScore: clampInt(c.relevanceMinScore, DEFAULTS.relevanceMinScore, 0, 50),
+    relevanceTemplatePenalty: clampFloat(c.relevanceTemplatePenalty, DEFAULTS.relevanceTemplatePenalty, 0, 1),
+    relevanceAnchorTurns: clampInt(c.relevanceAnchorTurns, DEFAULTS.relevanceAnchorTurns, 0, 10),
     injectRefresh: c.injectRefresh === 'session' ? 'session' : 'turn',
     archiveDirs: normalizeArchiveDirs(c.archiveDirs),
     todoMaxAgeDays: clampInt(c.todoMaxAgeDays, DEFAULTS.todoMaxAgeDays, 0, 365),
