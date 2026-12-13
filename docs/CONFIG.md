@@ -37,7 +37,7 @@
 | `relevanceScanSessions` | number | `20` | 1–200 | `relevance` 模式：最多扫描多少个会话文件 |
 | `relevanceKeepRecent` | number | `1` | 0–5 | `relevance` 模式：无条件保留的最近轮次块数量，保证上下文连贯。**语义变更（1.3.0）：仅当该块通过 `relevanceMinScore` 门槛时才无条件保留**；`0` = 不保留锚点。注意 `0` **不是**旧行为回退：要恢复旧口径（零分块也可能入选、最近块无条件保留）需同时设 `relevanceMinScore: 0` **且** `relevanceKeepRecent: 1` |
 | `relevanceHalfLifeDays` | number | `30` | 0–3650 | `relevance` 打分的时间衰减半衰期（天）；`0` = 不衰减。老块权重 = 命中数 × 0.5^(年龄天数 / 半衰期) |
-| `relevanceMinScore` | number | `1` | 0–50 | `relevance` 模式：命中块入选的分数门槛（`score >= 门槛` 才进入候选）；`0` = 旧行为（零分块也能入选，回退开关） |
+| `relevanceMinScore` | number | `1` | 0–50 | `relevance` 模式：命中块入选的分数门槛（`score >= 门槛` 才进入候选）；`0` = 旧行为（零分块也能入选，回退开关）。门槛高于所有候选的分数时降级到锚点分支（最近 `relevanceAnchorTurns` 轮照常注入），不会把历史段静默清空 |
 | `relevanceTemplatePenalty` | number | `0.25` | 0–1 | `relevance` 模式：派发简报类轮次块的降权系数。块首条 `- 用户：` 行命中 `BRIEF_PATTERN`（任务板/子代理派发的简报原文）时，有效分 = 衰减分 × 该系数；`1` = 关闭降权。只降权不删除 |
 | `relevanceAnchorTurns` | number | `1` | 0–10 | 无命中时注入最近几轮作锚点（标题降级为 `## 最近历史记录（按时间）`）；`0` = 历史段整段不注入 |
 | `injectRefresh` | string | `turn` | `turn` \| `session` | 注入刷新时机：`turn` 每轮重建（相关度跟随本轮问题）；`session` 会话开始构建一次（省重算、利于 prompt 前缀缓存，但相关度不随本轮问题变化）。**注意**：`session` 时历史段查询为空，`relevance` 模式因此恒走 anchor 分支，历史段恒为最近 `relevanceAnchorTurns` 块（默认 1）；需要更多上下文时建议同时调大该值 |
@@ -49,7 +49,7 @@
 | `sessionTextLimit` | number | `900` | 120–8000 | 注入时每个历史会话块的上限（字符） |
 | `fallbackDir` | string | `''` | 绝对路径或空 | 工作区不可写时的备用目录；留空 = `~/.dsh/dsh-memory/<工作区名>-<hash>` |
 
-数值字段会被夹在给定区间内（`clampInt`），非法值回退默认值，不会让插件起不来。
+数值字段会被夹在给定区间内（整数走 `clampInt`，`relevanceTemplatePenalty` 这类浮点走 `clampFloat`），非法值回退默认值，不会让插件起不来。
 
 ## 注入截断策略
 

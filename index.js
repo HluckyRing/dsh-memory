@@ -1445,8 +1445,12 @@ function splitTurnBlocks(text) {
 
 function prettySessionName(fileName) {
   const withoutExt = fileName.replace(/\.md$/u, '')
-  const [day, slug] = withoutExt.split('_')
-  return `${day ?? withoutExt}（会话 ${slug ?? '?'}）`
+  // 只切前两段会把文件名里剩下的 `_` 段整段丢掉（插件生成的 slug 是纯十六进制，
+  // 所以正常文件名不受影响）；POSIX 上手工/迁移来的文件名可能带 `<dsh_memory>`，
+  // 丢掉后半段会让「转义文件名」这层防御永远没机会生效。用剩余段拼回完整 slug。
+  const [day, ...rest] = withoutExt.split('_')
+  const slug = rest.length > 0 ? rest.join('_') : '?'
+  return `${day ?? withoutExt}（会话 ${slug}）`
 }
 
 /* ── 相关度挑选：纯本地关键词打分，不调用模型 ── */
@@ -1479,7 +1483,12 @@ function templateWeight(blockText, penalty = 0.25) {
 function renderHistorySections(groups) {
   const list = Array.isArray(groups) ? groups : []
   return list
-    .map(({ file, blocks }) => `### 历史会话 ${prettySessionName(file)}\n${blocks.join('\n\n')}`)
+    // 文件名也要转义：POSIX 上 `sessions/` 里的文件名可以含 `<dsh_memory>`，而
+    // `## 标题` 前缀里的目录名 / recap 文件名 / 归档目录名都已按同一承诺转义。
+    .map(
+      ({ file, blocks }) =>
+        `### 历史会话 ${escapeMemoryTags(prettySessionName(file))}\n${blocks.join('\n\n')}`,
+    )
     .join('\n\n')
 }
 
@@ -1489,7 +1498,10 @@ function renderHistorySections(groups) {
  * 记账一律用 escapeMemoryTags() 之后的长度——装配阶段还会全文转义一次，
  * 先按转义后记账，总长就不可能溢出。
  */
-function selectHistoryBlocks(candidates, options = {}) {
+function selectHistoryBlocks(candidates, options) {
+  // 默认参数只挡 undefined，传 null 会在解构处抛 TypeError；纯函数不抛错的契约
+  // （file / text 缺失都已加固）必须在这里对齐，所以在体内归一化。
+  const opts = options ?? {}
   const {
     limit = 0,
     heading = '',
@@ -1497,7 +1509,7 @@ function selectHistoryBlocks(candidates, options = {}) {
     sessionTextLimit = 900,
     minScore = 1,
     keepRecent = 0,
-  } = options
+  } = opts
   const result = { groups: [], usedChars: 0, dropped: 0, includeMarker: false }
   const total = Math.max(0, Math.trunc(Number(limit) || 0))
   // 省略标记的空间先留出来：装不下时反正要写这句，先扣掉比事后补救简单、也可预测。
@@ -1539,12 +1551,20 @@ function selectHistoryBlocks(candidates, options = {}) {
   for (const item of ordered) {
     if (stopped) break
     const known = groups.has(item.file)
-    const headCost = known ? 0 : `### 历史会话 ${prettySessionName(item.file)}\n`.length
+    // 标题要经 escapeMemoryTags() 再进渲染，记账必须用转义后的长度，否则文件名里带
+    // `<dsh_memory>` 时预算会低估几个字符，usedChars 也就对不上真实渲染长度。
+    const headCost = known
+      ? 0
+      : escapeMemoryTags(`### 历史会话 ${prettySessionName(item.file)}\n`).length
     const groupGap = groups.size === 0 || known ? 0 : 2
     const blockGap = known && groups.get(item.file).length > 0 ? 2 : 0
     const room = budget - used - groupGap - headCost - blockGap
     if (room <= 0) break
     const body = escapeMemoryTags(clipDoc(String(item.text).trim(), sessionTextLimit))
+    // 畸形空块（trim 后没有正文）收进来只会产出一个只有 `### 历史会话 …` 标题、
+    // 没有正文的空组。它通过了 score/file 门槛但因故未收入，按 dropped 的既有定义
+    //（“通过门槛但没被收入”）继续计入，所以这里不递减。
+    if (body === '') continue
     if (body.length <= room) {
       const blocks = groups.get(item.file) ?? []
       blocks.push(body)
@@ -1721,13 +1741,18 @@ async function historyCandidates(state, config, query) {
   if (candidates.length === 0) return { candidates: [], mode: 'related' }
   const maxScore = candidates.reduce((best, item) => Math.max(best, item.score), 0)
   if (maxScore > 0) {
-    return { candidates: candidates.filter((item) => item.score >= config.relevanceMinScore), mode: 'related' }
+    const related = candidates.filter((item) => item.score >= config.relevanceMinScore)
+    // 门槛配得比任何候选的分数都高时，过滤结果为空会让历史段静默消失（连锚点都没有）。
+    // 与「全零命中」同一兜底思路：降级到 anchor 分支，至少给最近一轮上下文。
+    if (related.length > 0) return { candidates: related, mode: 'related' }
   }
   const anchor = candidates
     .slice()
     // 先按「最近」取尾部：mtime 降序 + index 降序，同会话里取到的是最后几轮而不是开头几轮。
     .sort((a, b) => b.mtime - a.mtime || b.index - a.index)
-    .slice(0, Math.max(0, config.relevanceAnchorTurns))
+    // 绕过 resolveConfig() 的裸 config 可能没有这个字段：Math.max(0, undefined) 是 NaN，
+    // `.slice(0, NaN)` 静默返回空数组，等于悄悄关掉锚点兜底。缺字段时回退默认值。
+    .slice(0, Math.max(0, config.relevanceAnchorTurns ?? DEFAULTS.relevanceAnchorTurns))
     // 还原时间正序：渲染时最早在前，读起来才是连贯的历史。
     .sort((a, b) => a.mtime - b.mtime || a.index - b.index)
   return { candidates: anchor, mode: 'anchor' }
@@ -1766,7 +1791,10 @@ function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
     limit: Math.trunc(section.quota * scale),
   }))
   const used = sections.reduce((sum, section) => sum + section.limit, 0)
-  return { sections, docsBudget, historyLimit: Math.max(0, total - used) }
+  // unusedQuota = 配额表没吃满、也没分给历史段的剩余额度（旧名 historyLimit 有误导性：
+  // buildDigest() 从不用它当历史额度，而是按固定段真实占用实测重算——这个名字正是
+  // v1.2.0「额度被重复计入」那个 bug 的根源）。
+  return { sections, docsBudget, unusedQuota: Math.max(0, total - used) }
 }
 
 /**
@@ -1916,13 +1944,28 @@ async function buildDigest(state, config) {
 
   const fixedText = blocks.join('\n\n')
   // 历史额度只能有一个真源：总预算减去固定段真实占用（再扣掉拼接用的两个换行）。
-  // `plan.historyLimit` 本身已经包含“配额表没吃满”的部分（= bodyBudget - ΣsectionLimits），
-  // 再把 `unusedDocQuota` 加一遍就是重复计入——大预算下历史段凭空多拿一份额度，硬上限必破。
+  // `plan.unusedQuota`（旧名 `historyLimit`；含义是「配额表没吃满、也没分给历史段」的
+  // 剩余额度 = bodyBudget - ΣsectionLimits）已经包含“配额表没吃满”的部分，再把
+  // `docsBudget - fixedText.length` 加一遍就是重复计入——大预算下历史段凭空多拿一份额度，硬上限必破。
   const historyLimit = Math.max(0, bodyBudget - fixedText.length - 2)
-  let historyText = ''
   let historyHeading = ''
   let historyGroups = []
+  // recent 不经过选块器，拿到的是一段已经裁好的整段文本；它不是「组」，硬包成
+  // `[{ file, blocks }]` 会凭空造出一个会话边界，所以单独保留一个字符串变量。
+  let recentHistoryText = ''
   let historyMarker = false
+  /**
+   * 历史段的唯一渲染出口：结构化 groups 现算，recent 直接返回裁好的字符串。
+   * 过去 historyGroups 与已渲染的 historyText 靠手工双写同步，收敛循环里还要再把
+   * `${heading}\n\n${rendered}` 模板写一遍——同一份状态两份表示，模板两处写必然漂。
+   */
+  const renderHistory = () => {
+    if (historyGroups.length > 0) {
+      const rendered = renderHistorySections(historyGroups)
+      return rendered === '' ? '' : `${historyHeading}\n\n${rendered}`
+    }
+    return recentHistoryText
+  }
   try {
     if (historyLimit >= MIN_SECTION_CHARS) {
       if (config.injectMode === 'relevance') {
@@ -1940,24 +1983,25 @@ async function buildDigest(state, config) {
         })
         historyGroups = selected.groups
         historyMarker = selected.includeMarker
-        const rendered = renderHistorySections(historyGroups)
-        if (rendered !== '') historyText = `${historyHeading}\n\n${rendered}`
       } else {
         const sections = await recentHistorySections(state, config)
         if (sections.length > 0) {
           historyHeading = RECENT_HEADING
           // relevance 分支的转义在 selectHistoryBlocks() 里做；recent 分支不经过选块器，
           // 这里必须自己转义——旧实现是靠装配后整段 escapeMemoryTags 兜的，不能丢掉。
-          const escaped = escapeMemoryTags(`${RECENT_HEADING}\n\n${sections.join('\n\n')}`)
-          // recent 分支不再原样拼进 historyText：recentSessions×recentTurns×sessionTextLimit
+          const escaped = escapeMemoryTags(`${historyHeading}\n\n${sections.join('\n\n')}`)
+          // recent 分支不再原样拼进历史段：recentSessions×recentTurns×sessionTextLimit
           // 默认就是 5400 字符，一旦超过 historyLimit，收敛循环没有 groups 可丢、只剩整段让位，
           // 历史会无声消失（连「已省略」标记都没有）。恢复 base 的预算执法：按两端裁剪，
           // 并为装配阶段追加的 overflowMarker 与换行预留空间；真裁了才置标记。
           if (escaped.length > historyLimit) {
-            historyText = clipDoc(escaped, Math.max(0, historyLimit - overflowMarker.length - 1))
+            recentHistoryText = clipDoc(
+              escaped,
+              Math.max(0, historyLimit - overflowMarker.length - 1),
+            )
             historyMarker = true
           } else {
-            historyText = escaped
+            recentHistoryText = escaped
           }
         }
       }
@@ -1966,7 +2010,7 @@ async function buildDigest(state, config) {
     warn(`挑选历史轮次失败：${error instanceof Error ? error.message : error}`)
   }
 
-  if (fixedText === '' && historyText === '') {
+  if (fixedText === '' && renderHistory() === '') {
     return [
       '<dsh_memory>',
       '本工作区暂无历史记忆（dsh-memory 已启用，本轮起自动记录每一轮关键信息）。',
@@ -1978,7 +2022,7 @@ async function buildDigest(state, config) {
   // 历史段已在 selectHistoryBlocks() 里按转义后长度装箱，这里的收敛只是防御：
   // 万一固定段被转义撑长而越界，整组丢弃（绝不从块中间切断——那正是本 bug 的老形态）。
   const assemble = () => {
-    const body = [fixedText, historyText].filter((text) => text !== '').join('\n\n')
+    const body = [fixedText, renderHistory()].filter((text) => text !== '').join('\n\n')
     const parts = [...head, body]
     if (historyMarker) parts.push(overflowMarker)
     parts.push(...tail)
@@ -1988,15 +2032,14 @@ async function buildDigest(state, config) {
   let digest = assemble()
   while (digest.length > config.maxInjectChars && historyGroups.length > 0) {
     historyGroups = historyGroups.slice(0, -1)
-    const rendered = renderHistorySections(historyGroups)
-    historyText = rendered === '' ? '' : `${historyHeading}\n\n${rendered}`
-    if (rendered === '') historyMarker = false
+    if (renderHistory() === '') historyMarker = false
     digest = assemble()
   }
   // 兜底整段让位：recent 分支已按 historyLimit 裁剪并预留标记，这里理论上不再触发；
   // 保留它是为了任何未预见的越界都绝不破硬上限（relevance 侧同理，只是那边通常先丢组）。
   if (digest.length > config.maxInjectChars) {
-    historyText = ''
+    historyGroups = []
+    recentHistoryText = ''
     historyMarker = false
     digest = assemble()
   }

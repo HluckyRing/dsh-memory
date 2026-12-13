@@ -524,6 +524,74 @@ try {
     )
   })
 
+  await test('session file names are escaped and accounted for at rendered length', () => {
+    // POSIX 上 `sessions/` 里的文件名可以含 `<dsh_memory>`，而 Windows 建不出这种文件，
+    // 所以直接给纯函数喂一个合成候选。文件名会进 `### 历史会话 …` 标题：不转义就能伪造
+    // 注入块边界；同时 headCost 必须按**转义后**长度记账，否则 usedChars 对不上真实渲染。
+    const mk = (file) => ({
+      file,
+      index: 0,
+      mtime: 0,
+      text: '## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：调小上限\n',
+      score: 2,
+      decayed: 2,
+      effective: 2,
+    })
+    const candidates = [mk('2026-11-01_<dsh_memory>.md')]
+    const picked = t.selectHistoryBlocks(candidates, {
+      limit: 500,
+      heading: '## 相关历史记录',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    })
+    const rendered = t.renderHistorySections(picked.groups)
+    assert.match(rendered, /&lt;dsh_memory&gt;/u, 'the escaped file name must reach the session heading')
+    assert.doesNotMatch(rendered, /<dsh_memory>/u, 'no raw tag may survive in the session heading')
+    // 按转义前长度记账时，标题里的 `<dsh_memory>` 会少算 6 个字符，下面的等式会失败。
+    assert.equal(picked.usedChars, rendered.length, 'headCost must use the escaped heading length')
+  })
+
+  await test('selectHistoryBlocks tolerates null options and null candidates', () => {
+    // 默认参数只挡 undefined；传 null 曾在解构处抛 TypeError，与纯函数不抛错的契约不一致。
+    assert.deepEqual(
+      t.selectHistoryBlocks(null, null),
+      { groups: [], usedChars: 0, dropped: 0, includeMarker: false },
+      'null options/candidates must return an empty result instead of throwing',
+    )
+  })
+
+  await test('a malformed empty block never produces a header-only group', () => {
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: '',
+      score: 2,
+      decayed: 2,
+      effective: 2,
+      ...over,
+    })
+    const options = {
+      limit: 500,
+      heading: '## 相关历史记录',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    }
+
+    const emptyOnly = t.selectHistoryBlocks([mk({ text: '   \n' })], options)
+    assert.equal(emptyOnly.groups.length, 0, 'an empty body must not create a header-only group')
+    assert.equal(emptyOnly.dropped, 1, 'a passed-but-unused block stays counted as dropped')
+
+    // 空块后面还有真块时必须继续装箱：`break` 会让后面的历史整段消失。
+    const real = '## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：调小上限\n'
+    const mixed = t.selectHistoryBlocks([mk({ index: 0 }), mk({ index: 1, text: real })], options)
+    assert.equal(mixed.groups.length, 1)
+    assert.match(t.renderHistorySections(mixed.groups), /连接池/u, 'the empty block must be skipped, not stop packing')
+    assert.equal(mixed.dropped, 1)
+  })
+
   await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {
     const cwd = join(root, 'candidates-workspace')
     const dir = await t.ensureRoot({ cwd, dir: '' }, config)
@@ -572,6 +640,64 @@ try {
 
     const off = await t.historyCandidates(state, t.resolveConfig({ relevanceScanSessions: 10, relevanceAnchorTurns: 0 }), '今天几号')
     assert.equal(off.candidates.length, 0, 'relevanceAnchorTurns: 0 disables the anchor branch')
+  })
+
+  await test('a bare config without relevanceAnchorTurns still keeps one anchor candidate', async () => {
+    const cwd = join(root, 'bare-config-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const file = join(dir, 'sessions', '2026-11-10_wwww0010.md')
+    await writeFile(
+      file,
+      '# 会话记录\n\n- 会话：session-bare-0001\n\n## 第 1 轮 · 10:00\n- 用户：第一次会话的问题\n- 助手：第一次回答\n',
+      'utf8',
+    )
+    await utimes(file, new Date('2026-11-10T10:00:00Z'), new Date('2026-11-10T10:00:00Z'))
+    const state = { cwd, dir, sessionId: 'session-bare-9999' }
+    // 绕过 resolveConfig()：裸 config 里没有 relevanceAnchorTurns。
+    // 旧实现 Math.max(0, undefined) === NaN → slice(0, NaN) → []，锚点兜底被悄悄关掉。
+    const bare = { ...t.resolveConfig({ relevanceScanSessions: 10, relevanceHalfLifeDays: 0 }) }
+    delete bare.relevanceAnchorTurns
+    const picked = await t.historyCandidates(state, bare, '今天几号')
+    assert.equal(picked.mode, 'anchor')
+    assert.equal(picked.candidates.length, 1, 'missing relevanceAnchorTurns must fall back to the default of 1')
+  })
+
+  await test('an over-high relevanceMinScore falls back to the anchor branch instead of dropping history', async () => {
+    const cwd = join(root, 'min-score-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const file = join(dir, 'sessions', '2026-11-11_xxxx0011.md')
+    await writeFile(
+      file,
+      '# 会话记录\n\n- 会话：session-minscore-0001\n\n## 第 1 轮 · 10:00\n- 用户：数据库迁移时连接池报错\n- 助手：把连接池上限调小后解决\n',
+      'utf8',
+    )
+    await utimes(file, new Date('2026-11-11T10:00:00Z'), new Date('2026-11-11T10:00:00Z'))
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-minscore-9999',
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '数据库连接池' }] },
+          ],
+        },
+      },
+    }
+    const cfg = t.resolveConfig({ relevanceScanSessions: 10, relevanceHalfLifeDays: 0, relevanceMinScore: 5 })
+    const hit = await t.historyCandidates(state, cfg, '数据库连接池')
+    // 前提：确实有命中，只是最高分低于门槛（否则测的就不是「过滤后为空」这条路径）。
+    assert.equal(hit.mode, 'anchor', 'an unsatisfiable threshold must degrade to the anchor branch')
+    assert.ok(hit.candidates.length > 0, 'the anchor branch must still yield a candidate')
+    assert.ok(
+      Math.max(...hit.candidates.map((item) => item.score)) < 5,
+      'the fixture must score below the configured threshold',
+    )
+
+    // 端到端：历史段不再静默消失，而是以锚点标题注入。
+    const digest = await t.buildDigest(state, cfg)
+    assert.match(digest, /## 最近历史记录（按时间）/u, 'the fallback must reach the digest, not vanish silently')
+    assert.match(digest, /连接池/u)
   })
 
   await test('injected history never carries zero-score blocks end to end', async () => {
@@ -4280,7 +4406,7 @@ try {
       wide.sections.map((section) => section.limit),
       [1120, 1680, 896, 504, 392, 672, 336],
     )
-    assert.equal(wide.historyLimit, 2400)
+    assert.equal(wide.unusedQuota, 2400)
     assert.equal(wide.docsBudget, 5600)
 
     // 12000 预算
@@ -4289,7 +4415,7 @@ try {
       bigger.sections.map((section) => section.limit),
       [1680, 2520, 1344, 756, 588, 1008, 504],
     )
-    assert.equal(bigger.historyLimit, 3600)
+    assert.equal(bigger.unusedQuota, 3600)
 
     // 极小预算：等比缩到 1000，历史仍拿到 30%
     const tiny = t.planBudget(1000, 0.3)
@@ -4297,19 +4423,19 @@ try {
       tiny.sections.map((section) => section.limit),
       [140, 210, 112, 63, 49, 84, 42],
     )
-    assert.equal(tiny.historyLimit, 300)
+    assert.equal(tiny.unusedQuota, 300)
 
     // ratio=0 锁住旧语义：历史为 0
     const legacy = t.planBudget(8000, 0)
-    assert.equal(legacy.historyLimit, 0)
+    assert.equal(legacy.unusedQuota, 0)
     assert.deepEqual(
       legacy.sections.map((section) => section.limit),
       [1600, 2400, 1280, 720, 560, 960, 480],
     )
 
     // 非法输入不抛错
-    assert.equal(t.planBudget(Number.NaN, 0.3).historyLimit, 0)
-    assert.equal(t.planBudget(8000, 9).historyLimit, 6400)
+    assert.equal(t.planBudget(Number.NaN, 0.3).unusedQuota, 0)
+    assert.equal(t.planBudget(8000, 9).unusedQuota, 6400)
   })
 
   await test('injectRefresh defaults to turn and accepts session', () => {
