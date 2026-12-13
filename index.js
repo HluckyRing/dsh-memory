@@ -237,6 +237,31 @@ function clipTail(text, max) {
   return `${marker}${value.slice(start)}`
 }
 
+/**
+ * 去掉 clipTail() 切口处留下的转义实体残片。clipTail() 是**前切**（保留尾部），切口可能落在
+ * 转义实体中间：转义后的 `&lt;` 被切成 `t;` / `lt;`，于是省略标记后面紧跟半截实体
+ * （`t;` / `lt;` / `gt;` / `amp;` / `#39;` 之类）。安全上不可利用（不会重组出裸
+ * 标签），但半截实体进上下文毫无意义。
+ *
+ * 剪口位置只有选块器知道，而 clipTail() 被多条路径共用、不该为这个局部需求改签名，
+ * 所以在这里就地清理：只认「省略标记紧跟 1~6 个字母或 #数字 + ;」这个精确形状，
+ * 且只在省略标记**正后面**这一处生效。代价是正文恰好以「1~6 个小写字母 + ;」开头时
+ * 那几个字符会被当成残片削掉——但真实实体的名字只有 lt / gt / amp / #数字，切口又必然
+ * 落在它们中间，所以这个形状在标记之后基本不可能是正常内容；`R&d;` 这类正文不在标记后，不受影响。
+ */
+function dropLeadingEntityFragment(text) {
+  const value = String(text ?? '')
+  const prefix = `${OMIT_MARKER}\n`
+  if (!value.startsWith(prefix)) return value
+  const rest = value.slice(prefix.length)
+  const fragment = /^(?:[a-z]{1,6}|#\d{1,6});/u.exec(rest)
+  if (fragment === null) return value
+  const kept = rest.slice(fragment[0].length)
+  // 残片后面什么都不剩 = 这块没有正文可言：返回空串让调用方按「没装下」处理，
+  // 而不是往上下文里塞一行光秃秃的省略标记。
+  return kept === '' ? '' : `${prefix}${kept}`
+}
+
 /** 把追加流水切成条目（以 `- ` 开头，缩进的续行并入上一条）。 */
 function splitMemoryEntries(body) {
   const entries = []
@@ -1507,7 +1532,11 @@ function renderHistorySections(groups) {
  * `warnState` 由调用方按「一次 digest 装配」传入（形如 `{ warned: false }`）：收敛循环会
  * 反复调它，同一个异常只该报一次，否则日志会被同一条堆栈刷满。
  */
-function renderHistorySection(groups, heading, recentText, warnState = { warned: false }) {
+function renderHistorySection(groups, heading, recentText, warnState) {
+  // 默认参数只兜 undefined：调用方传 null 时，catch 里读 `warnState.warned` 会抛 TypeError，
+  // 正好击穿本函数「渲染绝不抛」的唯一承诺，所以统一在体内归一化。传 null 等于「本调用没有
+  // 共享的节流状态」——只保证自己不炸，不假装能跨调用去重。
+  const state = warnState ?? {}
   try {
     if (Array.isArray(groups) && groups.length > 0) {
       const rendered = renderHistorySections(groups)
@@ -1515,8 +1544,8 @@ function renderHistorySection(groups, heading, recentText, warnState = { warned:
     }
     return typeof recentText === 'string' ? recentText : ''
   } catch (error) {
-    if (!warnState.warned) {
-      warnState.warned = true
+    if (!state.warned) {
+      state.warned = true
       warn(`渲染历史段失败（本次只丢历史段）：${error instanceof Error ? error.message : error}`)
     }
     return ''
@@ -1622,11 +1651,12 @@ function selectHistoryBlocks(candidates, options) {
         const blocks = groups.get(item.file) ?? []
         // clipTail 会在起点后 120 字符内有换行时把起点前移，返回值可能短于 room：
         // 按实际长度记账，usedChars 才等于真实注入长度（否则是虚高值）。
-        // 它作用在**已转义**的文本上，可能把 `&lt;` 切成 `&lt` 这样的碎实体。安全上不可
-        // 利用（不会重组出裸标签），但半截实体进上下文毫无意义，所以收尾把不完整的实体
-        // 残片去掉。只认本插件真会产出的两个实体（`&lt;` / `&gt;`）的不完整前缀：
-        // 宽成 `[a-z#0-9]*` 会把用户正文里的 `R&d` 削成 `R`（那是合法内容，不是实体）。
-        const tail = clipTail(body, room).replace(/&(l|lt|g|gt)?$/u, '')
+        // 它作用在**已转义**的文本上，两端的切口都可能切碎转义实体：收尾侧用下面的正则
+        // 去掉不完整实体（只认本插件真会产出的两个实体 `&lt;` / `&gt;` 的不完整前缀，
+        // 宽成 `[a-z#0-9]*` 会把用户正文里的 `R&d` 削成 `R`——那是合法内容，不是实体）；
+        // 起点侧的残片形状完全不同（省略标记后面紧跟 `t;` 之类），交给
+        // dropLeadingEntityFragment() 处理。
+        const tail = dropLeadingEntityFragment(clipTail(body, room).replace(/&(l|lt|g|gt)?$/u, ''))
         if (tail !== '') {
           blocks.push(tail)
           groups.set(item.file, blocks)
@@ -3145,6 +3175,7 @@ export const __test = {
   clip,
   clipDoc,
   clipTail,
+  dropLeadingEntityFragment,
   displayPath,
   normalizeArchiveDirs,
   updateRecap,
