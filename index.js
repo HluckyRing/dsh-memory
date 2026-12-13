@@ -243,9 +243,9 @@ function clipTail(text, max) {
  * （如 `;dsh_memory&gt;…`）。安全上不可利用（不会重组出裸标签），但半截实体进上下文毫无意义。
  *
  * 判据必须**按切口位置**算，不能靠「标记后面那截文本长什么样」去猜：残片最小时只有一个 `;`，
- * 而「标记后紧跟 1~8 个字母 + `;`」这种宽判据又会把正文里合法的 `use;` / `note;` 一并削掉。
+ * 而「标记后紧跟几个字母 + `;`」这种宽判据又会把正文里合法的 `use;` / `note;` 一并削掉。
  * clipTail() 的返回值恒是 body 的后缀，所以切口 = `body.length - 正文长度`；从切口往回找 `&`、
- * 再往后找 `;`，中间若正好是一个完整实体名，就精确删掉 `body.slice(cutIndex, semi + 1)`。
+ * 再往后找 `;`，中间若正好是一个**本插件真会产出的**实体名，就精确删掉 `body.slice(cutIndex, semi + 1)`。
  * 剪口位置只有选块器知道，而 clipTail() 被 clipDoc 等多条路径共用、不该为这个局部需求改签名。
  */
 function dropEntityFragmentAtCut(clipped, source) {
@@ -258,13 +258,14 @@ function dropEntityFragmentAtCut(clipped, source) {
   const cutIndex = body.length - rest.length
   if (cutIndex <= 0 || !body.endsWith(rest)) return value
   // 切口之前最近的 `&`，和它之后第一个 `;`：只有「`&` 在切口前、`;` 在切口上或之后」才是
-  // 被切开的实体（`;` 正好落在切口上时残片就是孤零零一个 `;`）。实体名不是
-  // `[a-z]{1,8}` / `#[0-9]{1,8}` 就只是正文里的普通 `&` / `;`，一个字都不动。
+  // 被切开的实体（`;` 正好落在切口上时残片就是孤零零一个 `;`）。
   const amp = body.lastIndexOf('&', cutIndex - 1)
   if (amp < 0) return value
   const semi = body.indexOf(';', amp + 1)
   if (semi < 0 || semi < cutIndex) return value
-  if (!/^(?:[a-z]{1,8}|#\d{1,8})$/u.test(body.slice(amp + 1, semi))) return value
+  // 实体名必须收窄到 `lt` / `gt`：`escapeMemoryTags()` 只产出这两个，别的 `&word;` 都是用户正文
+  // （`R&d;`、`AT&t;xyz`），宽成 `[a-z]{1,8}` 会把它们当残片削掉——那才是真的内容损坏。
+  if (!/^(?:lt|gt)$/u.test(body.slice(amp + 1, semi))) return value
   const kept = rest.slice(semi + 1 - cutIndex)
   // 残片后面什么都不剩 = 这块没有正文可言：返回空串让调用方按「没装下」处理，
   // 而不是往上下文里塞一行光秃秃的省略标记。

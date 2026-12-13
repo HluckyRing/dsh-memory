@@ -836,7 +836,9 @@ try {
     // 这样漏掉的（137 个「切口在实体内部」的样本里 45 个被筛掉，占 1/3）。这里改成按**切口
     // 位置**判断：clipTail() 的返回值恒是 body 的后缀，切口 = body.length - 正文长度；再在
     // body 里独立枚举完整实体，「`&` 在切口前、`;` 在切口上或之后」即「切口落在实体内部」。
-    const entities = [...body.matchAll(/&(?:[a-z]{1,8}|#\d{1,8});/gu)].map((match) => ({
+    // 实体的「字母表」由 escapeMemoryTags() 决定：它只产出 `&lt;` / `&gt;`，别的 `&word;` 都是
+    // 用户正文（见下面 ⑤ 的 `R&d;` / `AT&t;xyz` 断言），所以这里也只把 lt/gt 当实体。
+    const entities = [...body.matchAll(/&(?:lt|gt);/gu)].map((match) => ({
       start: match.index,
       semi: match.index + match[0].length - 1,
     }))
@@ -895,13 +897,16 @@ try {
     )
     // ④ 清理不许把省略标记本身或全部正文吃掉（那等于把「内容被截断」静默成空）。
     assert.ok(cases.every((item) => item.injected !== ''), 'the cleanup must never leave the marker with no body')
-    // ⑤ 单元级边界（按切口位置判定，所以零误伤）：切成多个形态都能修，正文里的 `use;` /
-    //    `R&d;` 一个字都不动，切口之前完整保留的实体也不动。
+    // ⑤ 单元级边界：切口落在实体内部时按位置精确删除（多个形态都覆盖），切口之外一律不动。
     assert.equal(t.dropEntityFragmentAtCut(`${omit}\n;dsh`, '前缀&lt;dsh'), `${omit}\ndsh`, 'the `;`-only fragment must go')
     assert.equal(t.dropEntityFragmentAtCut(`${omit}\nlt;dsh`, '前缀&lt;dsh'), `${omit}\ndsh`, 'the `lt;` fragment must go')
     assert.equal(t.dropEntityFragmentAtCut(`${omit}\n;`, '前缀&lt;'), '', 'a fragment that is the whole tail must collapse to nothing')
     assert.equal(t.dropEntityFragmentAtCut(`${omit}\nuse;`, '正文 use;'), `${omit}\nuse;`, 'a legitimate word before `;` must survive intact')
     assert.equal(t.dropEntityFragmentAtCut(`${omit}\n&lt;dsh`, '正文&lt;dsh'), `${omit}\n&lt;dsh`, 'a whole entity at the cut is not a fragment')
+    // 实体名只认 `lt` / `gt`：`R&d;`、`AT&t;xyz` 是正文，切口落在里面也必须一字不动
+    // （宽成 `[a-z]{1,8}` 时前者会把整块删空、后者会削掉 `t;`）。
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\nd;`, '正文 R&d;'), `${omit}\nd;`, '`R&d;` must not be treated as an entity')
+    assert.equal(t.dropEntityFragmentAtCut(`${omit}\nt;xyz`, '正文 AT&t;xyz'), `${omit}\nt;xyz`, '`AT&t;xyz` must not be treated as an entity')
   })
 
   await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {
@@ -5190,28 +5195,44 @@ try {
       readRepo('docs/KNOWN-ISSUES.md'),
       readRepo('CHANGELOG.md'),
     ])
-    // ① 列必须齐全（少一列，成本/状态这些新维度就会在重构里静默消失）。
-    const header = '| ID | 级别 | 成本 | 状态 | 问题 | 修它的触发条件 |'
-    assert.ok(ledger.includes(header), `the ledger must keep its full column set: ${header}`)
-    const rows = ledger
+    // 解析：行过滤只要求「trim 后以 `|` 开头」，**不锁 `| KI-` 前缀**——否则 `|KI-14 | … | 开放 | …`
+    // 这种没写空格的行走不进解析，开放项就能静默绕过机检（这条逃生口本身也要被测住）。
+    const table = ledger
       .split(/\r?\n/u)
-      .filter((line) => line.startsWith('| KI-'))
+      .map((line) => line.trimStart())
+      .filter((line) => line.startsWith('|'))
       .map((line) => line.split('|').slice(1, -1).map((cell) => cell.trim()))
+    // ① 表头按**列名**检查（`必需 6 列 ⊆ 实际列`），不锁整行字面量：加一列或换列序不该假红。
+    const headerCells = table[0] ?? []
+    const requiredColumns = ['ID', '级别', '成本', '状态', '问题', '修它的触发条件']
+    for (const column of requiredColumns) {
+      assert.ok(
+        headerCells.includes(column),
+        `the ledger header must keep the ${column} column, got: ${headerCells.join(' / ')}`,
+      )
+    }
+    // 去掉表头与 `|---|` 分隔行后剩下的就是条目行；首列不是 `KI-<数字>` 会被下面的 ID 断言抓到。
+    const rows = table.filter((cells) => cells[0] !== 'ID' && !cells.every((cell) => /^:?-+:?$/u.test(cell)))
     assert.ok(rows.length >= 13, `the ledger must keep every entry, found ${rows.length}`)
     // ② 取值集合按台账**实际用到**的收敛：新增取值要在同一提交里显式放宽这里，不能悄悄写进来。
     const levels = new Set(['中', '低', '极低', '文档', '杂'])
     const costs = new Set(['S', 'M', 'L', '—'])
     const statusOk = (status) =>
       status === '开放' || status === '不修（有意）' || /^已关闭（v\d+\.\d+\.\d+.*）$/u.test(status)
+    const column = Object.fromEntries(requiredColumns.map((name) => [name, headerCells.indexOf(name)]))
     const problems = []
     const seen = new Set()
     const open = []
     for (const cells of rows) {
-      if (cells.length !== 6) {
-        problems.push(`${cells[0]}: expected 6 columns, got ${cells.length}`)
-        continue
+      const id = cells[column.ID] ?? ''
+      if (cells.length !== headerCells.length) {
+        problems.push(`${id}: expected ${headerCells.length} columns, got ${cells.length}`)
       }
-      const [id, level, cost, status, problem, trigger] = cells
+      const level = cells[column['级别']] ?? ''
+      const cost = cells[column['成本']] ?? ''
+      const status = cells[column['状态']] ?? ''
+      const problem = cells[column['问题']] ?? ''
+      const trigger = cells[column['修它的触发条件']] ?? ''
       if (!/^KI-\d+$/u.test(id)) problems.push(`${id}: id must look like KI-<number>`)
       if (seen.has(id)) problems.push(`${id}: duplicate id`)
       seen.add(id)
@@ -5232,12 +5253,15 @@ try {
       }
     }
     assert.deepEqual(problems, [], 'the ledger must stay machine-checkable')
-    // ④ 开放存量：这个数字**只允许单调下降**；上调必须在这里改数字并在提交信息里说明理由
-    //    （例如当轮新记入一条 M/L 级发现）。v1.3.3 起应为 0 —— 这就是「清到零」的可执行证明，
-    //    也是「同义状态绕开开放 = 0」那类回退的闸门。
+    // ④ 开放存量：这个数字**只允许单调下降**；确实需要上调时（例如当轮新记入一条 M/L 级发现），
+    //    改这里的常量并在提交信息里说明理由即可——所以这里**只**断言计数，不再叠一条「必须为空」的
+    //    硬断言：那会让「上调这个数字」变成永远无效的死路（死逃生口本身就是 bug）。
     const expectedOpenItems = 0
-    assert.deepEqual(open, [], `open ledger items are not allowed to remain: ${open.join(', ')}`)
-    assert.equal(open.length, expectedOpenItems, 'the open-item count must equal the frozen expectation')
+    assert.equal(
+      open.length,
+      expectedOpenItems,
+      `the open-item count must equal the frozen expectation (found: ${open.join(', ') || 'none'})`,
+    )
   })
 
   await test('归属门控与表头迁移说明都与实现同一口径', async () => {
@@ -5591,7 +5615,7 @@ try {
       '- 2026-11-01 [事实] 构建用 pnpm，锁文件必须提交',
       '- 2026-11-02 [决定] 历史段预算靠 historyReserveRatio 保底',
       '- 2026-11-03 [偏好] 注释解释为什么而不是做了什么',
-      '- 2026-11-04 [事实] 台账状态只允许四种取值',
+      '- 2026-11-04 [事实] 台账状态只允许三种取值',
       '',
     ].join('\n')
     const progress = [
@@ -5765,24 +5789,10 @@ try {
       for (const budget of [1000, 4000, 8000]) {
         const label = `${injectMode}/${budget}`
         const digest = await build(budget, injectMode)
-        // ① 硬上限。
+        // ① 硬上限 + 与运行时刻无关：同一夹具连跑两次必须逐字节相同（跨进程一致性另在报告里给证据）。
         assert.ok(digest.length <= budget, `${label}: digest ${digest.length} must fit the budget`)
-        // 与运行时刻无关：同一夹具连跑两次必须逐字节相同（跨进程一致性另在报告里给证据）。
         assert.equal(await build(budget, injectMode), digest, `${label}: two consecutive builds must be identical`)
         const { history, heading, historyLimit } = splitDigest(digest, budget)
-        // ⑥ digest 的**长度**也写死：`new Date()` / 时间戳 / 排序不稳定都会改变它，而「连跑两次
-        //    相等」是**同一次运行**里的比较——两边会一起漂，抓不到这类回归。
-        //    footer 里带记忆目录的绝对路径，长度随机器与临时目录变化，所以先把目录归一化成占位符，
-        //    写死的数字才跨机器稳定（否则换一台 CI 机器必然假红）。
-        // ⑥ digest 的**长度**也写死：`new Date()` / 时间戳 / 排序不稳定都会改变它，而「连跑两次
-        //    相等」是**同一次运行**里的比较——两边会一起漂，抓不到这类回归。记忆目录的绝对路径
-        //    已在固定夹具里钉成定长，这里再把它归一化成占位符，六个数才跨机器成立。
-        assert.equal(digest.split(k2dir).length - 1, 1, 'the memory dir must appear exactly once for the length check')
-        assert.equal(
-          digest.split(k2dir).join('<memory-dir>').length,
-          expectedDigestLengths[injectMode][budget],
-          `${label}: digest length drifted`,
-        )
         // ② 历史段是否存在：1000 档允许没有（固定段可能吃满预算），有则必须结构完整；
         //    4000/8000 档在固定夹具下必然存在 —— 静默消失正是这条要拦的回归。
         if (budget === 1000) {
@@ -5853,6 +5863,14 @@ try {
           const omitted = history.length !== fullHistory[injectMode].length
           assert.equal(history.includes(overflow), omitted, `${label}: the marker must match real omission`)
         }
+        // ⑥ digest 的**长度**也写死（推导见 expectedDigestLengths 的注释）：`new Date()` / 时间戳 /
+        //    排序不稳定都会改变它，而「连跑两次相等」是**同一次运行**里的比较——两边会一起漂。
+        assert.equal(digest.split(k2dir).length - 1, 1, 'the memory dir must appear exactly once for the length check')
+        assert.equal(
+          digest.split(k2dir).join('<memory-dir>').length,
+          expectedDigestLengths[injectMode][budget],
+          `${label}: digest length drifted`,
+        )
         seen.push(`${label}: digest=${digest.length} history=${history.length} turns=${turns} marker=${history.includes(overflow)}`)
       }
     }
