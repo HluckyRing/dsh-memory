@@ -1451,6 +1451,28 @@ function prettySessionName(fileName) {
 
 /* ── 相关度挑选：纯本地关键词打分，不调用模型 ── */
 
+/** 装箱后剩余额度低于此值时不再塞残块：半句话不如让 memory_search 去取。 */
+const MIN_HISTORY_TAIL = 200
+
+/**
+ * 派发简报类轮次的特征：任务板 / 子代理派发出来的 root 会话，首条用户输入就是任务简报原文。
+ * 这类块字符多、信息密度低，且会稳定挤占历史预算。
+ */
+const BRIEF_PATTERN =
+  /你正在(审查|复审|实现|读|验收).{0,6}任务|这是一份任务简报|You are (reviewing|implementing)|Your task is to/u
+
+/**
+ * 块首条 `- 用户：` 行若命中派发简报特征，返回降权系数，否则 1。
+ * 只降权、不硬删：查询真命中简报内容时它仍能入选，只是排在真结论之后。
+ */
+function templateWeight(blockText, penalty = 0.25) {
+  const firstUserLine = String(blockText ?? '')
+    .split(/\r?\n/u)
+    .find((line) => line.startsWith('- 用户：'))
+  if (firstUserLine === undefined) return 1
+  return BRIEF_PATTERN.test(firstUserLine) ? penalty : 1
+}
+
 /** 会话里最近一条真人用户消息，用作相关度查询。 */
 function latestHumanText(session) {
   try {
@@ -2912,4 +2934,5 @@ export const __test = {
   NOTE_TEXT_LIMIT,
   planBudget,
   DIGEST_SECTIONS,
+  templateWeight,
 }

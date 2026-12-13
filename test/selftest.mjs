@@ -291,6 +291,20 @@ try {
     assert.equal(clamped.relevanceAnchorTurns, 0)
   })
 
+  await test('templateWeight down-weights dispatched-brief blocks only', () => {
+    const brief = '## 第 1 轮 · 2026-12-01 00:03:27\n- 用户：你正在审查一个任务的实现：先看它是否与需求匹配\n- 助手：审查通过\n'
+    const brief2 = '## 第 1 轮 · 2026-12-01 00:19:45\n- 用户：你正在复审一个任务的一轮修复。之前的审查产生了一批发现\n- 助手：已修复\n'
+    const normal = '## 第 1 轮 · 2026-12-01 00:03:27\n- 用户：数据库迁移时连接池报错\n- 助手：把连接池上限调小后解决\n'
+    const noUserLine = '## 第 1 轮 · 2026-12-01 00:03:27\n- 助手：只有助手内容的块\n'
+
+    assert.equal(t.templateWeight(brief, 0.25), 0.25)
+    assert.equal(t.templateWeight(brief2, 0.25), 0.25)
+    assert.equal(t.templateWeight(normal, 0.25), 1, 'real user questions must keep full weight')
+    assert.equal(t.templateWeight(noUserLine, 0.25), 1, 'blocks without a user line keep full weight')
+    assert.equal(t.templateWeight(brief, 1), 1, 'penalty 1 disables down-weighting')
+    assert.equal(t.templateWeight(brief, 0), 0, 'penalty 0 is honoured, not treated as falsy')
+  })
+
   await test('tool error detail is redacted before it reaches the session log', () => {
     const buffer = t.newBuffer(1)
     t.applyEvent(buffer, {
