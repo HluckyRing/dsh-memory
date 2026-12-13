@@ -486,6 +486,44 @@ try {
     )
   })
 
+  await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {
+    const cwd = join(root, 'candidates-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const sessions = join(dir, 'sessions')
+    const hitFile = join(sessions, '2026-11-01_aaaa0001.md')
+    const zeroFile = join(sessions, '2026-11-02_bbbb0002.md')
+    const briefFile = join(sessions, '2026-11-03_cccc0003.md')
+    await writeFile(hitFile, '# 会话记录\n\n## 第 1 轮 · 10:00\n- 用户：数据库迁移时连接池报错\n- 助手：把连接池上限调小后解决\n', 'utf8')
+    await writeFile(zeroFile, '# 会话记录\n\n## 第 1 轮 · 11:00\n- 用户：先合并\n- 助手：合并完成\n', 'utf8')
+    await writeFile(briefFile, '# 会话记录\n\n## 第 1 轮 · 12:00\n- 用户：你正在审查一个任务的实现：先看它是否与需求匹配\n- 助手：审查通过\n', 'utf8')
+    for (const [file, stamp] of [
+      [hitFile, '2026-11-01T10:00:00Z'],
+      [zeroFile, '2026-11-02T11:00:00Z'],
+      [briefFile, '2026-11-03T12:00:00Z'],
+    ]) {
+      await utimes(file, new Date(stamp), new Date(stamp))
+    }
+    const state = { cwd, dir, sessionId: 'session-cand0001', sessionFile: '' }
+    const cfg = t.resolveConfig({ relevanceScanSessions: 10, relevanceHalfLifeDays: 0 })
+
+    const picked = await t.historyCandidates(state, cfg, '数据库连接池报错怎么办')
+    assert.equal(picked.mode, 'related')
+    assert.ok(picked.candidates.length > 0)
+    assert.equal(picked.candidates.every((item) => item.score > 0), true, 'zero-score blocks must not survive')
+    assert.equal(picked.candidates.some((item) => item.file === '2026-11-02_bbbb0002.md'), false)
+    // 每个候选都带 templateWeight 与 effective，供选块器排序
+    assert.equal(typeof picked.candidates[0].effective, 'number')
+    assert.equal(typeof picked.candidates[0].templateWeight, 'number', 'the penalty must be attached to every candidate')
+
+    const anchor = await t.historyCandidates(state, cfg, '今天几号')
+    assert.equal(anchor.mode, 'anchor', 'no match at all must fall back to the anchor branch')
+    assert.equal(anchor.candidates.length, 1, 'exactly one recent turn is kept as the anchor')
+    assert.equal(anchor.candidates[0].file, '2026-11-03_cccc0003.md', 'the anchor is the most recent file')
+
+    const off = await t.historyCandidates(state, t.resolveConfig({ relevanceScanSessions: 10, relevanceAnchorTurns: 0 }), '今天几号')
+    assert.equal(off.candidates.length, 0, 'relevanceAnchorTurns: 0 disables the anchor branch')
+  })
+
   await test('tool error detail is redacted before it reaches the session log', () => {
     const buffer = t.newBuffer(1)
     t.applyEvent(buffer, {

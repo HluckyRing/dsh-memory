@@ -1680,10 +1680,11 @@ async function recentHistorySections(state, config) {
 }
 
 /**
- * relevance 模式：把所有历史轮次块按与查询的关键词重合度排序，取最相关的若干块；
- * 始终保留最近的一块保证上下文连贯；查询为空或无一命中时退回 recent 行为。
+ * relevance 模式第一步：打分产出候选，不做任何裁剪与渲染。
+ * 有命中 → mode 'related'，只留过门槛（score >= minScore）的块；
+ * 全零命中 → mode 'anchor'，降级成最近 relevanceAnchorTurns 块，免得冷启动工作区历史段整段消失。
  */
-async function relevanceHistorySections(state, config, query) {
+async function historyCandidates(state, config, query) {
   // 多扫一个文件：当前会话自己的日志会占用一个名额，随后按会话 id 过滤掉。
   const files = (await listSessionFiles(join(state.dir, 'sessions'))).slice(
     0,
@@ -1698,47 +1699,30 @@ async function relevanceHistorySections(state, config, query) {
     if (isOwnSessionLog(text, state.sessionId)) continue
     splitTurnBlocks(text).forEach((block, index) => {
       const score = scoreTerms(block, terms)
+      const decayed = score * decayFactor(file.mtime, now, config.relevanceHalfLifeDays)
+      const weight = templateWeight(block, config.relevanceTemplatePenalty)
       candidates.push({
         file: file.name,
         mtime: file.mtime,
         index,
         text: block,
         score,
-        decayed: score * decayFactor(file.mtime, now, config.relevanceHalfLifeDays),
+        decayed,
+        templateWeight: weight,
+        effective: decayed * weight,
       })
     })
   }
-  if (candidates.length === 0) return { sections: [], mode: 'related' }
+  if (candidates.length === 0) return { candidates: [], mode: 'related' }
   const maxScore = candidates.reduce((best, item) => Math.max(best, item.score), 0)
-  if (maxScore === 0) return { sections: await recentHistorySections(state, config), mode: 'recent' }
-
-  const keyOf = (item) => `${item.file}#${item.index}`
-  const keepRecent = candidates
+  if (maxScore > 0) {
+    return { candidates: candidates.filter((item) => item.score >= config.relevanceMinScore), mode: 'related' }
+  }
+  const anchor = candidates
     .slice()
-    .sort((a, b) => b.mtime - a.mtime || b.index - a.index)
-    .slice(0, config.relevanceKeepRecent)
-  const anchored = new Set(keepRecent.map(keyOf))
-  const ranked = candidates
-    .filter((item) => !anchored.has(keyOf(item)))
-    .sort((a, b) => b.decayed - a.decayed || b.mtime - a.mtime || b.index - a.index)
-  const ordered = [...keepRecent, ...ranked]
-
-  // 同一会话的选中块合并到一个标题下；会话顺序按首次出现的名次。
-  const grouped = new Map()
-  for (const item of ordered) {
-    const list = grouped.get(item.file) ?? []
-    list.push(item)
-    grouped.set(item.file, list)
-  }
-  return {
-    sections: [...grouped.entries()].map(
-      ([file, blocks]) =>
-        `### 历史会话 ${prettySessionName(file)}\n${blocks
-          .map((block) => clipDoc(block.text.trim(), config.sessionTextLimit))
-          .join('\n\n')}`,
-    ),
-    mode: 'related',
-  }
+    .sort((a, b) => b.mtime - a.mtime || a.index - b.index)
+    .slice(0, Math.max(0, config.relevanceAnchorTurns))
+  return { candidates: anchor, mode: 'anchor' }
 }
 
 /**
@@ -3034,4 +3018,5 @@ export const __test = {
   templateWeight,
   renderHistorySections,
   selectHistoryBlocks,
+  historyCandidates,
 }
