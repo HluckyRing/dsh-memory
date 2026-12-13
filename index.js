@@ -1495,9 +1495,11 @@ function renderHistorySections(groups) {
 /**
  * 从候选块里选出真正要注入的那些：零分过滤 → 排序 → 贪心装箱。
  * 纯函数：不读盘、不抛错、不碰 maxInjectChars（只认传进来的 limit）。
- * 记账一律用 escapeMemoryTags() 之后的长度：历史段的正文与 `### 历史会话` 文件名
- * 都在渲染出口各自转义，`buildDigest()` 装配时不会再整段转义一次。所以这里的
- * usedChars 就是最终注入长度，是精确值而不是保守估计。
+ * 记账一律用 escapeMemoryTags() 之后的长度：正文在选块器内部（`clipDoc` 之后）转义，
+ * `### 历史会话` 文件名则在渲染出口 renderHistorySections() 转义（正文若在出口再转义
+ * 一次就会双重转义）。`buildDigest()` 装配时不会再整段转义，所以 usedChars 等于
+ * renderHistorySections(groups).length，是渲染后正文段的精确长度；段标题、拼接换行
+ * 与省略标记的空间由调用方传进来的 limit 另行扣除。
  */
 function selectHistoryBlocks(candidates, options) {
   // 默认参数只挡 undefined，传 null 会在解构处抛 TypeError；纯函数不抛错的契约
@@ -1707,7 +1709,8 @@ async function recentHistorySections(state, config) {
 
 /**
  * relevance 模式第一步：打分产出候选，不做任何裁剪与渲染。
- * 三条出口：
+ * 四条出口：
+ *  · 没有任何候选（空工作区）→ mode 'related' + 空候选，不注入历史段、也不走 anchor；
  *  · 有命中且有块过门槛（score >= relevanceMinScore）→ mode 'related'，只留过门槛的块；
  *  · 有命中但全被 relevanceMinScore 挡掉 → 降级 anchor，免得门槛配高了历史段静默消失；
  *  · 全零命中 → mode 'anchor'，降级成最近 relevanceAnchorTurns 块，免得冷启动工作区历史段整段消失。

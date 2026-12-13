@@ -12,7 +12,7 @@ v1.3.0 最终审查里「延后 Minor」清单的清理补丁：文档口径与�
 
 ### 修复
 - **`relevanceMinScore` 高于所有候选分数时历史段静默消失**：过滤后为空原先会让 `related` 模式拿到空候选，历史段连锚点都没有；现在与「全零命中」同一兜底思路降级到 anchor 分支，至少注入最近 `relevanceAnchorTurns` 轮（`docs/CONFIG.md` 已同步说明）。
-- **裸 config 缺 `relevanceAnchorTurns` 时锚点兜底被静默关掉**：`Math.max(0, undefined)` 是 `NaN`，`.slice(0, NaN)` 返回空数组；现在缺字段回退 `DEFAULTS.relevanceAnchorTurns`。
+- **裸 config 缺 `relevanceAnchorTurns` 时锚点兜底被静默关掉**：`Math.max(0, undefined)` 是 `NaN`，`.slice(0, NaN)` 返回空数组；现在缺字段回退 `DEFAULTS.relevanceAnchorTurns`，显式 `NaN` / `Infinity` 等非有限值同样回退默认值。
 - **会话文件名里的 `<dsh_memory>` 到不了转义这一步**：`### 历史会话 …` 标题改为经 `escapeMemoryTags()` 渲染，`selectHistoryBlocks()` 的 `headCost` 同步按转义后长度记账；`prettySessionName()` 不再丢弃文件名里第二个 `_` 之后的段（插件生成的 hex slug 不受影响），否则标签会被截断，转义这层纵深防御永远没机会生效。
 - **畸形空块曾产出只有组标题的空组**：`selectHistoryBlocks()` 跳过 `body === ''` 的候选（仍按 `dropped` 的既有定义计入「通过门槛但未收入」），不再输出没有正文的 `### 历史会话 …`。
 
@@ -20,7 +20,7 @@ v1.3.0 最终审查里「延后 Minor」清单的清理补丁：文档口径与�
 - **`planBudget()` 的 `historyLimit` 字段改名 `unusedQuota`**：含义是「配额表没吃满、也没分给历史段」的剩余额度；`buildDigest()` 从来不用它当历史额度（按固定段真实占用实测重算）。旧名字正是 v1.2.0「额度被重复计入」bug 的根源，改名只为消除误导，返回值字段只被自检读取，不涉及用户配置。
 - **`buildDigest()` 历史段状态收敛成单一来源**：只保留结构化 `historyGroups`（recent 分支保留一段已裁好的字符串），统一经 `renderHistory()` 现算历史段文本，去掉 `historyText` / `historyGroups` 双写与收敛循环里的模板重复。同一成熟夹具下输出与改动前逐字节相同。
 - **`selectHistoryBlocks()` 容忍 `options` 为 `null`**：体内归一化为 `opts = options ?? {}`，与「纯函数不抛错」的契约对齐。
-- **自检从 111 条增至 116 条**：新增文件名转义与记账一致、`null` 选项、空块不成组、裸 config 锚点默认值、`relevanceMinScore` 过高降级五条用例。
+- **自检从 111 条增至 117 条**：新增文件名转义与记账一致、`null` 选项、空块不成组、裸 config 锚点默认值、显式 `NaN` 锚点回退、`relevanceMinScore` 过高降级六条用例。
 
 ### 文档
 - `docs/ARCHITECTURE.md` §4：明确区分 `relevance` 与 `recent` 两条历史预算路径，修正「历史段在预算层面不再走 `clipDoc`」这句对 recent 已不成立的表述；转义承诺补上 `### 历史会话` 的会话文件名。
