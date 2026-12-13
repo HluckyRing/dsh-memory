@@ -524,6 +524,74 @@ try {
     assert.equal(off.candidates.length, 0, 'relevanceAnchorTurns: 0 disables the anchor branch')
   })
 
+  await test('injected history never carries zero-score blocks end to end', async () => {
+    const cwd = join(root, 'no-noise-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const sessions = join(dir, 'sessions')
+    const hitFile = join(sessions, '2026-11-01_aaaa0001.md')
+    const noiseFile = join(sessions, '2026-11-02_bbbb0002.md')
+    await writeFile(hitFile, '# 会话记录\n\n## 第 1 轮 · 10:00\n- 用户：数据库迁移时连接池报错\n- 助手：把连接池上限调小后解决\n', 'utf8')
+    await writeFile(noiseFile, '# 会话记录\n\n## 第 1 轮 · 11:00\n- 用户：先合并\n- 助手：合并完成\n', 'utf8')
+    for (const [file, stamp] of [[hitFile, '2026-11-01T10:00:00Z'], [noiseFile, '2026-11-02T11:00:00Z']]) {
+      await utimes(file, new Date(stamp), new Date(stamp))
+    }
+    const digest = await t.buildDigest(
+      {
+        cwd,
+        dir,
+        sessionId: 'session-noise-0001',
+        agent: {
+          session: {
+            deriveMessages: () => [
+              { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '数据库连接池报错怎么办' }] },
+            ],
+          },
+        },
+      },
+      t.resolveConfig({ maxInjectChars: 4000, injectMode: 'relevance' }),
+    )
+    assert.match(digest, /## 相关历史记录/u)
+    assert.match(digest, /连接池/u, 'the matching block must be injected')
+    assert.doesNotMatch(digest, /先合并/u, 'the zero-score newest block must not be injected')
+    assert.ok(digest.length <= 4000)
+  })
+
+  await test('no match at all injects exactly one anchor turn under the recent heading', async () => {
+    const cwd = join(root, 'anchor-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const sessions = join(dir, 'sessions')
+    const first = join(sessions, '2026-11-01_aaaa0001.md')
+    const second = join(sessions, '2026-11-02_bbbb0002.md')
+    await writeFile(first, '# 会话记录\n\n## 第 1 轮 · 10:00\n- 用户：第一次会话的问题\n- 助手：第一次回答\n', 'utf8')
+    await writeFile(second, '# 会话记录\n\n## 第 1 轮 · 11:00\n- 用户：第二次会话的问题\n- 助手：第二次回答\n', 'utf8')
+    for (const [file, stamp] of [[first, '2026-11-01T10:00:00Z'], [second, '2026-11-02T11:00:00Z']]) {
+      await utimes(file, new Date(stamp), new Date(stamp))
+    }
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-anchor-0001',
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '今天几号' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ maxInjectChars: 4000, injectMode: 'relevance' }))
+    assert.match(digest, /## 最近历史记录（按时间）/u)
+    assert.doesNotMatch(digest, /## 相关历史记录/u)
+    assert.equal((digest.match(/^## 第 \d+ 轮/gmu) ?? []).length, 1, 'exactly one anchor turn')
+    assert.match(digest, /第二次会话的问题/u, 'the anchor is the most recent turn')
+
+    const off = await t.buildDigest(
+      { ...state, sessionId: 'session-anchor-0002' },
+      t.resolveConfig({ maxInjectChars: 4000, injectMode: 'relevance', relevanceAnchorTurns: 0 }),
+    )
+    assert.doesNotMatch(off, /最近历史记录|相关历史记录/u, 'anchorTurns 0 must drop the history section entirely')
+  })
+
   await test('tool error detail is redacted before it reaches the session log', () => {
     const buffer = t.newBuffer(1)
     t.applyEvent(buffer, {
@@ -583,8 +651,9 @@ try {
     )
     assert.match(relevance, /相关历史记录/)
     assert.match(relevance, /数据库迁移时连接池报错/)
-    // 最近一块始终保留，保证上下文连贯
-    assert.match(relevance, /样式再调一下/)
+    // 语义变更（1.3.0）：最近的块只有过了分数门槛才无条件保留。
+    // 本条夹具里「样式再调一下」与本轮提问零相关，按新语义必须被挡掉。
+    assert.doesNotMatch(relevance, /样式再调一下/)
 
     const legacy = await t.buildDigest(
       { ...base, agent: { session: legacySession('数据库迁移为什么报错') } },

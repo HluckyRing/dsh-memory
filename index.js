@@ -1912,17 +1912,36 @@ async function buildDigest(state, config) {
   // 再把 `unusedDocQuota` 加一遍就是重复计入——大预算下历史段凭空多拿一份额度，硬上限必破。
   const historyLimit = Math.max(0, bodyBudget - fixedText.length - 2)
   let historyText = ''
+  let historyHeading = ''
+  let historyGroups = []
+  let historyMarker = false
   try {
     if (historyLimit >= MIN_SECTION_CHARS) {
       if (config.injectMode === 'relevance') {
-        const picked = await relevanceHistorySections(state, config, query)
-        if (picked.sections.length > 0) {
-          const heading = picked.mode === 'related' ? RELATED_HEADING : RECENT_HEADING
-          historyText = `${heading}\n\n${picked.sections.join('\n\n')}`
-        }
+        const picked = await historyCandidates(state, config, query)
+        const anchor = picked.mode === 'anchor'
+        historyHeading = anchor ? RECENT_HEADING : RELATED_HEADING
+        const selected = selectHistoryBlocks(picked.candidates, {
+          limit: historyLimit,
+          heading: historyHeading,
+          marker: overflowMarker,
+          sessionTextLimit: config.sessionTextLimit,
+          // 锚点分支不做分数过滤：它的全部意义就是"没有命中时也给一句上下文"
+          minScore: anchor ? 0 : config.relevanceMinScore,
+          keepRecent: anchor ? 0 : config.relevanceKeepRecent,
+        })
+        historyGroups = selected.groups
+        historyMarker = selected.includeMarker
+        const rendered = renderHistorySections(historyGroups)
+        if (rendered !== '') historyText = `${historyHeading}\n\n${rendered}`
       } else {
         const sections = await recentHistorySections(state, config)
-        if (sections.length > 0) historyText = `${RECENT_HEADING}\n\n${sections.join('\n\n')}`
+        if (sections.length > 0) {
+          historyHeading = RECENT_HEADING
+          // relevance 分支的转义在 selectHistoryBlocks() 里做；recent 分支不经过选块器，
+          // 这里必须自己转义——旧实现是靠装配后整段 escapeMemoryTags 兜的，不能丢掉。
+          historyText = `${RECENT_HEADING}\n\n${escapeMemoryTags(sections.join('\n\n'))}`
+        }
       }
     }
   } catch (error) {
@@ -1938,49 +1957,31 @@ async function buildDigest(state, config) {
     ].join('\n')
   }
 
-  let truncated = false
-  if (historyText !== '') {
-    // 转义放在裁剪之前：`&lt;dsh_memory&gt;` 比原文长，先转义才对得上预算。
-    const escaped = escapeMemoryTags(historyText)
-    const clipped = clipDoc(escaped, historyLimit)
-    truncated = clipped.length < escaped.length
-    historyText = clipped
-  } else if (plan.historyLimit > 0 && historyLimit < MIN_SECTION_CHARS) {
-    truncated = true
-  }
-
-  const render = () => {
+  // 历史段已在 selectHistoryBlocks() 里按转义后长度装箱，这里的收敛只是防御：
+  // 万一固定段被转义撑长而越界，整组丢弃（绝不从块中间切断——那正是本 bug 的老形态）。
+  const assemble = () => {
     const body = [fixedText, historyText].filter((text) => text !== '').join('\n\n')
     const parts = [...head, body]
-    if (truncated) parts.push(overflowMarker)
+    if (historyMarker) parts.push(overflowMarker)
     parts.push(...tail)
     return parts.join('\n')
   }
 
-  let digest = render()
-  // 收敛循环：每轮按“实际超出量 + 末尾标记的长度”收缩历史正文，直到真的装得下。
-  // 旧实现只裁一遍、还写死 `- excess - 8`：它比随后加回的省略标记（30 字符 + 换行）还短，
-  // 裁完再渲染又会长回去，硬上限照样破（实测真实工作区 47000 → 47025、58400 → 58700）。
-  while (digest.length > config.maxInjectChars && historyText !== '') {
-    const excess = digest.length - config.maxInjectChars
-    const next = historyText.length - excess - overflowMarker.length - 2
-    historyText = next >= MIN_SECTION_CHARS ? shrinkHistory(historyText, next) : ''
-    truncated = true
-    digest = render()
+  let digest = assemble()
+  while (digest.length > config.maxInjectChars && historyGroups.length > 0) {
+    historyGroups = historyGroups.slice(0, -1)
+    const rendered = renderHistorySections(historyGroups)
+    historyText = rendered === '' ? '' : `${historyHeading}\n\n${rendered}`
+    if (rendered === '') historyMarker = false
+    digest = assemble()
+  }
+  // injectMode: 'recent' 不经过选块器、没有可丢的组：兜底整段让位，保证硬上限不被破。
+  if (digest.length > config.maxInjectChars) {
+    historyText = ''
+    historyMarker = false
+    digest = assemble()
   }
   return digest
-}
-
-/**
- * 收缩历史段：段标题（`## 相关历史记录…`）是导航锚点，永远保留，只裁正文尾部。
- * 用 clipTail 而不是 clipDoc：历史段是追加流水，该丢的是“更早的轮次”，
- * 而且收敛循环会反复调用，clipDoc 的中间省略标记只会让每一轮都换一次切点。
- */
-function shrinkHistory(text, next) {
-  const headingEnd = text.indexOf('\n\n')
-  const room = headingEnd < 0 ? next : next - headingEnd - 2
-  if (headingEnd < 0 || room <= 0) return clipTail(text, next)
-  return `${text.slice(0, headingEnd)}\n\n${clipTail(text.slice(headingEnd + 2), room)}`
 }
 
 /* ────────────────────────────── 每轮记录 ────────────────────────────── */
