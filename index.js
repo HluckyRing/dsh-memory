@@ -1473,6 +1473,100 @@ function templateWeight(blockText, penalty = 0.25) {
   return BRIEF_PATTERN.test(firstUserLine) ? penalty : 1
 }
 
+/**
+ * 把选中的分组渲染成注入形状；不做任何裁剪（裁剪责任在 selectHistoryBlocks）。
+ */
+function renderHistorySections(groups) {
+  const list = Array.isArray(groups) ? groups : []
+  return list
+    .map(({ file, blocks }) => `### 历史会话 ${prettySessionName(file)}\n${blocks.join('\n\n')}`)
+    .join('\n\n')
+}
+
+/**
+ * 从候选块里选出真正要注入的那些：零分过滤 → 排序 → 贪心装箱。
+ * 纯函数：不读盘、不抛错、不碰 maxInjectChars（只认传进来的 limit）。
+ * 记账一律用 escapeMemoryTags() 之后的长度——装配阶段还会全文转义一次，
+ * 先按转义后记账，总长就不可能溢出。
+ */
+function selectHistoryBlocks(candidates, options = {}) {
+  const {
+    limit = 0,
+    heading = '',
+    marker = '',
+    sessionTextLimit = 900,
+    minScore = 1,
+    keepRecent = 0,
+  } = options
+  const result = { groups: [], usedChars: 0, dropped: 0, includeMarker: false }
+  const total = Math.max(0, Math.trunc(Number(limit) || 0))
+  // 省略标记的空间先留出来：装不下时反正要写这句，先扣掉比事后补救简单、也可预测。
+  const markerCost = marker === '' ? 0 : escapeMemoryTags(String(marker)).length + 2
+  const budget = Math.max(0, total - escapeMemoryTags(String(heading)).length - 2 - markerCost)
+  if (budget < MIN_SECTION_CHARS) return result
+
+  // file 也要能拼标题：畸形候选（缺 text / 缺 file）一律跳过而不是让整次注入抛错。
+  const list = Array.isArray(candidates)
+    ? candidates.filter((item) => item && typeof item.text === 'string' && typeof item.file === 'string')
+    : []
+  const passed = list.filter((item) => (Number(item.score) || 0) >= minScore)
+  if (passed.length === 0) return result
+  result.dropped = passed.length
+
+  const keyOf = (item) => `${item.file}#${item.index}`
+  // 锚点：最近 N 块跳过排名强制入选（仍需先过 minScore 门槛，零分最近块正是要挡掉的那类噪音）
+  const anchors = passed
+    .slice()
+    .sort((a, b) => b.mtime - a.mtime || a.index - b.index)
+    .slice(0, Math.max(0, Math.trunc(keepRecent) || 0))
+  const anchorKeys = new Set(anchors.map(keyOf))
+  const ranked = passed
+    .filter((item) => !anchorKeys.has(keyOf(item)))
+    .sort(
+      (a, b) =>
+        (b.effective ?? b.decayed ?? 0) - (a.effective ?? a.decayed ?? 0) ||
+        b.mtime - a.mtime ||
+        a.index - b.index,
+    )
+  const ordered = [...anchors, ...ranked]
+
+  const groups = new Map()
+  let used = 0
+  let stopped = false
+  for (const item of ordered) {
+    if (stopped) break
+    const known = groups.has(item.file)
+    const headCost = known ? 0 : `### 历史会话 ${prettySessionName(item.file)}\n`.length
+    const groupGap = groups.size === 0 || known ? 0 : 2
+    const blockGap = known && groups.get(item.file).length > 0 ? 2 : 0
+    const room = budget - used - groupGap - headCost - blockGap
+    if (room <= 0) break
+    const body = escapeMemoryTags(clipDoc(String(item.text).trim(), sessionTextLimit))
+    if (body.length <= room) {
+      const blocks = groups.get(item.file) ?? []
+      blocks.push(body)
+      groups.set(item.file, blocks)
+      used += groupGap + headCost + blockGap + body.length
+      result.dropped -= 1
+      continue
+    }
+    // 放不下：残量还够装半句就收个尾，否则整块放弃（不塞碎句，也不跳过它去找更小的块）
+    if (room >= MIN_HISTORY_TAIL) {
+      const blocks = groups.get(item.file) ?? []
+      blocks.push(clipTail(body, room))
+      groups.set(item.file, blocks)
+      used += groupGap + headCost + blockGap + room
+      result.dropped -= 1
+    }
+    stopped = true
+  }
+
+  result.groups = [...groups.entries()].map(([file, blocks]) => ({ file, blocks }))
+  result.usedChars = used
+  result.includeMarker = result.dropped > 0 && marker !== ''
+  return result
+}
+
 /** 会话里最近一条真人用户消息，用作相关度查询。 */
 function latestHumanText(session) {
   try {
@@ -2935,4 +3029,6 @@ export const __test = {
   planBudget,
   DIGEST_SECTIONS,
   templateWeight,
+  renderHistorySections,
+  selectHistoryBlocks,
 }

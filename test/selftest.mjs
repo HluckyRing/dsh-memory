@@ -305,6 +305,144 @@ try {
     assert.equal(t.templateWeight(brief, 0), 0, 'penalty 0 is honoured, not treated as falsy')
   })
 
+  await test('selectHistoryBlocks gates zero-score blocks and reports what it dropped', () => {
+    const hit = '## 第 1 轮 · 2026-12-01 00:00:00\n- 用户：数据库迁移时连接池报错\n- 助手：调小上限\n'
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: hit,
+      score: 0,
+      decayed: 0,
+      effective: 0,
+      ...over,
+    })
+    const candidates = [
+      mk({ index: 0, score: 3, decayed: 3, effective: 3 }),
+      mk({ index: 1, file: '2026-12-02_bbbb0002.md', text: '## 第 1 轮 · x\n- 用户：先合并\n' }),
+      mk({ index: 0, file: '2026-12-03_cccc0003.md', text: '## 第 1 轮 · x\n- 用户：今天几号\n' }),
+    ]
+    const picked = t.selectHistoryBlocks(candidates, {
+      limit: 4000,
+      heading: '## 相关历史记录（按本轮问题相关度挑选）',
+      marker: '…（更多历史记录已省略，可用 memory_search 检索）',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 1,
+    })
+    const body = t.renderHistorySections(picked.groups)
+    assert.match(body, /连接池/u, 'the only matching block must survive')
+    assert.doesNotMatch(body, /先合并/u, 'zero-score newest block must not be kept as an anchor')
+    assert.doesNotMatch(body, /今天几号/u)
+    assert.equal(picked.groups.length, 1)
+    assert.equal(picked.dropped, 0, 'filtered-out blocks are not counted as dropped')
+    assert.equal(picked.includeMarker, false)
+    assert.ok(picked.usedChars > 0)
+  })
+
+  await test('selectHistoryBlocks keeps a newer block only when it passes the score gate', () => {
+    // 块必须足够长，否则两个块都装得下，「只够装一块」的前提不成立、断言就白写。
+    const long = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：${'填充'.repeat(150)}\n`
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: long,
+      score: 1,
+      decayed: 1,
+      effective: 1,
+      ...over,
+    })
+    // 最近块分数最低（effective 0.1），另一块是命中、分高的老块；预算只够装一块。
+    const candidates = [
+      mk({ index: 0, file: '2026-11-01_old00001.md', score: 5, decayed: 5, effective: 5, mtime: 1 }),
+      mk({ index: 0, file: '2026-12-05_new00002.md', score: 1, decayed: 1, effective: 0.1, mtime: 9999 }),
+    ]
+    const anchored = t.selectHistoryBlocks(candidates, {
+      limit: 400,
+      heading: '## 相关历史记录',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 1,
+    })
+    assert.equal(anchored.groups.length, 1)
+    assert.equal(anchored.groups[0].file, '2026-12-05_new00002.md', 'the anchor wins the only slot')
+
+    const unanchored = t.selectHistoryBlocks(candidates, {
+      limit: 400,
+      heading: '## 相关历史记录',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    })
+    assert.equal(unanchored.groups[0].file, '2026-11-01_old00001.md', 'without an anchor the best score wins')
+  })
+
+  await test('selectHistoryBlocks ranks by effective score so penalised briefs sink', () => {
+    // 同样要够长：预算只够装下排名第一的那一块。
+    const real = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：${'填充'.repeat(150)}\n`
+    const brief = `## 第 1 轮 · x\n- 用户：你正在审查一个任务的实现\n- 助手：${'填充'.repeat(150)}\n`
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: real,
+      score: 2,
+      decayed: 2,
+      effective: 2,
+      ...over,
+    })
+    const candidates = [
+      mk({ index: 0, file: '2026-12-03_brief003.md', effective: 0.5, text: brief }),
+      mk({ index: 0, file: '2026-12-02_real0002.md', effective: 2 }),
+    ]
+    const picked = t.selectHistoryBlocks(candidates, {
+      limit: 400,
+      heading: '## 相关历史记录',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    })
+    assert.equal(picked.groups.length, 1)
+    assert.equal(picked.groups[0].file, '2026-12-02_real0002.md', 'the down-weighted brief must not win')
+    assert.ok(picked.dropped >= 1)
+  })
+
+  await test('selectHistoryBlocks never exceeds its limit and clips the last block tail', () => {
+    const long = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：${'填充'.repeat(400)}\n`
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: long,
+      score: 2,
+      decayed: 2,
+      effective: 2,
+      ...over,
+    })
+    const candidates = [
+      mk({ index: 0, file: '2026-12-01_aaaa0001.md' }),
+      mk({ index: 1, file: '2026-12-01_aaaa0001.md', effective: 1.5 }),
+      mk({ index: 2, file: '2026-12-01_aaaa0001.md', effective: 1 }),
+    ]
+    const picked = t.selectHistoryBlocks(candidates, {
+      limit: 1400,
+      heading: '## 相关历史记录（按本轮问题相关度挑选）',
+      marker: '…（更多历史记录已省略，可用 memory_search 检索）',
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    })
+    const body = t.renderHistorySections(picked.groups)
+    assert.ok(
+      picked.usedChars <= 1400 - '## 相关历史记录（按本轮问题相关度挑选）'.length - 2,
+      `usedChars ${picked.usedChars} must fit the post-heading budget`,
+    )
+    assert.ok(body.length > 0)
+    assert.equal(picked.includeMarker, true, 'dropped blocks must be announced')
+    assert.match(body, /省略/u, 'the partially fitted block must be tail-clipped with a marker')
+  })
+
   await test('tool error detail is redacted before it reaches the session log', () => {
     const buffer = t.newBuffer(1)
     t.applyEvent(buffer, {
