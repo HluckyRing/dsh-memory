@@ -81,8 +81,8 @@ export function apply(ctx, rawConfig) { ... }
 
 - `queryTerms()` 把本轮用户输入切成「中文相邻二字组 + 英文词」，剔除中英文高频停用词；`scoreTerms()` 统计命中**不同**词的个数；再乘基于文件 mtime 的时间衰减（`relevanceHalfLifeDays`，默认 30 天）。
 - **派发简报降权**：块首条 `- 用户：` 行命中 `BRIEF_PATTERN`（任务板/子代理派发出来的简报原文）时，有效分乘 `relevanceTemplatePenalty`（默认 0.25）。只降权不删除。
-- **三条分支**：有命中且至少一块过门槛 → `related`，候选只留 `score >= relevanceMinScore`（默认 1，`0` 恢复旧行为）；有命中但全被门槛挡掉 → 降级 `anchor`（避免门槛配高后历史段静默消失）；全零命中 → `anchor`，降级成最近 `relevanceAnchorTurns`（默认 1，`0` 关闭）块，标题改用 `## 最近历史记录（按时间）`。
-- **选块器 `selectHistoryBlocks()`**：纯函数，零分过滤 → 按 `effective` 排序（`relevanceKeepRecent` 锚点块跳过排名但仍受门槛约束）→ 贪心装箱；`renderHistorySections()` 只拼形状、不裁剪。放不下时残量 ≥ `MIN_HISTORY_TAIL`（200）才 `clipTail` 收尾，否则整块放弃。记账用 `escapeMemoryTags()` 之后的长度，所以装配阶段不会溢出。
+- **三条分支**：有命中且至少一块过门槛 → `related`，候选返回**全量**（`relevanceMinScore` 只用来判分支，过滤统一由 `selectHistoryBlocks()` 施加，避免两处口径漂移）；有命中但全被门槛挡掉 → 降级 `anchor`（避免门槛配高后历史段静默消失）；全零命中 → `anchor`，降级成最近 `relevanceAnchorTurns`（默认 1，`0` 关闭）块，标题改用 `## 最近历史记录（按时间）`。
+- **选块器 `selectHistoryBlocks()`**：纯函数，按 `relevanceMinScore` 过滤（默认 1，`0` 恢复旧行为）→ 按 `effective` 排序（`relevanceKeepRecent` 锚点块跳过排名但仍受门槛约束）→ 贪心装箱；`renderHistorySections()` 只拼形状、不裁剪，`### 历史会话` 标题由 `historyGroupHeading()` 单点构造。放不下时残量 ≥ `MIN_HISTORY_TAIL`（200）才 `clipTail` 收尾（收尾后若停在半截 HTML 实体上就去掉残片），否则整块放弃。省略标记的空间**按需预留**：装箱用完整 `budget`，确认有块被丢且 `used + markerCost` 放不下时才按 `budget - markerCost` 重装一次。记账用 `escapeMemoryTags()` 之后的长度，所以装配阶段不会溢出。
 - **收敛**：`buildDigest()` 若仍越界，按**组**从尾丢弃，绝不从块中间切断。
 
 不调用模型、不发网络请求。

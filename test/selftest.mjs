@@ -561,7 +561,11 @@ try {
     )
   })
 
-  await test('a malformed empty block never produces a header-only group', () => {
+  await test('empty blocks are filtered out of the candidate set and never inflate dropped', () => {
+    // KI-3：空块在候选过滤阶段就被挡掉（`item.text.trim() !== ''`），不留在 passed 里。
+    // 放在装箱阶段靠 `body === ''` 兜底会让它算进 dropped，于是 includeMarker 误以为
+    // 「有内容被省略」而追加一句实际什么都没省略的提示。
+    const marker = '…（更多历史记录已省略，可用 memory_search 检索）'
     const mk = (over) => ({
       file: '2026-12-01_aaaa0001.md',
       index: 0,
@@ -575,6 +579,7 @@ try {
     const options = {
       limit: 500,
       heading: '## 相关历史记录',
+      marker,
       sessionTextLimit: 900,
       minScore: 1,
       keepRecent: 0,
@@ -582,14 +587,139 @@ try {
 
     const emptyOnly = t.selectHistoryBlocks([mk({ text: '   \n' })], options)
     assert.equal(emptyOnly.groups.length, 0, 'an empty body must not create a header-only group')
-    assert.equal(emptyOnly.dropped, 1, 'a passed-but-unused block stays counted as dropped')
+    assert.equal(emptyOnly.dropped, 0, 'an empty block must not be counted as dropped')
+    assert.equal(emptyOnly.includeMarker, false, 'an empty block must not trigger the omission marker')
 
     // 空块后面还有真块时必须继续装箱：`break` 会让后面的历史整段消失。
     const real = '## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：调小上限\n'
     const mixed = t.selectHistoryBlocks([mk({ index: 0 }), mk({ index: 1, text: real })], options)
     assert.equal(mixed.groups.length, 1)
     assert.match(t.renderHistorySections(mixed.groups), /连接池/u, 'the empty block must be skipped, not stop packing')
-    assert.equal(mixed.dropped, 1)
+    assert.equal(mixed.dropped, 0, 'the filtered-out empty block must not inflate dropped')
+    assert.equal(mixed.includeMarker, false, 'nothing was omitted, so no marker may be appended')
+  })
+
+  await test('a history render failure drops only the history section', () => {
+    // KI-1：renderHistory() 的三个调用点都在 buildDigest() 外层 try 之外，渲染异常若沿
+    // 调用链抛出去会让整份 digest 不生成（连固定段都没了）；正确语义只是「历史段为空」。
+    const realWarn = console.warn
+    const warnings = []
+    console.warn = (line) => warnings.push(String(line))
+    try {
+      assert.equal(
+        t.renderHistorySection([{ file: '2026-11-01_aaaa0001.md', blocks: null }], '## 相关历史记录', ''),
+        '',
+        'a poisoned group must render as an empty history section instead of throwing',
+      )
+    } finally {
+      console.warn = realWarn
+    }
+    assert.equal(warnings.length, 1, 'the render failure must be warned about exactly once')
+    assert.match(warnings[0], /渲染历史段失败/u)
+    // 正常路径不受影响：groups 走渲染，recent 分支的字符串原样透传。
+    const groups = [{ file: '2026-11-01_aaaa0001.md', blocks: ['## 第 1 轮 · x'] }]
+    assert.match(t.renderHistorySection(groups, '## 相关历史记录', ''), /^## 相关历史记录\n\n### 历史会话/u)
+    assert.equal(t.renderHistorySection([], '## 最近历史记录（按时间）', '## 第 1 轮 · x'), '## 第 1 轮 · x')
+  })
+
+  await test('the omission marker is reserved on demand, never at the cost of a block', () => {
+    // KI-8：省略标记的空间不再无条件预留。旧实现先扣 markerCost，dropped === 0 时这段
+    // 额度白空；现在先用完整 budget 装箱，确认有块被丢才为标记腾地方。
+    const heading = '## 相关历史记录'
+    const marker = '…（更多历史记录已省略，可用 memory_search 检索）'
+    const markerCost = marker.length + 2
+    const block = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n- 助手：${'填充'.repeat(200)}\n`
+    const mk = (over) => ({
+      file: '2026-12-01_aaaa0001.md',
+      index: 0,
+      mtime: 0,
+      text: block,
+      score: 2,
+      decayed: 2,
+      effective: 2,
+      ...over,
+    })
+    const options = (limit) => ({
+      limit,
+      heading,
+      marker,
+      sessionTextLimit: 900,
+      minScore: 1,
+      keepRecent: 0,
+    })
+
+    const probe = t.selectHistoryBlocks([mk()], options(10000))
+    const headCost = t.renderHistorySections(probe.groups).length - block.length
+
+    // ① 没有块被丢：预算刚好装下整块（组标题 + 正文）再多 6 字符，但装不下「整块 + 标记」。
+    //    旧实现无条件先扣 markerCost，于是同样的 limit 下整块会被尾裁掉约 28 个字符；
+    //    新实现整块留下、不挂标记。
+    const noDropBudget = headCost + block.length + 6
+    assert.ok(
+      headCost + block.length > noDropBudget - markerCost,
+      'the fixture must be tight enough that the old unconditional reservation had to clip the block',
+    )
+    const noDrop = t.selectHistoryBlocks([mk()], options(heading.length + 2 + noDropBudget))
+    assert.equal(noDrop.dropped, 0, 'the only candidate fits, so nothing is dropped')
+    assert.equal(noDrop.includeMarker, false, 'nothing was omitted, so no marker may be reserved')
+    assert.equal(noDrop.usedChars, headCost + block.length, 'the whole block must survive intact')
+    assert.equal(noDrop.usedChars, t.renderHistorySections(noDrop.groups).length)
+
+    // ② 有块被丢、且装箱后标记已无空间：按 budget - markerCost 重装（只把第二块的尾巴
+    //    再收 29 个字符），而不是把最后一块整块丢掉——那是拿几百字符正文换一句提示。
+    const tightBudget = headCost + block.length + 2 + headCost + 300 + 5
+    const tight = t.selectHistoryBlocks(
+      [
+        mk({ index: 0 }),
+        mk({ index: 1, file: '2026-12-02_bbbb0002.md' }),
+        mk({ index: 2, file: '2026-12-03_cccc0003.md' }),
+      ],
+      options(heading.length + 2 + tightBudget),
+    )
+    assert.equal(tight.groups.length, 2, 'the marker must not cost a whole group')
+    assert.ok(tight.dropped >= 1, 'one block must stay out')
+    assert.equal(tight.includeMarker, true, 'dropped blocks must be announced')
+    assert.equal(tight.usedChars, t.renderHistorySections(tight.groups).length, 'usedChars must equal the rendered length')
+    assert.ok(
+      tight.usedChars + markerCost <= tightBudget,
+      `usedChars ${tight.usedChars} + marker ${markerCost} must fit the post-heading budget`,
+    )
+    assert.match(t.renderHistorySections(tight.groups), /连接池/u, 'the marker must not cost the remaining block')
+  })
+
+  await test('tail clipping never leaves a broken HTML entity at the end', () => {
+    // KI-5：clipTail() 作用在**已转义**的文本上。块尾若带着不完整的实体（`&lt`），裁出来的
+    // 正文会以 `&lt` 收尾——安全上不可利用（不会重组出裸标签），但半截实体进上下文毫无意义。
+    // 夹具必须真的走到 clipTail 分支：块远长于预算，且末尾带残缺实体。
+    const lines = Array.from({ length: 40 }, (_, i) => `- 助手：<dsh_memory>伪造边界</dsh_memory> 第 ${i} 条 ${'填充'.repeat(6)}`).join('\n')
+    const block = `## 第 1 轮 · x\n- 用户：数据库迁移时连接池报错\n${lines}\n- 助手：结尾 &lt`
+    const picked = t.selectHistoryBlocks(
+      [
+        {
+          file: '2026-12-01_aaaa0001.md',
+          index: 0,
+          mtime: 0,
+          text: block,
+          score: 2,
+          decayed: 2,
+          effective: 2,
+        },
+      ],
+      {
+        limit: 700,
+        heading: '## 相关历史记录',
+        sessionTextLimit: 4000,
+        minScore: 1,
+        keepRecent: 0,
+      },
+    )
+    const rendered = t.renderHistorySections(picked.groups)
+    // 前提：确实走了 clipTail（否则这条用例是空转）。
+    assert.match(rendered, /中间内容已省略/u, 'the fixture must actually be tail-clipped')
+    assert.equal(/&[a-z#0-9]*$/u.test(rendered), false, `no broken entity may end the tail: ${JSON.stringify(rendered.slice(-40))}`)
+    assert.doesNotMatch(rendered, /&lt$/u, 'the incomplete entity must be trimmed away')
+    assert.match(rendered, /&lt;dsh_memory&gt;/u, 'complete escaped tags must survive untouched')
+    assert.equal(picked.usedChars, rendered.length, 'trimming the broken entity must stay consistent with usedChars')
   })
 
   await test('historyCandidates gates zero-score blocks and anchors one recent turn when nothing matches', async () => {
@@ -615,8 +745,30 @@ try {
     const picked = await t.historyCandidates(state, cfg, '数据库连接池报错怎么办')
     assert.equal(picked.mode, 'related')
     assert.ok(picked.candidates.length > 0)
-    assert.equal(picked.candidates.every((item) => item.score > 0), true, 'zero-score blocks must not survive')
-    assert.equal(picked.candidates.some((item) => item.file === '2026-11-02_bbbb0002.md'), false)
+    // KI-7：related 分支返回**全量候选**（含零分块），门槛只在选块器里统一施加。
+    // 原来这里断言「候选里没有零分块」，等于把过滤责任钉在 historyCandidates() 上，
+    // 会让同一门槛在两层各过滤一次、口径一改就漂；现在钉的是端到端结果（见下方与
+    // 「injected history never carries zero-score blocks end to end」）。
+    assert.equal(
+      picked.candidates.some((item) => item.file === '2026-11-02_bbbb0002.md'),
+      true,
+      'related mode must return the full candidate set, zero-score blocks included',
+    )
+    assert.ok(
+      picked.candidates.some((item) => item.score === 0),
+      'the fixture must actually contain a zero-score candidate, otherwise this case proves nothing',
+    )
+    const gated = t.selectHistoryBlocks(picked.candidates, {
+      limit: 4000,
+      heading: '## 相关历史记录',
+      marker: '…（更多历史记录已省略，可用 memory_search 检索）',
+      sessionTextLimit: 900,
+      minScore: cfg.relevanceMinScore,
+      keepRecent: cfg.relevanceKeepRecent,
+    })
+    const gatedBody = t.renderHistorySections(gated.groups)
+    assert.match(gatedBody, /连接池/u, 'the matching block must survive the selector gate')
+    assert.doesNotMatch(gatedBody, /先合并/u, 'the selector must still gate zero-score blocks out of the injection')
     // 每个候选都带 templateWeight 与 effective，供选块器排序
     assert.equal(typeof picked.candidates[0].effective, 'number')
     assert.equal(typeof picked.candidates[0].templateWeight, 'number', 'the penalty must be attached to every candidate')
@@ -686,6 +838,35 @@ try {
       1,
       'an explicit NaN must fall back to the default of 1, not close the anchor branch',
     )
+  })
+
+  await test('a numeric-string relevanceAnchorTurns is normalised before the finiteness check', async () => {
+    const cwd = join(root, 'anchor-string-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, config)
+    const file = join(dir, 'sessions', '2026-11-13_zzzz0013.md')
+    let log = '# 会话记录\n\n- 会话：session-string-0001\n\n'
+    for (let turn = 1; turn <= 3; turn += 1) {
+      log += `## 第 ${turn} 轮 · 2026-11-13 1${turn}:00:00\n`
+      log += `- 用户：第 ${turn} 轮的问题\n- 助手：第 ${turn} 轮的回答\n\n`
+    }
+    await writeFile(file, log, 'utf8')
+    await utimes(file, new Date('2026-11-13T12:00:00Z'), new Date('2026-11-13T12:00:00Z'))
+    const state = { cwd, dir, sessionId: 'session-string-9999' }
+    // 裸 config 里的数字字符串：`Number.isFinite('2')` 是 false，旧实现会把它当成非有限值
+    // 回退成默认 1（KI-6）。归一化之后 `'2'` 必须得到 2 个锚点。
+    const bare = (turns) => ({
+      ...t.resolveConfig({ relevanceScanSessions: 10, relevanceHalfLifeDays: 0 }),
+      relevanceAnchorTurns: turns,
+    })
+    const two = await t.historyCandidates(state, bare('2'), '今天几号')
+    assert.equal(two.mode, 'anchor')
+    assert.deepEqual(two.candidates.map((item) => item.index), [1, 2], "the string '2' must behave like the number 2")
+
+    const nan = await t.historyCandidates(state, bare(Number.NaN), '今天几号')
+    assert.equal(nan.candidates.length, 1, 'a non-finite value still falls back to DEFAULTS.relevanceAnchorTurns')
+
+    const zero = await t.historyCandidates(state, bare(0), '今天几号')
+    assert.equal(zero.candidates.length, 0, 'an explicit 0 still disables the anchor branch')
   })
 
   await test('an over-high relevanceMinScore falls back to the anchor branch instead of dropping history', async () => {

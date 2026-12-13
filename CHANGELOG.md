@@ -6,6 +6,28 @@
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-13
+
+v1.3.1 审查的「清账」补丁：建立仓库内的已知问题台账（`docs/KNOWN-ISSUES.md`），并关掉其中 8 条技术债。**本版没有任何用户可见的注入质量提升**，改动只有健壮性与记账精度——用户可见的差异仅两处：① 只跳过一个空块时不再追加一句实际什么都没省略的「更多历史记录已省略」；② 历史预算很小、且候选恰好全部装得下时，多出约 29 字符的历史额度（不再无条件为省略标记预留）。
+
+### 修复
+- **历史段渲染异常会拖垮整份 digest**（KI-1）：`renderHistory()` 的三个调用点（空工作区判定、收敛循环、最终装配）都在 `buildDigest()` 的 `try` 之外，渲染抛错会让 digest 整份不生成、连固定段一起消失。现在渲染出口 `renderHistorySection()` 自己兜住异常并 `warn`：渲染失败 = 历史段为空，其余照常。
+- **空块会让省略标记误触发**（KI-3）：`selectHistoryBlocks()` 的候选过滤新增 `item.text.trim() !== ''`，空块进不了 `passed`，既不产空组、也不把 `dropped` 记成 1 从而追加一句「更多历史记录已省略」；步骤 3 里那条 `body === ''` 的补丁随之删除（已由过滤器保证）。
+- **尾裁可能切碎转义实体**（KI-5）：`clipTail()` 作用在已转义文本上，块尾带不完整实体时注入会以 `&lt` 这类残片收尾。现在裁剪后若结果以不完整实体结尾（`/&[a-z#0-9]*$/u`）就去掉这截残片；安全上原本就不可利用（不会重组出裸标签），改的是上下文整洁度与记账一致性。
+- **裸 config 的数字字符串被当成非有限值**（KI-6）：`relevanceAnchorTurns: '2'` 原先被 `Number.isFinite` 判否、静默回退默认 1。现在先 `Number()` 归一化再判有限性，非有限值仍回退 `DEFAULTS.relevanceAnchorTurns`，有限值取 `Math.max(0, Math.trunc(...))`。
+- **CI action 的 Node 20 弃用警告**（KI-10）：`.github/workflows/ci.yml` 的 `actions/checkout` 与 `actions/setup-node` 从 `@v4` 升到 `@v5`（两个 action 的 v5 均为当前稳定 major，运行时为 Node 24）。matrix 与所有测试步骤未动。
+
+### 变更
+- **`### 历史会话` 标题收敛成单一构造点**（KI-4）：新增 `historyGroupHeading(file)`，渲染出口 `renderHistorySections()` 与选块器的 `headCost` 都调它，不再各拼一次转义串。`recent` 分支的整段转义保持不变（它转的是整段字符串，不是标题，复用 helper 会双重转义）。
+- **`relevanceMinScore` 只在选块器施加**（KI-7）：`historyCandidates()` 不再过滤候选，只用门槛判分支——有块过门槛就返回**全量候选**（含零分块）并标 `related`，一个都没有才降级 `anchor`。过滤统一由 `selectHistoryBlocks()` 做，避免两处口径漂移；注入结果与改动前逐字节相同（同一成熟夹具下 6 档预算全部逐字节一致）。
+- **省略标记按需预留**（KI-8）：`selectHistoryBlocks()` 先按完整 `budget` 装箱，确认「有块被丢」且 `used + markerCost` 放不下时才按 `budget - markerCost` 重装一次（等于只把被裁的残块再收 29 字符），绝不为了挂标记把整块正文丢掉。`dropped === 0` 时不再白空这段额度；`usedChars === renderHistorySections(groups).length` 仍是硬不变式。
+- **自检从 117 条增至 121 条**：新增「渲染异常只丢历史段」「省略标记按需预留（含不牺牲整块）」「尾裁不再留残缺实体」「数字字符串锚点归一化」四条用例；「空块不产空组」改为断言「空块不进候选、不影响 `dropped`」，`historyCandidates` 的零分块断言从「候选里没有零分块」改为「注入结果里没有零分块」——都是语义有意变更，不是放宽。
+
+### 文档
+- 新增 `docs/KNOWN-ISSUES.md`：已知问题台账（ID / 级别 / 状态 / 问题 / 修它的触发条件），记入 10 条审查发现，本版关闭 8 条（KI-1/3/4/5/6/7/8/10），KI-2（历史段渲染缺可提交的回归守卫）与 KI-9（`docs/superpowers/` 历史存档的旧表述）保持开放。
+- `docs/ARCHITECTURE.md` §5 与 `docs/CONFIG.md` 的 `relevanceMinScore` 行同步改口径：门槛只用来判分支、候选返回全量，过滤统一由选块器施加；选块器小节补上「标题单点构造」「残缺实体收尾」「省略标记按需预留」。`docs/superpowers/` 下的带日期存档按 KI-9 保持原样。
+- `README.md` 目录结构补上 `docs/KNOWN-ISSUES.md`。
+
 ## [1.3.1] - 2026-12-13
 
 v1.3.0 最终审查里「延后 Minor」清单的清理补丁：文档口径与实现对齐，历史段内部状态收敛成单一来源，并给选块器 / 锚点补上防御性边界。无配置变更、无破坏性行为变更；用户可见变化只有两处：① `relevanceMinScore` 配得高于所有候选分时不再静默丢掉历史段（降级为锚点）；② 会话名显示修正——文件名里含多个 `_` 时不再被截断（如 `2026-11-01_my_session.md` 从 `（会话 my）` 变为 `（会话 my_session）`）。

@@ -232,7 +232,7 @@ dsh-memory/
 ├─ package.json          # dsh.bundle.patch / exports / files / scripts
 ├─ locale/               # zh.json、en.json（设置页里的名字与描述）
 ├─ icon.svg              # 插件图标
-├─ docs/                 # CONFIG.md（字段手册）、ARCHITECTURE.md（实现说明）
+├─ docs/                 # CONFIG.md（字段手册）、ARCHITECTURE.md（实现说明）、KNOWN-ISSUES.md（已知问题台账）
 ├─ scripts/              # 维护脚本：修时间戳、去重、看会话原始日志
 ├─ test/selftest.mjs     # 离线自检：不依赖 Harness 运行时
 ├─ .githooks/            # pre-commit + check-secrets.mjs（隐私守卫）

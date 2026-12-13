@@ -1478,6 +1478,16 @@ function templateWeight(blockText, penalty = 0.25) {
 }
 
 /**
+ * `### 历史会话 …` 组标题的**唯一**构造点。
+ * 转义策略只写在这里：渲染出口 renderHistorySections() 与选块器的 headCost 都调它，
+ * 换出口/改记账时不会有一边忘了转义、另一边按未转义长度记账。
+ * recent 分支不走选块器、由整段字符串统一转义，故不改用它（复用会双重转义）。
+ */
+function historyGroupHeading(file) {
+  return `### 历史会话 ${escapeMemoryTags(prettySessionName(file))}\n`
+}
+
+/**
  * 把选中的分组渲染成注入形状；不做任何裁剪（裁剪责任在 selectHistoryBlocks）。
  */
 function renderHistorySections(groups) {
@@ -1485,11 +1495,27 @@ function renderHistorySections(groups) {
   return list
     // 文件名也要转义：POSIX 上 `sessions/` 里的文件名可以含 `<dsh_memory>`，而
     // `## 标题` 前缀里的目录名 / recap 文件名 / 归档目录名都已按同一承诺转义。
-    .map(
-      ({ file, blocks }) =>
-        `### 历史会话 ${escapeMemoryTags(prettySessionName(file))}\n${blocks.join('\n\n')}`,
-    )
+    .map(({ file, blocks }) => `${historyGroupHeading(file)}${blocks.join('\n\n')}`)
     .join('\n\n')
+}
+
+/**
+ * 历史段的唯一渲染出口：结构化 groups 现算，recent 直接返回裁好的字符串。
+ * 异常必须在这里就地兜住：三个调用点（空工作区判定、收敛循环、最终 assemble）都在
+ * `buildDigest()` 外层 try 之外，沿调用链抛出去会让整份 digest 不生成（连固定段都没了），
+ * 而正确语义只是「渲染失败 = 历史段为空」。
+ */
+function renderHistorySection(groups, heading, recentText) {
+  try {
+    if (Array.isArray(groups) && groups.length > 0) {
+      const rendered = renderHistorySections(groups)
+      return rendered === '' ? '' : `${heading}\n\n${rendered}`
+    }
+    return typeof recentText === 'string' ? recentText : ''
+  } catch (error) {
+    warn(`渲染历史段失败（本次只丢历史段）：${error instanceof Error ? error.message : error}`)
+    return ''
+  }
 }
 
 /**
@@ -1500,6 +1526,7 @@ function renderHistorySections(groups) {
  * 一次就会双重转义）。`buildDigest()` 装配时不会再整段转义，所以 usedChars 等于
  * renderHistorySections(groups).length，是渲染后正文段的精确长度；段标题、拼接换行
  * 与省略标记的空间由调用方传进来的 limit 另行扣除。
+ * 省略标记的空间是**按需**预留的：先按完整 budget 装箱，确认真的丢了块再去腾。
  */
 function selectHistoryBlocks(candidates, options) {
   // 默认参数只挡 undefined，传 null 会在解构处抛 TypeError；纯函数不抛错的契约
@@ -1515,14 +1542,23 @@ function selectHistoryBlocks(candidates, options) {
   } = opts
   const result = { groups: [], usedChars: 0, dropped: 0, includeMarker: false }
   const total = Math.max(0, Math.trunc(Number(limit) || 0))
-  // 省略标记的空间先留出来：装不下时反正要写这句，先扣掉比事后补救简单、也可预测。
+  // 省略标记的实际开销先只算不扣：dropped === 0 时（没有块被丢）这二三十个字符本是白空的。
+  // 装箱用完整 budget，装箱结束后再按需为标记腾空间（见函数末尾的两阶段逻辑）。
   const markerCost = marker === '' ? 0 : escapeMemoryTags(String(marker)).length + 2
-  const budget = Math.max(0, total - escapeMemoryTags(String(heading)).length - 2 - markerCost)
+  const budget = Math.max(0, total - escapeMemoryTags(String(heading)).length - 2)
   if (budget < MIN_SECTION_CHARS) return result
 
   // file 也要能拼标题：畸形候选（缺 text / 缺 file）一律跳过而不是让整次注入抛错。
+  // 空块（trim 后没有正文）直接挡在候选外：它产不出正文，只会白占一个名额，还会让
+  // includeMarker 误以为「有内容被省略」而追加一句误导性的省略提示。
   const list = Array.isArray(candidates)
-    ? candidates.filter((item) => item && typeof item.text === 'string' && typeof item.file === 'string')
+    ? candidates.filter(
+        (item) =>
+          item &&
+          typeof item.text === 'string' &&
+          typeof item.file === 'string' &&
+          item.text.trim() !== '',
+      )
     : []
   const passed = list.filter((item) => (Number(item.score) || 0) >= minScore)
   if (passed.length === 0) return result
@@ -1548,53 +1584,72 @@ function selectHistoryBlocks(candidates, options) {
     )
   const ordered = [...anchors, ...ranked]
 
-  const groups = new Map()
-  let used = 0
-  let stopped = false
-  for (const item of ordered) {
-    if (stopped) break
-    const known = groups.has(item.file)
-    // 标题要经 escapeMemoryTags() 再进渲染，记账必须用转义后的长度，否则文件名里带
-    // `<dsh_memory>` 时预算会低估几个字符，usedChars 也就对不上真实渲染长度。
-    const headCost = known
-      ? 0
-      : escapeMemoryTags(`### 历史会话 ${prettySessionName(item.file)}\n`).length
-    const groupGap = groups.size === 0 || known ? 0 : 2
-    const blockGap = known && groups.get(item.file).length > 0 ? 2 : 0
-    const room = budget - used - groupGap - headCost - blockGap
-    if (room <= 0) break
-    const body = escapeMemoryTags(clipDoc(String(item.text).trim(), sessionTextLimit))
-    // 畸形空块（trim 后没有正文）收进来只会产出一个只有 `### 历史会话 …` 标题、
-    // 没有正文的空组。它通过了 score/file 门槛但因故未收入，按 dropped 的既有定义
-    //（“通过门槛但没被收入”）继续计入，所以这里不递减。
-    if (body === '') continue
-    if (body.length <= room) {
-      const blocks = groups.get(item.file) ?? []
-      blocks.push(body)
-      groups.set(item.file, blocks)
-      used += groupGap + headCost + blockGap + body.length
-      result.dropped -= 1
-      continue
+  /**
+   * 贪心装箱。`cap` 是正文可用额度；`used` 是相对 renderHistorySections(groups) 的精确记账。
+   * 抽成闭包是因为省略标记可能要**重装一次**（见下方第二阶段），不能把记账状态写在体外。
+   */
+  const pack = (cap) => {
+    const groups = new Map()
+    let used = 0
+    let dropped = passed.length
+    let stopped = false
+    for (const item of ordered) {
+      if (stopped) break
+      const known = groups.has(item.file)
+      // 标题长度走 historyGroupHeading()（唯一构造点），记账必须用转义后的长度，否则
+      // 文件名里带 `<dsh_memory>` 时预算会低估几个字符，usedChars 也对不上真实渲染长度。
+      const headCost = known ? 0 : historyGroupHeading(item.file).length
+      const groupGap = groups.size === 0 || known ? 0 : 2
+      const blockGap = known && groups.get(item.file).length > 0 ? 2 : 0
+      const room = cap - used - groupGap - headCost - blockGap
+      if (room <= 0) break
+      const body = escapeMemoryTags(clipDoc(String(item.text).trim(), sessionTextLimit))
+      if (body.length <= room) {
+        const blocks = groups.get(item.file) ?? []
+        blocks.push(body)
+        groups.set(item.file, blocks)
+        used += groupGap + headCost + blockGap + body.length
+        dropped -= 1
+        continue
+      }
+      // 放不下：残量还够装半句就收个尾，否则整块放弃（不塞碎句，也不跳过它去找更小的块）
+      if (room >= MIN_HISTORY_TAIL) {
+        const blocks = groups.get(item.file) ?? []
+        // clipTail 会在起点后 120 字符内有换行时把起点前移，返回值可能短于 room：
+        // 按实际长度记账，usedChars 才等于真实注入长度（否则是虚高值）。
+        // 它作用在**已转义**的文本上，可能把 `&lt;` 切成 `&l…` 这样的碎实体。安全上不可
+        // 利用（不会重组出裸标签），但半截实体进上下文毫无意义，所以收尾把不完整的实体
+        // 残片去掉：`/&[a-z#0-9]*$/u` 只在「& 之后全是实体名字符且没有 `;`」时命中。
+        const tail = clipTail(body, room).replace(/&[a-z#0-9]*$/u, '')
+        if (tail !== '') {
+          blocks.push(tail)
+          groups.set(item.file, blocks)
+          used += groupGap + headCost + blockGap + tail.length
+          dropped -= 1
+        }
+      }
+      stopped = true
     }
-    // 放不下：残量还够装半句就收个尾，否则整块放弃（不塞碎句，也不跳过它去找更小的块）
-    if (room >= MIN_HISTORY_TAIL) {
-      const blocks = groups.get(item.file) ?? []
-      // clipTail 会在起点后 120 字符内有换行时把起点前移，返回值可能短于 room：
-      // 按实际长度记账，usedChars 才等于真实注入长度（否则是虚高值）。
-      const tail = clipTail(body, room)
-      blocks.push(tail)
-      groups.set(item.file, blocks)
-      used += groupGap + headCost + blockGap + tail.length
-      result.dropped -= 1
-    }
-    stopped = true
+    return { groups, used, dropped }
   }
 
-  result.groups = [...groups.entries()].map(([file, blocks]) => ({ file, blocks }))
-  result.usedChars = used
-  // 没有任何组就不能挂省略标记：否则装配出一个「更多历史记录已省略」却没有任何历史段的
-  // 悬空标记，模型会以为被省略的内容之前出现过。
-  result.includeMarker = groups.size > 0 && result.dropped > 0 && marker !== ''
+  // 第一阶段：用完整 budget 装箱。省略标记的空间**不预先扣**——没有块被丢时它是白空的。
+  let packed = pack(budget)
+  // 第二阶段：确认「确实有块被丢」才为标记腾空间。腾空间的做法是按
+  // `budget - markerCost` **重装一次**（等价于从尾部最小幅度收缩被裁的残块），而不是把
+  // 最后一块整块丢掉：一块正文有 200~900 字符，为了一句 34 字符的「还有更多」丢掉它
+  // 是纯亏损。装完仍然放不下标记（例如连一块都装不下的极端预算）就不挂标记，
+  // 也不去动已经装进去的正文。
+  let includeMarker = packed.groups.size > 0 && packed.dropped > 0 && markerCost > 0
+  if (includeMarker && packed.used + markerCost > budget) {
+    packed = pack(Math.max(0, budget - markerCost))
+    includeMarker = packed.groups.size > 0 && packed.dropped > 0 && packed.used + markerCost <= budget
+  }
+
+  result.groups = [...packed.groups.entries()].map(([file, blocks]) => ({ file, blocks }))
+  result.usedChars = packed.used
+  result.dropped = packed.dropped
+  result.includeMarker = includeMarker
   return result
 }
 
@@ -1709,9 +1764,10 @@ async function recentHistorySections(state, config) {
 
 /**
  * relevance 模式第一步：打分产出候选，不做任何裁剪与渲染。
- * 四条出口：
+ * 门槛（relevanceMinScore）只用来判分支，过滤一律交给 selectHistoryBlocks()：
  *  · 没有任何候选（空工作区）→ mode 'related' + 空候选，不注入历史段、也不走 anchor；
- *  · 有命中且有块过门槛（score >= relevanceMinScore）→ mode 'related'，只留过门槛的块；
+ *  · 有命中且有块过门槛（score >= relevanceMinScore）→ mode 'related'，返回全量候选
+ *    （含零分块；选块器会按同一门槛再筛一遍）；
  *  · 有命中但全被 relevanceMinScore 挡掉 → 降级 anchor，免得门槛配高了历史段静默消失；
  *  · 全零命中 → mode 'anchor'，降级成最近 relevanceAnchorTurns 块，免得冷启动工作区历史段整段消失。
  */
@@ -1747,16 +1803,21 @@ async function historyCandidates(state, config, query) {
   if (candidates.length === 0) return { candidates: [], mode: 'related' }
   const maxScore = candidates.reduce((best, item) => Math.max(best, item.score), 0)
   if (maxScore > 0) {
-    const related = candidates.filter((item) => item.score >= config.relevanceMinScore)
+    // 门槛在这里只做**分支判定**，不在这里过滤候选：统一由 selectHistoryBlocks() 施加，
+    // 避免两处各过滤一次、任一处改口径（边界、NaN 处理）就让候选集与注入结果悄悄漂移。
     // 门槛配得比任何候选的分数都高时，过滤结果为空会让历史段静默消失（连锚点都没有）。
     // 与「全零命中」同一兜底思路：降级到 anchor 分支，至少给最近一轮上下文。
-    if (related.length > 0) return { candidates: related, mode: 'related' }
+    if (candidates.some((item) => item.score >= config.relevanceMinScore)) {
+      return { candidates, mode: 'related' }
+    }
   }
-  // 绕过 resolveConfig() 的裸 config 可能缺键，也可能显式传 NaN：
-  // Math.max(0, undefined) / Math.max(0, NaN) 都是 NaN，`.slice(0, NaN)` 会静默返回空数组，
-  // 等于悄悄关掉锚点兜底。非有限值回退默认值；有限值（含显式 0 = 关掉锚点）原样遵守。
-  const anchorTurns = Number.isFinite(config.relevanceAnchorTurns)
-    ? Math.max(0, config.relevanceAnchorTurns)
+  // 绕过 resolveConfig() 的裸 config 可能缺键、可能显式传 NaN、也可能是数字字符串
+  // （`'2'`）：`Number.isFinite('2')` 是 false，直接判有限性会把合法配置静默回退成默认 1。
+  // 先 Number() 归一化再判有限性；非有限值回退默认值，有限值（含显式 0 = 关掉锚点、
+  // 负数 = 0）取 Math.max(0, Math.trunc(...))。
+  const anchorTurnsRaw = Number(config.relevanceAnchorTurns)
+  const anchorTurns = Number.isFinite(anchorTurnsRaw)
+    ? Math.max(0, Math.trunc(anchorTurnsRaw))
     : DEFAULTS.relevanceAnchorTurns
   const anchor = candidates
     .slice()
@@ -1965,17 +2026,12 @@ async function buildDigest(state, config) {
   let recentHistoryText = ''
   let historyMarker = false
   /**
-   * 历史段的唯一渲染出口：结构化 groups 现算，recent 直接返回裁好的字符串。
+   * 历史段的唯一渲染出口，收敛成一行转调：真实逻辑与异常兜底都在
+   * renderHistorySection()（见上方注释），这里只把 buildDigest 的三个状态绑进去。
    * 过去 historyGroups 与已渲染的 historyText 靠手工双写同步，收敛循环里还要再把
    * `${heading}\n\n${rendered}` 模板写一遍——同一份状态两份表示，模板两处写必然漂。
    */
-  const renderHistory = () => {
-    if (historyGroups.length > 0) {
-      const rendered = renderHistorySections(historyGroups)
-      return rendered === '' ? '' : `${historyHeading}\n\n${rendered}`
-    }
-    return recentHistoryText
-  }
+  const renderHistory = () => renderHistorySection(historyGroups, historyHeading, recentHistoryText)
   try {
     if (historyLimit >= MIN_SECTION_CHARS) {
       if (config.injectMode === 'relevance') {
@@ -3090,6 +3146,7 @@ export const __test = {
   DIGEST_SECTIONS,
   templateWeight,
   renderHistorySections,
+  renderHistorySection,
   selectHistoryBlocks,
   historyCandidates,
 }
