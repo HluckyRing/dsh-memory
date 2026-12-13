@@ -1553,9 +1553,12 @@ function selectHistoryBlocks(candidates, options = {}) {
     // 放不下：残量还够装半句就收个尾，否则整块放弃（不塞碎句，也不跳过它去找更小的块）
     if (room >= MIN_HISTORY_TAIL) {
       const blocks = groups.get(item.file) ?? []
-      blocks.push(clipTail(body, room))
+      // clipTail 会在起点后 120 字符内有换行时把起点前移，返回值可能短于 room：
+      // 按实际长度记账，usedChars 才等于真实注入长度（否则是虚高值）。
+      const tail = clipTail(body, room)
+      blocks.push(tail)
       groups.set(item.file, blocks)
-      used += groupGap + headCost + blockGap + room
+      used += groupGap + headCost + blockGap + tail.length
       result.dropped -= 1
     }
     stopped = true
