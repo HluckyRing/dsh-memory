@@ -3086,7 +3086,9 @@ export function apply(ctx, rawConfig) {
       'Write one durable note into THIS workspace\'s cross-session text memory, so future sessions in the same workspace can recall it. ' +
       'Use it for decisions, constraints, verified facts, task progress, and errors worth remembering across sessions — not for transient chatter. ' +
       'A note with a `title` is keyed by that title: writing the same title again REPLACES the previous entry in the same file, so keep one short ' +
-      'title per durable fact/decision and re-state it instead of piling up duplicates. Put the conclusion in `text`, the evidence in `reason`. ' +
+      'title per durable fact/decision and re-state it instead of piling up duplicates. Do not include `：` / `:` in `title` — they are ' +
+      'normalized to `-` on write (historically a full-width colon truncated the title and collided keys); prefer a short, colon-free stable label. ' +
+      'Examples: 默认值翻转 → decision; 分支状态 / 做到哪了 → progress. Put the conclusion in `text`, the evidence in `reason`. ' +
       'Triggers: 记住, 记录到记忆, 长期记忆, 跨会话, workspace memory, remember this.',
     parameters: {
       type: 'object',
@@ -3107,7 +3109,8 @@ export function apply(ctx, rawConfig) {
           type: 'string',
           description:
             'Stable label that IS the entry key. The same title written again replaces the earlier entry in that file (its text, kind label and ' +
-            'timestamp are rewritten and the entry moves to the end). Omit it for append-only notes, which are only deduplicated by exact text.',
+            'timestamp are rewritten and the entry moves to the end). Do not include `：` / `:` (they are normalized to `-` on write to avoid key ' +
+            'collisions). Omit it for append-only notes, which are only deduplicated by exact text.',
         },
         reason: {
           type: 'string',
@@ -3270,7 +3273,11 @@ export function apply(ctx, rawConfig) {
   ctx.tools.register({
     name: 'memory_search',
     description:
-      'Search THIS workspace\'s cross-session text memory (MEMORY.md, PROGRESS.md, archive/, recaps/, session logs) by literal keyword. ' +
+      'Search THIS workspace\'s cross-session text memory (MEMORY.md, PROGRESS.md, archive/, recaps/, session logs) by multi-word query. ' +
+      'Space-separated words and Chinese phrases are split into CJK bigrams and English terms; any matching term returns a hit. ' +
+      'Results are scored by the number of distinct terms matched, an all-terms bonus, earlier hit position, and file mtime decay; ' +
+      'within a file matches are sorted by descending score, and across files they are ordered by each file\'s highest score and returned ' +
+      'round-robin. ' +
       'Use it when the injected <dsh_memory> block is not enough: looking up an earlier decision, a past error, or how a previous session solved something. ' +
       'Triggers: 记忆检索, 之前会话, 上次怎么做的, recall from workspace memory.',
     parameters: {
@@ -3280,7 +3287,9 @@ export function apply(ctx, rawConfig) {
       properties: {
         query: {
           type: 'string',
-          description: 'Literal keyword or short phrase (case-insensitive).',
+          description:
+            'Search query (case-insensitive): space-separated words or a Chinese phrase. Terms are split into CJK bigrams and English words; ' +
+            'any matching term returns a hit, ranked by relevance score.',
         },
         limit: {
           type: 'integer',

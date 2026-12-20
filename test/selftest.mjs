@@ -1426,6 +1426,123 @@ try {
     }
   })
 
+  /**
+   * 任务 8：工具 description 是给模型看的「判据」，这里锁死必须出现的语义关键词
+   * （title 冒号规范化 / 多词检索口径 / Triggers 保留），不锁整句措辞。
+   */
+  const captureTask8ToolDefinitions = () => {
+    const registered = new Map()
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          registered.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    return { registered, dispose }
+  }
+
+  await test('memory_note description documents the title colon rule and examples', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const note = registered.get('memory_note')
+      assert.ok(note !== undefined, 'memory_note must be registered')
+      // 原有语义一条都不能少：title 是键 / 同名覆盖 / text 是结论 / reason 是依据 / Triggers
+      assert.match(note.description, /keyed by that title/iu, 'title-as-key semantics must stay')
+      assert.match(note.description, /REPLACES the previous entry/iu, 'same-title-replaces semantics must stay')
+      assert.match(note.description, /conclusion/iu, 'text=conclusion semantics must stay')
+      assert.match(note.description, /evidence/iu, 'reason=evidence semantics must stay')
+      assert.match(note.description, /workspace memory/iu, 'memory_note trigger must stay')
+      assert.match(note.description, /remember this/iu, 'memory_note trigger must stay')
+      // title 不要含 `：` / `:`，写入时规范化为 `-`（避免撞键）
+      assert.match(note.description, /`?：`?\s*\/\s*`?:`?/u, 'must mention both full-width and ASCII colons')
+      assert.match(
+        note.description,
+        /(?:free of|do not (?:include|use)|don't (?:include|use)|must not (?:contain|include)|without|avoid|不要含|避免)[^.]{0,40}(?:：|:)/iu,
+        'must tell the model to keep colons out of title',
+      )
+      assert.match(note.description, /normali[sz]\w*[^.]{0,60}`?-`?/iu, 'must say colons are normalized to -')
+      assert.match(note.description, /collid\w*|collision|撞键/iu, 'must explain the key-collision risk')
+      // 两个例子
+      assert.match(note.description, /默认值翻转\s*→\s*decision/u, 'decision example must be present')
+      assert.match(note.description, /分支状态\s*\/\s*做到哪了\s*→\s*progress/u, 'progress example must be present')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_note title parameter description documents the colon rule', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const note = registered.get('memory_note')
+      const title = note?.parameters?.properties?.title
+      assert.ok(title !== undefined, 'memory_note must keep its title parameter')
+      assert.equal(title.type, 'string', 'title must stay a string parameter')
+      // 其余语义不改：title 是条目键、省略即只追加
+      assert.match(title.description, /entry key/iu, 'title-as-entry-key must stay')
+      assert.match(title.description, /Omit it for append-only notes/iu, 'append-only semantics must stay')
+      // 同步补冒号判据
+      assert.match(title.description, /`?：`?\s*\/\s*`?:`?/u, 'title parameter must mention both colons')
+      assert.match(title.description, /normali[sz]\w*/iu, 'title parameter must say colons are normalized')
+      assert.match(title.description, /collid\w*|collision|撞键/iu, 'title parameter must mention key collisions')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_search description documents multi-word scoring and drops literal keyword', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const search = registered.get('memory_search')
+      assert.ok(search !== undefined, 'memory_search must be registered')
+      // 用途说明与 Triggers 保留
+      assert.match(search.description, /cross-session text memory/iu, 'search purpose must stay')
+      assert.match(search.description, /<dsh_memory>/u, 'the injected-block escape hatch must stay')
+      assert.match(search.description, /earlier decision/iu, 'search use-case must stay')
+      assert.match(search.description, /recall from workspace memory/iu, 'memory_search trigger must stay')
+      // 与任务 2 实际行为一致的多词检索口径
+      assert.match(
+        search.description,
+        /multi-word|space-separated|multiple (?:words|terms)/iu,
+        'must describe multi-word queries',
+      )
+      assert.match(search.description, /terms?\b/iu, 'must describe query terms')
+      assert.match(search.description, /scor(?:e|ed|ing)/iu, 'must describe relevance scoring')
+      assert.match(search.description, /round[- ]?robin|rotat/iu, 'must describe round-robin merge across files')
+      assert.doesNotMatch(search.description, /literal keyword/iu, 'must no longer claim literal-keyword-only search')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_search query parameter description documents multi-word matching', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const search = registered.get('memory_search')
+      const query = search?.parameters?.properties?.query
+      assert.ok(query !== undefined, 'memory_search must keep its query parameter')
+      assert.equal(query.type, 'string', 'query must stay a string parameter')
+      assert.doesNotMatch(query.description, /^Literal keyword/u, 'query description must not open with literal keyword')
+      assert.doesNotMatch(query.description, /Literal keyword or short phrase/iu, 'the old literal phrase must be gone')
+      assert.doesNotMatch(query.description, /literal keyword/iu, 'must no longer claim literal keyword')
+      assert.match(
+        query.description,
+        /multi-word|space-separated|multiple (?:words|terms)/iu,
+        'query description must describe multi-word queries',
+      )
+      assert.match(query.description, /terms?\b|words?\b/iu, 'query description must mention terms/words')
+      assert.match(query.description, /case-insensitive/iu, 'case-insensitive must stay documented')
+      assert.match(query.description, /scor|relevan/iu, 'query description must mention relevance scoring')
+    } finally {
+      dispose()
+    }
+  })
+
   await test('memory prompt context opts out of {{variable}} interpolation', async () => {
     const captured = []
     const contextCwd = join(root, 'context-workspace')
