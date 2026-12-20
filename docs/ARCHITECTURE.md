@@ -100,8 +100,8 @@ export function apply(ctx, rawConfig) { ... }
 ### 5.2 `memory_status`：健康面板
 
 - **字符数**：`memoryChars` / `progressChars` / `rootMemoryChars` 是文件全文的 `string.length`（缺失为 `0`）；既有 `memoryBytes` / `progressBytes` 保留 UTF-8 字节数。注入预算按字符算，中文下字节数会大 3 倍，两个都要报。
-- **最近更新天数**（`lastUpdateDays: { memory, progress, rootMemory }`）：整数天 = `max(0, floor((now - t) / 86400000))`，`now = Date.now()` 每次调用只取一次；**文件缺失/不可读为 `-1`**（`output.schema` 只用基础类型，不用 `null`，见 R11）。`MEMORY.md` / `PROGRESS.md` 从文件末尾向前找最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间（本地时间解析，与 `todoSnapshotForDigest()` 同口径），解析不到退回该文件 `mtime`；`rootMemory` 用工作区根 `MEMORY.md` 的 `mtime`。
-- **告警**（`warnings: string[]`，顺序固定）：① 根 `MEMORY.md` > `DIGEST_SECTIONS` 里 rootMemory 段配额（2000 字符，`clipDoc` 会裁）；② `MEMORY.md` / `PROGRESS.md` 超过 `planBudget(config.maxInjectChars, config.historyReserveRatio)` 缩放后的对应段配额（不硬编码 8000 / 0.3，文案含文件名与配额数字）；③ `TODOS.md` 快照年龄 > `config.todoMaxAgeDays`（优先解析 `- 更新：YYYY-MM-DD HH:mm:ss`，解析不到退回 `mtime`；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）；④ `notes.duplicateTitleCount > 0` 时并入同名键重复文案（`duplicateTitleNotice()` 让 render 原行与 `warnings` 共用同一句）。所有阈值都是**严格大于**才告警。
+- **最近更新天数**（`lastUpdateDays: { memory, progress, rootMemory }`）：整数天 = `max(0, floor((now - t) / 86400000))`，`now = Date.now()` 每次调用只取一次；**文件缺失/不可读为 `-1`**（`output.schema` 只用基础类型，不用 `null`）。`MEMORY.md` / `PROGRESS.md` 从文件末尾向前找最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间（本地时间解析，与 `todoSnapshotForDigest()` 同口径），解析不到退回该文件 `mtime`；`rootMemory` 用工作区根 `MEMORY.md` 的 `mtime`。
+- **告警**（`warnings: string[]`，顺序固定）：① 根 `MEMORY.md` 超过 `planBudget(config.maxInjectChars, config.historyReserveRatio)` 里 `rootMemory` 段的**缩放后配额**（与其它段同一 scale，与 `buildDigest()` 的段配额同源——实际注入还会扣 `<dsh_memory>` 边框开销、裁剪边界略早于该配额；`config.includeWorkspaceMemoryDoc === false` 时根文件不进注入、不产生该告警，字段照常返回）；② `MEMORY.md` / `PROGRESS.md` 超过同一 `planBudget()` 缩放后的对应段配额（不硬编码 8000 / 0.3，文案含文件名与配额数字）；③ `TODOS.md` 快照年龄 > `config.todoMaxAgeDays`（优先解析 `- 更新：YYYY-MM-DD HH:mm:ss`，解析不到退回 `mtime`；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）；④ `notes.duplicateTitleCount > 0` 时并入同名键重复文案（`duplicateTitleNotice()` 让 render 原行与 `warnings` 共用同一句）。所有阈值都是**严格大于**才告警。
 - **render**：既有行与原文案全部保留；字节行补字符数与根文件字符数、另起一行 `最近更新：… N 天前`（`-1` 显示「缺失」）；仅当 `warnings.length > 0` 时在末尾追加一行 `⚠ 健康提示：${warnings.join('；')}`，无告警不显示该行。
 
 ### 6. 工具注册必须给原生 JSON Schema
@@ -167,7 +167,7 @@ ctx.tools.register({
 | `pickEntries()` / `clipIndexForDigest()` | 条目级挑选（锚点 + 命中条目 + 份额裁剪 + `另有 N 条` 标记）与索引尾部保留；两者都只保证「不超过给定额度」，不再由 `clipDoc` 二次硬裁 |
 | `upsertNoteEntry()` | 记忆条目的**写入语义**纯函数：`title` 是键，同名覆盖（整块替换旧条目 + 移到末尾），无标题则退回「同正文不重复写」；返回 `created` / `updated` / `duplicate` |
 | `noteHygiene()` | 条目卫生统计（`memory_status.notes`）：条目数、带标题 / 无标题数、以及**同一文件里重复出现的标题键**。口径与 `upsertNoteEntry()` 的键一致（标题取到第一个冒号），重复键 = 下次写入只会覆盖到其中一条 |
-| `healthReport()` / `lastEntryTimestamp()` / `todosUpdatedAt()` | `memory_status` 健康面板的纯计算：字符数（`string.length`）、最近更新天数（文件末尾最后一条条目时间戳 → 文件 mtime 回退；缺失为 `-1`）、告警列表（固定顺序：根 `MEMORY.md` > 2000 → `MEMORY.md` / `PROGRESS.md` 超 `planBudget()` 段配额 → `TODOS.md` 超过 `todoMaxAgeDays` → 同名键重复）；`duplicateTitleNotice()` 是重复键文案的单点构造 |
+| `healthReport()` / `lastEntryTimestamp()` / `todosUpdatedAt()` | `memory_status` 健康面板的纯计算：字符数（`string.length`）、最近更新天数（文件末尾最后一条条目时间戳 → 文件 mtime 回退；缺失为 `-1`）、告警列表（固定顺序：根 `MEMORY.md` → `MEMORY.md` / `PROGRESS.md` 均超 `planBudget()` 缩放后的对应段配额（`includeWorkspaceMemoryDoc: false` 时跳过根段）→ `TODOS.md` 超过 `todoMaxAgeDays` → 同名键重复）；`duplicateTitleNotice()` 是重复键文案的单点构造 |
 | `buildDigest()` | 磁盘 → `<dsh_memory>` 文本（配额表 → 逐段渲染 → 未用额度回流 → 硬上限收敛） |
 | `historyCandidates()` / `selectHistoryBlocks()` / `recentHistorySections()` | 相关度候选打分、选块装箱与 `recent` 模式的固定挑选策略 |
 | `analyzeSearchLine()` / `scoreSearchLine()` / `searchFileKey()` | `memory_search` 的逐行命中与打分（命中词数 ×2 + 全中 +1 + 首个命中位置 0–0.5，同文件内排序用）与跨文件排序键（只取基础分 × mtime 衰减、不含位置加权）；`SEARCH_FILE_TIE_EPSILON = 1e-6` 是跨文件同分容差 |

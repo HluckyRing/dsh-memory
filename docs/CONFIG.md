@@ -68,7 +68,7 @@
 
 - **字符数**：`memoryChars` / `progressChars` / `rootMemoryChars` 是文件全文的 `string.length`（缺失为 0）；`memoryBytes` / `progressBytes` 保留 UTF-8 字节数。
 - **最近更新天数**：`lastUpdateDays: { memory, progress, rootMemory }`，整数天 = `max(0, floor((now - t) / 86400000))`（`now` 每次调用只取一次）；**文件缺失/不可读为 `-1`**（`output.schema` 只用基础类型，不用 `null`）。`MEMORY.md` / `PROGRESS.md` 从文件末尾向前找最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间（本地时间解析，与 `todoSnapshotForDigest()` 同口径），找不到则退回该文件 mtime；`rootMemory` 直接用工作区根 `MEMORY.md` 的 mtime。
-- **告警**（`warnings`，顺序固定）：根 `MEMORY.md` > 2000 字符 → `MEMORY.md` / `PROGRESS.md` 超过 `planBudget(maxInjectChars, historyReserveRatio)` 里对应段配额（随 `maxInjectChars` / `historyReserveRatio` 缩放，不硬编码 8000 / 0.3；文案含文件名与配额数字）→ `TODOS.md` 快照年龄超过 `todoMaxAgeDays`（优先解析 `- 更新：`，解析不到退回 mtime；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）→ 同名键重复（沿用 `notes` 的重复键文案）。所有阈值都是**严格大于**才告警，等于阈值不告警。
+- **告警**（`warnings`，顺序固定）：根 `MEMORY.md` / `MEMORY.md` / `PROGRESS.md` 超过 `planBudget(maxInjectChars, historyReserveRatio)` 里对应段（`rootMemory` / `memory` / `progress`）的**缩放后配额**（随 `maxInjectChars` / `historyReserveRatio` 缩放，不硬编码 8000 / 0.3 / 2000——根段与其它段同一 scale，与 `buildDigest()` 的段配额同源（实际注入还会扣 `<dsh_memory>` 边框开销、裁剪边界略早于该配额）；`includeWorkspaceMemoryDoc: false` 时根文件不进注入、不产生根告警，字段照常返回；文案含文件名与配额数字）→ `TODOS.md` 快照年龄超过 `todoMaxAgeDays`（优先解析 `- 更新：`，解析不到退回 mtime；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）→ 同名键重复（沿用 `notes` 的重复键文案）。所有阈值都是**严格大于**才告警，等于阈值不告警。
 - **render**：既有行与原文案保留；字节行补字符数、另起一行「最近更新：… N 天前」（`-1` 显示「缺失」），仅当 `warnings` 非空时在末尾追加一行 `⚠ 健康提示：…`（多条以 `；` 连接），无告警不显示该行。
 
 ## 典型组合

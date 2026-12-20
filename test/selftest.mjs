@@ -5798,16 +5798,23 @@ try {
     }
   })
 
-  await test('memory_status warns when the workspace root MEMORY.md exceeds 2000 chars', async () => {
+  await test('memory_status warns when the workspace root MEMORY.md exceeds its scaled quota', async () => {
+    // R12：根 MEMORY.md 与 memory / progress 同一套配额——planBudget() 缩放后的 rootMemory 段 limit，
+    // 不是名义配额 2000（默认 8000/0.3 下缩放到 1120；实际注入还会扣 <dsh_memory> 边框开销）。
+    const defaultConfig = t.resolveConfig({})
+    const plan = t.planBudget(defaultConfig.maxInjectChars, defaultConfig.historyReserveRatio)
+    const rootLimit = plan.sections.find((section) => section.key === 'rootMemory').limit
+    assert.ok(rootLimit < 2000, 'fixture must use the scaled quota, not the nominal 2000')
+
     const over = await mountStatusPanel('root-over', {
       files: {
-        'MEMORY.md': fitChars('# 根记忆\n\n', 2001, '乙'),
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
         '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
       },
     })
     try {
       const result = await over.status()
-      assert.equal(result.rootMemoryChars, 2001)
+      assert.equal(result.rootMemoryChars, rootLimit + 1)
       assert.equal(
         result.warnings.length,
         1,
@@ -5815,8 +5822,8 @@ try {
       )
       assert.match(result.warnings[0], /根 MEMORY\.md/u)
       assert.ok(
-        hasNumber(result.warnings[0], 2000),
-        `root warning must name the 2000-char budget: ${result.warnings[0]}`,
+        hasNumber(result.warnings[0], rootLimit),
+        `root warning must name the scaled quota ${rootLimit}: ${result.warnings[0]}`,
       )
       const rendered = over.render(result)
       assert.match(rendered, /⚠ 健康提示：/u)
@@ -5827,16 +5834,40 @@ try {
 
     const atCap = await mountStatusPanel('root-at-cap', {
       files: {
-        'MEMORY.md': fitChars('# 根记忆\n\n', 2000, '乙'),
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit, '乙'),
         '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
       },
     })
     try {
       const result = await atCap.status()
-      assert.equal(result.rootMemoryChars, 2000)
-      assert.deepEqual(result.warnings, [], 'exactly 2000 chars must not warn (strictly greater)')
+      assert.equal(result.rootMemoryChars, rootLimit)
+      assert.deepEqual(result.warnings, [], 'exactly at the scaled quota must not warn (strictly greater)')
     } finally {
       atCap.dispose()
+    }
+
+    // 根 MEMORY.md 不进注入（includeWorkspaceMemoryDoc: false）时按配额告警就是空告警：不产生根告警，
+    // 但两个字段（字符数 / 最近更新天数）照常返回。
+    const notInjected = await mountStatusPanel('root-not-injected', {
+      config: { includeWorkspaceMemoryDoc: false },
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await notInjected.status()
+      assert.equal(result.rootMemoryChars, rootLimit + 1)
+      assert.ok(Number.isInteger(result.lastUpdateDays.rootMemory), 'rootMemory age must still be reported')
+      assert.equal(
+        result.warnings.some((warning) => /根 MEMORY\.md/u.test(warning)),
+        false,
+        `includeWorkspaceMemoryDoc: false must not warn about the root file: ${JSON.stringify(result.warnings)}`,
+      )
+      assert.deepEqual(result.warnings, [], 'nothing else exceeds its quota in this fixture')
+      assert.doesNotMatch(notInjected.render(result), /⚠ 健康提示/u)
+    } finally {
+      notInjected.dispose()
     }
   })
 
@@ -6121,8 +6152,10 @@ try {
     const now = Date.now()
     const quotaConfig = { maxInjectChars: 4000, historyReserveRatio: 0.3, todoMaxAgeDays: 3 }
     const plan = t.planBudget(4000, 0.3)
+    const rootLimit = plan.sections.find((section) => section.key === 'rootMemory').limit
     const memoryLimit = plan.sections.find((section) => section.key === 'memory').limit
     const progressLimit = plan.sections.find((section) => section.key === 'progress').limit
+    assert.ok(rootLimit < 2000, 'fixture must use the scaled root quota, not the nominal 2000')
     const dupStamp = localStamp(now - 1.5 * DAY_MS)
     const memoryPrefix = [
       '# 长期记忆',
@@ -6145,7 +6178,7 @@ try {
     const panel = await mountStatusPanel('all-warnings', {
       config: quotaConfig,
       files: {
-        'MEMORY.md': fitChars('# 根记忆\n\n', 2001, '乙'),
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
         '.dsh-memory/MEMORY.md': memoryText,
         '.dsh-memory/PROGRESS.md': progressText,
         '.dsh-memory/TODOS.md': todosText,
@@ -6165,7 +6198,7 @@ try {
       }
       // 固定顺序：根 MEMORY.md → MEMORY.md → PROGRESS.md → TODOS.md → 同名键重复
       assert.match(result.warnings[0], /根 MEMORY\.md/u)
-      assert.ok(hasNumber(result.warnings[0], 2000))
+      assert.ok(hasNumber(result.warnings[0], rootLimit))
       assert.match(result.warnings[1], /MEMORY\.md/u)
       assert.doesNotMatch(result.warnings[1], /根 MEMORY\.md/u)
       assert.ok(hasNumber(result.warnings[1], memoryLimit))

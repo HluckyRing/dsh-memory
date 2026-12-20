@@ -3292,12 +3292,6 @@ function noteHygiene(memoryText, progressText) {
 
 /* ────────────────────────────── 健康面板（memory_status） ────────────────────────────── */
 
-/**
- * 根 `MEMORY.md` 的注入配额：`DIGEST_SECTIONS` 里 rootMemory 段的固定配额（不随总预算缩放），
- * 超过它就会被 `clipDoc` 裁掉，所以健康面板按同一个数字告警。
- */
-const ROOT_MEMORY_HEALTH_LIMIT = DIGEST_SECTIONS.find((section) => section.key === 'rootMemory').quota
-
 /** 记忆条目的标准行首时间戳：`- YYYY-MM-DD HH:mm:ss `（`memory_note` 的写入格式）。 */
 const ENTRY_TIME = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /u
 
@@ -3367,7 +3361,7 @@ function duplicateTitleNotice(notes) {
  *   rootMemory: {text: string, mtime: number|null, exists: boolean},
  *   todos: {text: string, mtime: number|null, exists: boolean},
  *   notes: {duplicateTitleCount: number, duplicateTitles: string[]},
- *   config: {maxInjectChars: number, historyReserveRatio: number, todoMaxAgeDays: number},
+ *   config: {maxInjectChars: number, historyReserveRatio: number, todoMaxAgeDays: number, includeWorkspaceMemoryDoc: boolean},
  * }} input
  */
 function healthReport({ now, memory, progress, rootMemory, todos, notes, config }) {
@@ -3383,13 +3377,16 @@ function healthReport({ now, memory, progress, rootMemory, todos, notes, config 
     // 根 MEMORY.md 是用户手写文件，没有统一条目格式，只按 mtime。
     rootMemory: rootMemory?.exists ? ageDaysSince(rootMemory.mtime, now) : -1,
   }
-  // 配额从当前 config 现算，不硬编码 8000 / 0.3：改了预算或历史保底，阈值必须跟着走。
+  // 所有段的配额都从当前 config 经 planBudget() 现算（根 MEMORY.md 的 rootMemory 段与
+  // memory / progress 同源缩放；实际注入还会扣除 <dsh_memory> 边框开销），不硬编码 8000 / 0.3 / 2000。
   const plan = planBudget(config.maxInjectChars, config.historyReserveRatio)
   const limitOf = (key) => plan.sections.find((section) => section.key === key)?.limit ?? 0
   const warnings = []
-  if (rootMemoryChars > ROOT_MEMORY_HEALTH_LIMIT) {
+  // includeWorkspaceMemoryDoc: false 时根 MEMORY.md 根本不进注入：按配额告警会是空告警（字段照常返回）。
+  const rootMemoryLimit = limitOf('rootMemory')
+  if (config.includeWorkspaceMemoryDoc !== false && rootMemoryChars > rootMemoryLimit) {
     warnings.push(
-      `根 MEMORY.md ${rootMemoryChars} 字符，超过注入配额 ${ROOT_MEMORY_HEALTH_LIMIT}（超出部分会被裁剪，建议精简）`,
+      `根 MEMORY.md ${rootMemoryChars} 字符，超过注入配额 ${rootMemoryLimit}（超出部分会被裁剪，建议精简）`,
     )
   }
   const memoryLimit = limitOf('memory')
