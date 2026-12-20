@@ -2214,14 +2214,22 @@ try {
     // 只造「30 个文件各 1 条命中」是不够的——那种形状下旧实现同样返回 10 个不同文件，
     // 这条用例就只是把 totalMatches 测了一遍，轮转本身没有守卫。
     const greedy = Array.from({ length: 9 }, (_, i) => `- 2026-11-01 [事实] ROTATEKEY 密集命中第 ${i + 1} 条`)
-    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    // 打分带文件 mtime 衰减：不钉时间的话，写 MEMORY.md 与写会话文件之间的磁盘耗时（> ~1.25 秒时）
+    // 会让 MEMORY.md 的 fileKey 落后于每个会话文件，被排到 21 个会话文件之后，limit:10 的 round 0
+    // 就只取会话文件。把两边 mtime 钉成同一时刻，这条用例只验证轮转本身，不依赖写入速度。
+    const pinned = new Date('2026-11-01T00:00:00Z')
+    const memoryFile = join(dir, 'MEMORY.md')
+    await writeFile(memoryFile, `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    await utimes(memoryFile, pinned, pinned)
     const sessionsDir = join(dir, 'sessions')
     for (let i = 1; i <= 21; i += 1) {
+      const sessionFile = join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`)
       await writeFile(
-        join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`),
+        sessionFile,
         `# 会话记录\n\n- 会话：session-rot-${i}\n\n## 第 1 轮 · 2026-11-01 10:00:00\n- 用户：ROTATEKEY 出现在第 ${i} 个会话\n`,
         'utf8',
       )
+      await utimes(sessionFile, pinned, pinned)
     }
     const tools = new Map()
     const agent = {
