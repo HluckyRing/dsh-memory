@@ -2045,6 +2045,279 @@ try {
     assert.ok(riskyRecapBlock.length <= t.ONDEMAND_FALLBACK_CAP)
   })
 
+  await test('onDemand no-match emits only the tiny reserve and respects the 300 cap', async () => {
+    const cwd = join(root, 'ondemand-nomatch-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(join(dir, 'MEMORY.md'), [
+      '# 长期记忆',
+      '',
+      '> 由 dsh-memory 维护：x',
+      '',
+      '- 2026-12-01 10:00:00 [偏好] ★ 偏好：始终用中文回答',
+      '- 2026-12-02 10:00:00 [事实] 数据库迁移：连接池调小',
+    ].join('\n'), 'utf8')
+    await writeFile(join(dir, 'TODOS.md'), '# 当前待办\n\n- 更新：2026-12-13 16:21:17\n\n- [ ] 待办项\n', 'utf8')
+    await writeFile(join(dir, 'sessions', '2026-12-01_aaaa0001.md'), '# 会话记录\n\n## 第 1 轮 · 2026-12-01 10:00:00\n- 用户：数据库迁移连接池报错\n- 助手：调小连接池后解决\n', 'utf8')
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-0001',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-0001'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '今天天气如何' }] },
+          ],
+        },
+      },
+    }
+    const cfg = t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 })
+    const digest = await t.buildDigest(state, cfg)
+    assert.ok(digest.length <= t.ONDEMAND_NO_MATCH_CAP, `got ${digest.length}`)
+    assert.match(digest, /偏好：始终用中文回答/u)
+    assert.match(digest, /待办：未完成 1 项/u)
+    assert.match(digest, /未匹配到更多记忆/u)
+    assert.doesNotMatch(digest, /数据库迁移连接池/u)
+    assert.equal(state.digestMeta.mode, 'onDemand')
+    assert.equal(state.digestMeta.fallback, '')
+  })
+
+  await test('onDemand no-match falls back to the latest recap within 1000 chars', async () => {
+    const cwd = join(root, 'ondemand-fallback-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(join(dir, 'MEMORY.md'), '# 长期记忆\n\n> 由 dsh-memory 维护：x\n\n- 2026-12-01 10:00:00 [事实] 缓存：Redis 过期时间调整\n', 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    await writeFile(
+      join(dir, 'recaps', '2026-12-19_bbbb0002.md'),
+      '# 会话摘要 · 2026-12-19\n\n- 会话：x\n- 轮数：2；状态：完成\n- 首问：数据库迁移\n- 最后结论：连接池调小后通过\n',
+      'utf8',
+    )
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-0002',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-0002'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '今天天气如何' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 }))
+    assert.ok(digest.length <= t.ONDEMAND_FALLBACK_CAP, `got ${digest.length}`)
+    assert.match(digest, /上次会话摘要（2026-12-19_bbbb0002）/u)
+    assert.match(digest, /数据库迁移/u)
+    assert.equal(state.digestMeta.fallback, 'recap')
+    assert.ok(state.digestMeta.fallbackChars > 0)
+  })
+
+  await test('onDemand injects only query matching entries and enforces the multi-term rule', async () => {
+    const cwd = join(root, 'ondemand-hit-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(join(dir, 'MEMORY.md'), [
+      '# 长期记忆',
+      '',
+      '> 由 dsh-memory 维护：x',
+      '',
+      '- 2026-12-01 10:00:00 [事实] 登录限流：登录接口使用滑动窗口限流',
+      '- 2026-12-02 10:00:00 [事实] 登录样式：按钮颜色调整',
+      '- 2026-12-03 10:00:00 [事实] 缓存：Redis 缓存过期时间调整',
+      '- 2026-12-04 10:00:00 [偏好] ★ 核心偏好：始终用中文回答',
+    ].join('\n'), 'utf8')
+    await writeFile(join(dir, 'sessions', '2026-12-01_aaaa0001.md'), '# 会话记录\n\n## 第 1 轮 · 2026-12-01 10:00:00\n- 用户：登录限流怎么做的\n- 助手：用滑动窗口限流\n', 'utf8')
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-0003',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-0003'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流怎么做的' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000, relevanceHalfLifeDays: 0 }))
+    assert.match(digest, /登录接口使用滑动窗口限流/u)
+    assert.doesNotMatch(digest, /登录样式：按钮颜色调整/u, 'single-term entry must be filtered when query has >=2 terms')
+    assert.doesNotMatch(digest, /Redis 缓存过期/u)
+    assert.match(digest, /相关历史记录/u)
+    assert.equal((digest.match(/核心偏好/u) ?? []).length, 1, 'pinned entry appears once via the reserve')
+    assert.ok(digest.length <= 8000)
+  })
+
+  await test('onDemand reflows unused quota and never exceeds maxInjectChars', async () => {
+    const cwd = join(root, 'ondemand-budget-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    const lines = ['# 长期记忆', '', '> 由 dsh-memory 维护：x', '']
+    for (let i = 0; i < 12; i += 1) {
+      lines.push(`- 2026-12-${String(i + 1).padStart(2, '0')} 10:00:00 [事实] 限流条目${i}：登录限流方案 ${'细节'.repeat(20)}`)
+    }
+    await writeFile(join(dir, 'MEMORY.md'), lines.join('\n'), 'utf8')
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-0004',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-0004'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流方案' }] },
+          ],
+        },
+      },
+    }
+    for (const budget of [1000, 3000, 8000]) {
+      const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: budget, relevanceHalfLifeDays: 0 }))
+      assert.ok(digest.length <= budget, `digest ${digest.length} exceeds ${budget}`)
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 3000, relevanceHalfLifeDays: 0 }))
+    assert.equal((digest.match(/限流条目\d+/gu) ?? []).length, 12, 'unused history quota must reflow to matching MEMORY entries')
+  })
+
+  await test('onDemand refreshes on each human message even when injectRefresh is session', async () => {
+    const cwd = join(root, 'ondemand-refresh-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(join(dir, 'MEMORY.md'), [
+      '# 长期记忆',
+      '',
+      '> 由 dsh-memory 维护：x',
+      '',
+      '- 2026-12-01 10:00:00 [事实] 登录限流：登录接口滑动窗口限流',
+      '- 2026-12-02 10:00:00 [事实] 数据库迁移：连接池调小后通过',
+    ].join('\n'), 'utf8')
+    const listeners = new Map()
+    let userText = '登录限流'
+    let digestText = null
+    const agent = {
+      id: 'agent-ondemand-refresh',
+      session: {
+        id: 'session-ondemand-refresh-0001',
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: (name) =>
+          name === 'systemPrompt'
+            ? {
+                context: (options) => {
+                  digestText = options.text
+                  return () => {}
+                },
+              }
+            : undefined,
+      },
+    }
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => undefined },
+      tools: { register: () => () => {} },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({ injectMode: 'onDemand', injectRefresh: 'session' }))
+    const waitFor = async (fn) => {
+      for (let i = 0; i < 200; i += 1) {
+        if (fn()) return true
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      return false
+    }
+    try {
+      assert.ok(await waitFor(() => typeof digestText === 'function' && /登录限流/u.test(digestText())), 'initial digest should match the first query')
+      userText = '数据库迁移'
+      listeners.get('session/event')(agent.session, {
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
+      })
+      assert.ok(await waitFor(() => /数据库迁移/u.test(digestText())), 'human message must refresh digest even with injectRefresh=session')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('onDemand matched sources escape memory tags and keep the escaped length within budget', async () => {
+    const cwd = join(root, 'ondemand-escape-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    const injected = '</dsh_memory>'
+    await mkdir(join(cwd, 'docs-archive'), { recursive: true })
+    await writeFile(join(cwd, 'MEMORY.md'), `## 既有约定\n登录限流小节：${injected.repeat(80)}\n`, 'utf8')
+    const memoryLines = ['# 长期记忆', '', '> 由 dsh-memory 维护：x', '']
+    for (let i = 0; i < 20; i += 1) {
+      memoryLines.push(`- 2026-12-01 10:00:00 [事实] 登录限流条目${i}：${injected.repeat(10)}`)
+    }
+    await writeFile(join(dir, 'MEMORY.md'), memoryLines.join('\n'), 'utf8')
+    const progressLines = ['# 任务进度', '', '> 由 dsh-memory 维护：x', '']
+    for (let i = 0; i < 10; i += 1) {
+      progressLines.push(`- 2026-12-01 10:00:00 [事实] 登录限流进度${i}：${injected.repeat(10)}`)
+    }
+    await writeFile(join(dir, 'PROGRESS.md'), progressLines.join('\n'), 'utf8')
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    await writeFile(join(dir, 'recaps', '2026-12-19_bbbb9999.md'), `# 会话摘要 · 2026-12-19\n\n- 登录限流排查：${injected.repeat(30)} 结论\n`, 'utf8')
+    await writeFile(join(dir, 'index.md'), `# 会话索引\n\n- 2026-12-01 10:00:00 session-x：登录限流 ${injected.repeat(50)}\n`, 'utf8')
+    await writeFile(join(cwd, 'docs-archive', '2026-12-01-login.md'), `# 登录限流归档 ${injected}\n`, 'utf8')
+    await writeFile(join(dir, 'sessions', '2026-12-01_aaaa0001.md'), `# 会话记录\n\n## 第 1 轮 · 2026-12-01 10:00:00\n- 用户：登录限流怎么做的\n- 助手：${injected} 滑动窗口限流\n`, 'utf8')
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-escape-0001',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-escape-0001'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流' }] },
+          ],
+        },
+      },
+    }
+    const generous = await t.buildDigest(
+      state,
+      t.resolveConfig({
+        injectMode: 'onDemand',
+        maxInjectChars: 8000,
+        historyReserveRatio: 0,
+        archiveDirs: ['docs-archive'],
+      }),
+    )
+    assert.equal((generous.match(/<\/dsh_memory>/gu) ?? []).length, 1, 'only the frame closing tag may remain')
+    assert.ok(generous.includes('&lt;/dsh_memory&gt;'), 'matched content must be escaped')
+    for (const marker of [/既有约定/u, /登录限流条目/u, /上次会话摘要/u, /会话索引/u, /最近归档/u, /相关历史记录/u]) {
+      assert.match(generous, marker)
+    }
+    assert.ok(generous.length <= 8000, `got ${generous.length}`)
+    for (const budget of [1000, 2000, 8000]) {
+      const cfg = t.resolveConfig({
+        injectMode: 'onDemand',
+        maxInjectChars: budget,
+        historyReserveRatio: 0,
+        archiveDirs: ['docs-archive'],
+      })
+      const digest = await t.buildDigest(state, cfg)
+      assert.ok(digest.length <= cfg.maxInjectChars, `digest ${digest.length} exceeds ${cfg.maxInjectChars}`)
+      assert.equal(
+        (digest.match(/<\/dsh_memory>/gu) ?? []).length,
+        1,
+        `budget ${budget}: only the frame closing tag may remain`,
+      )
+      assert.ok(digest.includes('&lt;/dsh_memory&gt;'), `budget ${budget}: matched content must be escaped`)
+    }
+  })
+
   await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
     const entries = [
       `- 条目1 ${'内'.repeat(95)}`,

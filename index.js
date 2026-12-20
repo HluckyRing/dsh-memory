@@ -2633,11 +2633,307 @@ function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
 }
 
 /**
+ * onDemand 模式：先搭 300 字符常驻小抄，再按本轮输入给各段打分，
+ * 只装过门槛的内容；没命中时用最新摘要兜底（≤1000）。总长不超过 maxInjectChars。
+ *
+ * 转义时机：文件来源是不可信文本，`</dsh_memory>` 必须转义，而且预算要按**转义后**长度算。
+ * 所以各来源文本在交给 pickOnDemand* / clipDoc / 打分之前先 escapeMemoryTags()；历史轮次
+ * 由 selectHistoryBlocks() 内部转义，不能在这里重复处理；小抄与兜底摘要的转义在各自
+ * buildOnDemand*() 内部完成，这里传原文即可。
+ */
+async function buildOnDemandDigest(state, config) {
+  const { cwd, dir } = state
+  const query = latestHumanText(state.agent?.session)
+  const terms = queryTerms(query)
+  const minHits = onDemandMinHits(config, terms)
+  const frameCost = ondemandFrameHtml('').length
+  const now = Date.now()
+  const meta = {
+    mode: 'onDemand',
+    query: clip(collapse(query), 60),
+    terms: terms.length,
+    minHits,
+    reserveChars: 0,
+    hits: {},
+    skipped: [],
+    fallback: '',
+    fallbackChars: 0,
+  }
+  const safeRead = (path) =>
+    readIfExists(path).catch((error) => {
+      warn(`读取工作区记忆失败：${error instanceof Error ? error.message : error}`)
+      return ''
+    })
+  let rootDoc = ''
+  let memoryDoc = ''
+  let progressDoc = ''
+  let todosDoc = ''
+  let indexDoc = ''
+  let sessionFiles = []
+  let recap = null
+  let archives = []
+  try {
+    ;[rootDoc, memoryDoc, progressDoc, todosDoc, indexDoc, sessionFiles, recap, archives] = await Promise.all([
+      config.includeWorkspaceMemoryDoc ? safeRead(join(cwd, 'MEMORY.md')) : Promise.resolve(''),
+      safeRead(join(dir, 'MEMORY.md')),
+      safeRead(join(dir, 'PROGRESS.md')),
+      safeRead(join(dir, TODOS_FILE)),
+      safeRead(join(dir, INDEX_FILE)),
+      listSessionFiles(join(dir, 'sessions')),
+      latestRecap(state),
+      config.archiveDirs.length > 0 ? listArchiveFiles(state, config) : Promise.resolve([]),
+    ])
+  } catch (error) {
+    warn(`读取工作区记忆失败：${error instanceof Error ? error.message : error}`)
+  }
+  const archiveLines = []
+  for (const item of archives.slice(0, config.archiveRecent)) {
+    const text = await safeRead(item.path)
+    const title = text.split(/\r?\n/u).map((line) => line.trim()).find((line) => line !== '') ?? ''
+    archiveLines.push(`- ${dayStamp(new Date(item.mtime))} ${item.rel}：${clip(collapse(title.replace(/^#+\s*/u, '')), 100)}`)
+  }
+  // 小抄/待办走原文（buildOnDemandReserve 内部负责钉住行与 todoLine 的转义）。
+  const memoryEntries = splitMemoryEntries(stripScaffoldHeader(memoryDoc))
+  const progressEntries = splitMemoryEntries(stripScaffoldHeader(progressDoc))
+  const totalMemories = memoryEntries.length + progressEntries.length + sessionFiles.length
+  const todoLine = formatOnDemandTodoLine(todosDoc, { now, maxAgeDays: config.todoMaxAgeDays })
+  // 打分与裁剪的来源一律先转义：否则命中文本转义后会变长，预算记账低估、硬上限被突破。
+  const rootBody = escapeMemoryTags(stripScaffoldHeader(rootDoc))
+  const memoryBody = escapeMemoryTags(stripScaffoldHeader(memoryDoc))
+  const progressBody = escapeMemoryTags(stripScaffoldHeader(progressDoc))
+  const recapBody = recap === null ? '' : escapeMemoryTags(docBody(recap.text))
+  const indexBody = escapeMemoryTags(docBody(indexDoc))
+  const archiveBody = escapeMemoryTags(archiveLines.join('\n'))
+  const hasAnyMemory =
+    docBody(rootDoc) !== '' ||
+    docBody(memoryDoc) !== '' ||
+    docBody(progressDoc) !== '' ||
+    docBody(todosDoc) !== '' ||
+    docBody(indexDoc) !== '' ||
+    sessionFiles.length > 0 ||
+    recap !== null ||
+    archiveLines.length > 0
+  if (!hasAnyMemory) {
+    meta.skipped = ['rootMemory', 'memory', 'progress', 'recap', 'index', 'archives', 'history']
+    return {
+      text: ondemandFrameHtml('本工作区暂无历史记忆（dsh-memory 已启用，本轮起自动记录每一轮关键信息）。'),
+      meta,
+    }
+  }
+  const reserve = buildOnDemandReserve({
+    memoryEntries,
+    progressEntries,
+    pinnedTitles: config.pinnedTitles,
+    todoLine,
+    totalMemories,
+    noMatchHint: false,
+  })
+  const reserveNoMatch = buildOnDemandReserve({
+    memoryEntries,
+    progressEntries,
+    pinnedTitles: config.pinnedTitles,
+    todoLine,
+    totalMemories,
+    noMatchHint: true,
+  })
+  meta.reserveChars = reserve.text.length
+  const fixedDefs = [
+    {
+      key: 'rootMemory',
+      heading: '工作区根目录 MEMORY.md（既有约定）',
+      run: (room) => pickOnDemandSections(rootBody, query, { minHits, charLimit: room }),
+    },
+    {
+      key: 'memory',
+      heading: `长期记忆（${config.dirName}/MEMORY.md）`,
+      run: (room) =>
+        pickOnDemandEntries(memoryBody, query, {
+          minHits,
+          charLimit: room,
+          pinnedTitles: config.pinnedTitles,
+        }),
+    },
+    {
+      key: 'progress',
+      heading: `任务进度（${config.dirName}/PROGRESS.md）`,
+      run: (room) =>
+        pickOnDemandEntries(progressBody, query, {
+          minHits,
+          charLimit: room,
+          pinnedTitles: config.pinnedTitles,
+        }),
+    },
+    {
+      key: 'recap',
+      heading: recap === null ? '' : `上次会话摘要（${recap.name}）`,
+      run: (room) => {
+        if (recap === null || room <= 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+        if (recapBody === '' || scoreTerms(recapBody, terms) < minHits) {
+          return { text: '', total: 0, shown: 0, nextScore: 0 }
+        }
+        const clipped = clipDoc(recapBody, room)
+        return { text: clipped, total: 1, shown: clipped === '' ? 0 : 1, nextScore: 0 }
+      },
+    },
+    {
+      key: 'index',
+      heading: '会话索引（命中会话；细节用 memory_search 检索）',
+      run: (room) => pickOnDemandLines(indexBody, query, { minHits, charLimit: room, unit: '个会话' }),
+    },
+    {
+      key: 'archives',
+      heading: `最近归档（${config.archiveDirs.join('、')}；细节用 memory_search 或读文件）`,
+      run: (room) => pickOnDemandLines(archiveBody, query, { minHits, charLimit: room, unit: '条归档' }),
+    },
+  ]
+  const active = []
+  for (const def of fixedDefs) {
+    if (def.heading === '') continue
+    const probe = def.run(1_000_000)
+    if (probe.total > 0) {
+      active.push({ ...def, headingPrefix: `## ${escapeMemoryTags(def.heading)}`, probe })
+    } else {
+      meta.skipped.push(def.key)
+    }
+  }
+  const matchBudget = Math.max(0, config.maxInjectChars - frameCost - reserve.text.length - 2)
+  const plan = planBudget(matchBudget, config.historyReserveRatio)
+  const limitOf = new Map(plan.sections.map((section) => [section.key, section.limit]))
+  const caps = new Map(active.map((item) => [item.key, limitOf.get(item.key) ?? 0]))
+  const latestRes = new Map(active.map((item) => [item.key, item.probe]))
+  const buildFixed = () => {
+    const blocks = []
+    let used = 0
+    for (const item of active) {
+      const cap = caps.get(item.key) ?? 0
+      const gap = blocks.length === 0 ? 0 : 2
+      const room = Math.max(0, cap - gap - item.headingPrefix.length - 1)
+      const res = room > 0 ? item.run(room) : { text: '', total: item.probe.total, shown: 0, nextScore: item.probe.nextScore }
+      latestRes.set(item.key, res)
+      if (res.text === '') continue
+      const block = `${item.headingPrefix}\n${res.text}`
+      blocks.push(block)
+      used += gap + block.length
+    }
+    return { text: blocks.join('\n\n'), used }
+  }
+  let fixed = buildFixed()
+  let fixedText = fixed.text
+  let historyGroups = []
+  let historyText = ''
+  let historyMarker = false
+  const historyMarkerText = '…（更多历史记录已省略，可用 memory_search 检索）'
+  const warnState = { warned: false }
+  try {
+    if (terms.length > 0) {
+      const picked = await historyCandidates(state, config, query)
+      if (picked.mode !== 'anchor') {
+        const historyBudget = Math.max(0, matchBudget - fixedText.length - (fixedText === '' ? 0 : 2))
+        if (historyBudget >= MIN_SECTION_CHARS) {
+          const selected = selectHistoryBlocks(picked.candidates, {
+            limit: historyBudget,
+            heading: RELATED_HEADING,
+            marker: historyMarkerText,
+            sessionTextLimit: config.sessionTextLimit,
+            minScore: minHits,
+            keepRecent: 0,
+          })
+          historyGroups = selected.groups
+          historyMarker = selected.includeMarker
+          historyText = renderHistorySection(historyGroups, RELATED_HEADING, '', warnState)
+        }
+      }
+    }
+  } catch (error) {
+    warn(`挑选历史轮次失败：${error instanceof Error ? error.message : error}`)
+    historyGroups = []
+    historyText = ''
+    historyMarker = false
+  }
+  const renderHistoryPart = () =>
+    historyText === '' ? '' : historyMarker ? `${historyText}\n\n${historyMarkerText}` : historyText
+  let historyPart = renderHistoryPart()
+  let used = fixedText.length + historyPart.length + (fixedText !== '' && historyPart !== '' ? 2 : 0)
+  let leftover = Math.max(0, matchBudget - used)
+  while (leftover >= MIN_SECTION_CHARS) {
+    const candidates = active
+      .filter((item) => {
+        const res = latestRes.get(item.key)
+        return res !== undefined && res.total > res.shown
+      })
+      .sort((a, b) => {
+        const sa = latestRes.get(a.key)?.nextScore ?? 0
+        const sb = latestRes.get(b.key)?.nextScore ?? 0
+        return sb - sa || active.indexOf(a) - active.indexOf(b)
+      })
+    if (candidates.length === 0) break
+    let accepted = false
+    for (const item of candidates) {
+      const before = new Map(caps)
+      caps.set(item.key, (caps.get(item.key) ?? 0) + leftover)
+      const nextFixed = buildFixed()
+      const nextUsed =
+        nextFixed.text.length + historyPart.length + (nextFixed.text !== '' && historyPart !== '' ? 2 : 0)
+      if (nextUsed <= matchBudget && nextFixed.text.length > fixedText.length) {
+        fixedText = nextFixed.text
+        leftover = Math.max(0, matchBudget - nextUsed)
+        accepted = true
+        break
+      }
+      for (const [key, value] of before) caps.set(key, value)
+      buildFixed()
+    }
+    if (!accepted) break
+  }
+  let matchedText = [fixedText, historyPart].filter((text) => text !== '').join('\n\n')
+  if (matchedText === '') {
+    const fallback = buildOnDemandNoMatch({
+      reserveText: reserveNoMatch.text,
+      recapName: recap?.name ?? '',
+      recapBody: recap === null ? '' : docBody(recap.text),
+    })
+    meta.reserveChars = reserveNoMatch.text.length
+    meta.fallback = fallback.fallback
+    meta.fallbackChars = fallback.fallbackChars
+    for (const item of active) meta.skipped.push(item.key)
+    meta.skipped.push('history')
+    meta.skipped = [...new Set(meta.skipped)]
+    return { text: ondemandFrameHtml(fallback.body), meta }
+  }
+  for (const item of active) {
+    const res = latestRes.get(item.key)
+    if (res !== undefined && res.shown > 0) meta.hits[item.key] = res.shown
+    else meta.skipped.push(item.key)
+  }
+  if (historyGroups.length > 0) {
+    meta.hits.history = historyGroups.reduce((sum, group) => sum + group.blocks.length, 0)
+  } else {
+    meta.skipped.push('history')
+  }
+  meta.skipped = [...new Set(meta.skipped)]
+  let text = ondemandFrameHtml(`${reserve.text}\n\n${matchedText}`)
+  while (text.length > config.maxInjectChars && historyGroups.length > 0) {
+    historyGroups = historyGroups.slice(0, -1)
+    const nextHistory = historyGroups.length > 0 ? renderHistorySection(historyGroups, RELATED_HEADING, '', warnState) : ''
+    historyPart = nextHistory === '' ? '' : historyMarker ? `${nextHistory}\n\n${historyMarkerText}` : nextHistory
+    matchedText = [fixedText, historyPart].filter((value) => value !== '').join('\n\n')
+    text = ondemandFrameHtml(`${reserve.text}\n\n${matchedText}`)
+  }
+  return { text, meta }
+}
+
+/**
  * 组装一段可注入的 <dsh_memory> 文本。
  * 只读取文本文件；任何读取失败都降级为“没有该部分”，绝不抛错。
  * 历史部分由 config.injectMode 决定：relevance（默认，按本轮问题打分）或 recent（最近会话）。
  */
 async function buildDigest(state, config) {
+  if (config.injectMode === 'onDemand') {
+    const result = await buildOnDemandDigest(state, config)
+    state.digestMeta = result.meta
+    return result.text
+  }
+  state.digestMeta = null
   const { cwd, dir } = state
   const query = config.injectMode === 'relevance' ? latestHumanText(state.agent?.session) : ''
   const head = ['<dsh_memory>', HISTORY_NOTICE, '']
@@ -3160,7 +3456,7 @@ export function apply(ctx, rawConfig) {
         if (typeof event.time === 'number') state.buffer.startedAt = event.time
         // session 模式只在会话开始时构建一次：省掉每轮重算，也让 system prompt 前缀稳定
         // （对做前缀缓存的 provider 更省 token；代价是相关度不随本轮问题变化）。
-        if (config.injectRefresh !== 'session') void refreshDigest(state)
+        if (config.injectMode === 'onDemand' || config.injectRefresh !== 'session') void refreshDigest(state)
         return
       }
       if (event.type === 'turn/end') {
@@ -3182,21 +3478,23 @@ export function apply(ctx, rawConfig) {
         state.lastTodos = event.data.todos
         if (state.isRoot !== false) void writeTodoSnapshot(state)
       }
-      if (state.buffer === null || state.buffer === undefined) {
-        // 中途装载：turn/start 之前的事件不补，turn/end 时统一 recoverBuffer。
-        return
-      }
-      applyEvent(state.buffer, event)
-      // relevance 模式依赖本轮用户输入做相关度挑选，收到真人输入后立刻重算。
-      // session 模式不重算（见 turn/start 处的注释）。
+      // onDemand 每轮都要按本轮真人输入重挑，即使没看到 turn/start（中途装载时 state.buffer
+      // 仍为 null）也要刷新，所以刷新判断放在 buffer 守卫之前。
+      const refreshOnHumanMessage =
+        config.injectMode === 'onDemand' ||
+        (config.injectRefresh !== 'session' && config.injectMode === 'relevance')
       if (
-        config.injectRefresh !== 'session' &&
-        config.injectMode === 'relevance' &&
+        refreshOnHumanMessage &&
         event.type === 'user/message' &&
         event.data?.source?.kind === 'user'
       ) {
         void refreshDigest(state)
       }
+      if (state.buffer === null || state.buffer === undefined) {
+        // 中途装载：turn/start 之前的事件不补，turn/end 时统一 recoverBuffer。
+        return
+      }
+      applyEvent(state.buffer, event)
     } catch (error) {
       warn(`处理会话事件失败：${error instanceof Error ? error.message : error}`)
     }
@@ -3233,6 +3531,7 @@ export function apply(ctx, rawConfig) {
         parentSession: str(session?.parentSession, str(session?.header?.parentSession, '')),
         capture: config.capture && (isRoot || config.captureSubagents),
         digest: '',
+        digestMeta: null,
         buffer: null,
         eventCount: 0,
         writeChain: Promise.resolve(),
@@ -4248,6 +4547,7 @@ export const __test = {
   NOTE_TEXT_LIMIT,
   planBudget,
   DIGEST_SECTIONS,
+  buildOnDemandDigest,
   templateWeight,
   renderHistorySections,
   renderHistorySection,
