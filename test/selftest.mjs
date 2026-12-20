@@ -291,6 +291,24 @@ try {
     assert.equal(clamped.relevanceAnchorTurns, 0)
   })
 
+  await test('onDemand config and hit gate helpers', () => {
+    assert.equal(t.resolveConfig({}).injectMode, 'relevance')
+    assert.equal(t.resolveConfig({ injectMode: 'recent' }).injectMode, 'recent')
+    assert.equal(t.resolveConfig({ injectMode: 'onDemand' }).injectMode, 'onDemand')
+    assert.equal(t.resolveConfig({ injectMode: 'bogus' }).injectMode, 'relevance')
+    assert.equal(t.requiredHitsFor([]), 1)
+    assert.equal(t.requiredHitsFor(['a']), 1)
+    assert.equal(t.requiredHitsFor(['a', 'b']), 2)
+    assert.equal(t.requiredHitsFor(['a', 'b', 'c']), 2)
+    assert.equal(t.onDemandMinHits(t.resolveConfig({}), ['a']), 1)
+    assert.equal(t.onDemandMinHits(t.resolveConfig({}), ['a', 'b']), 2)
+    assert.equal(t.onDemandMinHits(t.resolveConfig({ relevanceMinScore: 3 }), ['a', 'b']), 3)
+    assert.equal(t.onDemandMinHits(t.resolveConfig({ relevanceMinScore: 0 }), ['a']), 1)
+    assert.equal(t.ONDEMAND_NO_MATCH_CAP, 300)
+    assert.equal(t.ONDEMAND_FALLBACK_CAP, 1000)
+    assert.ok(t.ondemandFrameHtml('').length < 300, 'onDemand frame must leave room inside 300 chars')
+  })
+
   await test('templateWeight down-weights dispatched-brief blocks only', () => {
     const brief = '## 第 1 轮 · 2026-12-01 00:03:27\n- 用户：你正在审查一个任务的实现：先看它是否与需求匹配\n- 助手：审查通过\n'
     const brief2 = '## 第 1 轮 · 2026-12-01 00:19:45\n- 用户：你正在复审一个任务的一轮修复。之前的审查产生了一批发现\n- 助手：已修复\n'
