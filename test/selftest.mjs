@@ -1903,6 +1903,199 @@ try {
     }
   })
 
+  await test('normalizeTitle folds whitespace and replaces full-width and half-width colons with -', () => {
+    assert.equal(typeof t.normalizeTitle, 'function', 'normalizeTitle must be exported on __test')
+    // 全角冒号是撞键的根源：条目行解析器在第一个冒号处截断，标题里混进冒号就会被读成另一个键。
+    assert.equal(t.normalizeTitle('截图提问确认态：代码审查修复完成'), '截图提问确认态-代码审查修复完成')
+    // 全角、半角冒号统一成同一个 `-`，两种写法不会各写一条。
+    assert.equal(t.normalizeTitle('发布:检查：清单'), '发布-检查-清单')
+    // 先 collapse：连续空白与首尾空白在替换前折叠。
+    assert.equal(t.normalizeTitle('  多余   空白：标题  '), '多余 空白-标题')
+    assert.equal(t.normalizeTitle('无冒号标题'), '无冒号标题')
+    assert.equal(t.normalizeTitle(''), '')
+    assert.equal(t.normalizeTitle('   '), '')
+    assert.equal(t.normalizeTitle(undefined), '')
+    assert.equal(t.normalizeTitle(null), '')
+    assert.equal(t.normalizeTitle(42), '', 'non-string title input must normalize to empty string')
+  })
+
+  await test('memory_note normalizes colons in title keys and reports titleNormalized', async () => {
+    const tools = new Map()
+    const colonCwd = join(root, 'note-colon-workspace')
+    const agent = {
+      id: 'agent-colon-0001',
+      session: {
+        id: 'session-colon-0001',
+        header: { cwd: colonCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    const note = tools.get('memory_note')
+    assert.ok(note, 'memory_note must be registered')
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
+    const file = join(colonCwd, '.dsh-memory', 'MEMORY.md')
+    // 与 NOTE_TITLE 同一口径：标题 = `[标签] ` 之后到第一个全角冒号为止；规范化后标题里不该再有冒号。
+    const titleOf = (line) => (line.match(/^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u) ?? [])[1] ?? ''
+    const readEntries = async () =>
+      (await readFile(file, 'utf8')).split(/\r?\n/u).filter((line) => line.startsWith('- '))
+    const renderText = (value) => note.output.render({}, value).map((part) => part.text).join('\n')
+    try {
+      const schema = note.output.schema
+      assert.equal(schema.additionalProperties, false, 'memory_note output.schema must stay closed')
+      assert.equal(schema.properties.titleNormalized?.type, 'boolean', 'titleNormalized must be declared in output.schema')
+      assert.ok(schema.required.includes('titleNormalized'), 'titleNormalized must be listed as required output')
+
+      const first = await call({ title: '截图提问确认态：代码审查修复完成', text: '代码审查修复结论', kind: 'fact' })
+      assert.equal(first.action, 'created')
+      assert.equal(first.titleNormalized, true, 'a full-width colon in the title must be reported as normalized')
+      assert.deepEqual(
+        Object.keys(first).sort(),
+        Object.keys(schema.properties).sort(),
+        'execute must return exactly the fields declared in output.schema',
+      )
+      const firstEntries = await readEntries()
+      assert.equal(firstEntries.length, 1)
+      assert.equal(titleOf(firstEntries[0]), '截图提问确认态-代码审查修复完成', 'the stored title key must have colons replaced')
+      assert.match(renderText(first), /title 中的冒号已替换为 -/u, 'render must tell the caller the title was normalized')
+
+      // 手写老条目（含全角冒号标题）不改写、不迁移：新写入只追加。
+      const legacyLine = '- 2026-12-10 09:00:00 [事实] 旧条目：老冒号标题：老正文\n'
+      await appendFile(file, legacyLine, 'utf8')
+
+      const hyphen = await call({ title: '截图提问确认态-定向复审修复完成', text: '定向复审通过', kind: 'fact' })
+      assert.equal(hyphen.action, 'created')
+      assert.equal(hyphen.titleNormalized, false, 'a title without colons must report false')
+      assert.doesNotMatch(renderText(hyphen), /title 中的冒号/u, 'render must not mention normalization when nothing changed')
+
+      const scheme = await call({ title: '部署：旧方案', text: '保留旧方案', kind: 'decision' })
+      assert.equal(scheme.action, 'created')
+      assert.equal(scheme.titleNormalized, true)
+      // 旧实现里 `] 部署：` 会命中 `] 部署：旧方案：`，把冒号标题条目误覆盖掉。
+      const bare = await call({ title: '部署', text: '单独一条部署', kind: 'decision' })
+      assert.equal(bare.action, 'created', 'a bare title must not overwrite an entry whose old title contained a colon')
+      assert.equal(bare.titleNormalized, false)
+
+      const halfWidth = await call({ title: '发布:检查清单', text: '发布前检查', kind: 'fact' })
+      assert.equal(halfWidth.titleNormalized, true, 'a half-width colon must be normalized too')
+      const twin = await call({ title: '部署：新方案', text: '新增新方案', kind: 'decision' })
+      assert.equal(twin.action, 'created')
+      assert.equal(twin.titleNormalized, true)
+
+      const entries = await readEntries()
+      const titles = entries.map(titleOf)
+      assert.ok(titles.includes('截图提问确认态-代码审查修复完成'))
+      assert.ok(titles.includes('截图提问确认态-定向复审修复完成'), 'normalized and hyphenated keys must stay distinct')
+      assert.ok(titles.includes('发布-检查清单'))
+      assert.ok(titles.includes('部署-旧方案'))
+      assert.ok(titles.includes('部署-新方案'))
+      assert.ok(titles.includes('部署'), 'bare 部署 must remain its own key')
+      const writtenTitles = titles.filter((title) => title !== '旧条目')
+      assert.equal(new Set(writtenTitles).size, writtenTitles.length, 'every newly written title must be a distinct key')
+      const memoryText = await readFile(file, 'utf8')
+      assert.ok(memoryText.includes(legacyLine), 'pre-existing colon-titled entries must not be rewritten or migrated')
+      // noteHygiene 与写入同一口径：`部署-旧方案` / `部署-新方案` 不能被读成同一个 `部署`。
+      const hygiene = t.noteHygiene(memoryText, '')
+      assert.equal(hygiene.duplicateTitleCount, 0, 'normalized colon titles must not be misread as duplicate keys')
+      assert.equal(hygiene.titled, titles.length)
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_note reports titleNormalized false for plain and empty titles and keeps append semantics', async () => {
+    const tools = new Map()
+    const plainCwd = join(root, 'note-plain-workspace')
+    const agent = {
+      id: 'agent-plain-0001',
+      session: {
+        id: 'session-plain-0001',
+        header: { cwd: plainCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    const note = tools.get('memory_note')
+    assert.ok(note, 'memory_note must be registered')
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
+    const file = join(plainCwd, '.dsh-memory', 'MEMORY.md')
+    const renderText = (value) => note.output.render({}, value).map((part) => part.text).join('\n')
+    try {
+      const untitled = await call({ text: '无标题第一条', kind: 'fact' })
+      assert.equal(untitled.action, 'created')
+      assert.equal(untitled.titleNormalized, false, 'an omitted title must report false')
+      const again = await call({ text: '无标题第一条', kind: 'fact' })
+      assert.equal(again.action, 'duplicate')
+      assert.equal(again.duplicate, true)
+      assert.equal(again.titleNormalized, false)
+
+      const emptyTitle = await call({ title: '', text: '无标题第二条', kind: 'fact' })
+      assert.equal(emptyTitle.action, 'created', 'an empty title must keep append semantics')
+      assert.equal(emptyTitle.titleNormalized, false)
+      const blankTitle = await call({ title: '   ', text: '无标题第三条', kind: 'fact' })
+      assert.equal(blankTitle.action, 'created')
+      assert.equal(blankTitle.titleNormalized, false)
+      assert.doesNotMatch(renderText(emptyTitle), /title 中的冒号/u, 'render must not mention normalization for an empty title')
+
+      const plain = await call({ title: '注入预算', text: '先写一个值', kind: 'decision' })
+      assert.equal(plain.action, 'created')
+      assert.equal(plain.titleNormalized, false, 'a title without colons must report false')
+      const plainUpdated = await call({ title: '注入预算', text: '改成一个新值', kind: 'decision' })
+      assert.equal(plainUpdated.action, 'updated', 'plain titles must still upsert by the same key')
+      assert.equal(plainUpdated.titleNormalized, false)
+
+      const memoryText = await readFile(file, 'utf8')
+      assert.equal((memoryText.match(/无标题第一条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/无标题第二条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/无标题第三条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/注入预算/gu) ?? []).length, 1)
+      assert.match(memoryText, /改成一个新值/u)
+      assert.doesNotMatch(memoryText, /先写一个值/u)
+    } finally {
+      dispose()
+    }
+  })
+
   await test('noteHygiene counts titled, untitled and duplicated keys per file', () => {
     const memory = [
       '# 长期记忆',

@@ -196,6 +196,16 @@ function resolveConfig(raw) {
 
 const collapse = (text) => String(text ?? '').replace(/\s+/gu, ' ').trim()
 
+/**
+ * `memory_note` 的 title 是条目主键；全角 `：` / 半角 `:` 会提前截断条目行解析出的标题
+ * （见 `NOTE_TITLE`），让 `部署：旧方案` 与 `部署` 这类键互相误伤。写入前统一折叠空白并把
+ * 冒号换成 `-`；非字符串与空串返回 ''，保持「无 title = 只追加」的语义。
+ */
+function normalizeTitle(raw) {
+  if (typeof raw !== 'string') return ''
+  return collapse(raw).replace(/[：:]/gu, '-')
+}
+
 function clip(text, max) {
   const value = String(text ?? '')
   if (value.length <= max) return value
@@ -301,6 +311,7 @@ function upsertNoteEntry(current, { line, signature, title }) {
   const body = text.endsWith('\n') ? text.slice(0, -1) : text
   const lines = body === '' ? [] : body.split(/\r?\n/u)
   // 键标记带冒号后缀，标题互为前缀时不会误伤（`] 部署：` 不匹配 `] 部署流程：`）。
+  // 新写入的 title 已经 normalizeTitle() 去掉冒号，否则 `] 部署：` 会命中 `] 部署：旧方案：`。
   const needle = title === '' ? null : `] ${title}：`
   const start = needle === null ? -1 : lines.findIndex((item) => item.startsWith('- ') && item.includes(needle))
   if (start < 0) {
@@ -2694,7 +2705,7 @@ export function apply(ctx, rawConfig) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['ok', 'file', 'kind'],
+        required: ['ok', 'file', 'kind', 'titleNormalized'],
         properties: {
           ok: { type: 'boolean' },
           file: { type: 'string' },
@@ -2703,6 +2714,7 @@ export function apply(ctx, rawConfig) {
           action: { type: 'string', enum: ['created', 'updated', 'duplicate'] },
           updated: { type: 'boolean' },
           duplicate: { type: 'boolean' },
+          titleNormalized: { type: 'boolean' },
         },
       },
       render: (_args, value) => [
@@ -2712,7 +2724,7 @@ export function apply(ctx, rawConfig) {
             value.action === 'duplicate' ? '已存在相同内容，跳过写入' : value.action === 'updated' ? '已覆盖同名条目' : '已记录到工作区记忆'
           }：${value.file}（${value.kind}）${
             value.truncated === true ? `（原文超过 ${NOTE_TEXT_LIMIT} 字符，已截断）` : ''
-          }`,
+          }${value.titleNormalized === true ? '（title 中的冒号已替换为 -）' : ''}`,
         },
       ],
     },
@@ -2723,8 +2735,11 @@ export function apply(ctx, rawConfig) {
       const truncated = raw.length > NOTE_TEXT_LIMIT
       const text = truncated ? `${raw.slice(0, NOTE_TEXT_LIMIT)}…` : raw
       const kind = KINDS.includes(args?.kind) ? args.kind : 'note'
-      // title 是条目的键（同名覆盖），reason 是可选的依据；两者都按单行折叠。
-      const title = typeof args?.title === 'string' ? collapse(args.title) : ''
+      // title 是条目的键（同名覆盖），reason 是可选的依据。
+      // 冒号会被条目行解析器当成标题的结束位置，留在 title 里会让 `部署：旧方案` 与 `部署` 撞键，
+      // 所以写入前统一规范化；老条目保持原样、不迁移。
+      const title = normalizeTitle(args?.title)
+      const titleNormalized = title !== '' && /[：:]/u.test(collapse(args?.title))
       const reason = typeof args?.reason === 'string' ? collapse(args.reason) : ''
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
@@ -2759,6 +2774,7 @@ export function apply(ctx, rawConfig) {
         action: outcome.action,
         updated: outcome.action === 'updated',
         duplicate: outcome.action === 'duplicate',
+        titleNormalized,
       }
     },
     presentCall: (args) => ({
@@ -3084,7 +3100,11 @@ export function apply(ctx, rawConfig) {
   }
 }
 
-/** 条目行里的标题：`- <时间> [<标签>] <标题>：<正文>`，标题取到第一个冒号为止。 */
+/**
+ * 条目行里的标题：`- <时间> [<标签>] <标题>：<正文>`，标题取到第一个冒号为止。
+ * 新写入的 title 由 `normalizeTitle()` 保证不含冒号；老条目的冒号标题不改写、不迁移，
+ * 这里仍按第一个冒号截断（`noteHygiene` 的重复键告警负责兜底提示人工合并）。
+ */
 const NOTE_TITLE = /^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u
 
 /**
@@ -3179,6 +3199,7 @@ export const __test = {
   stripScaffoldHeader,
   splitMemoryEntries,
   upsertNoteEntry,
+  normalizeTitle,
   noteHygiene,
   pickEntries,
   clipIndexForDigest,
