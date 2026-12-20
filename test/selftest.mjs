@@ -6835,10 +6835,10 @@ try {
       }
     }
     assert.deepEqual(problems, [], 'the ledger must stay machine-checkable')
-    // ④ 开放存量：这个数字**只允许单调下降**；确实需要上调时（例如当轮新记入一条 M/L 级发现），
-    //    改这里的常量并在提交信息里说明理由即可——所以这里**只**断言计数，不再叠一条「必须为空」的
-    //    硬断言：那会让「上调这个数字」变成永远无效的死路（死逃生口本身就是 bug）。
-    //    本轮新记入 KI-14 / KI-15 两条 M 级开放项（0 → 2），既有存量仍为 0。
+    // ④ 开放**既有存量**：这个数字只允许单调下降（本轮 0 → 2 为新记入的 KI-14/KI-15，既有存量仍为 0）；
+    //    确实需要上调时（例如当轮新记入一条 M/L 级发现），改这里的常量并在提交信息里说明理由即可——
+    //    所以这里**只**断言计数，不再叠一条「必须为空」的硬断言：那会让「上调这个数字」变成永远无效的死路
+    //    （死逃生口本身就是 bug）。
     const expectedOpenItems = 2
     assert.equal(
       open.length,
@@ -7670,11 +7670,12 @@ try {
     const cwd = join(root, `compact-${name}`)
     const dir = join(cwd, '.dsh-memory')
     const tools = new Map()
-    const agent = {
-      id: `agent-compact-${name}`,
+    const listeners = new Map()
+    const makeAgent = (suffix, header = {}) => ({
+      id: `agent-compact-${name}${suffix}`,
       session: {
-        id: `session-compact-${name}`,
-        header: { cwd, createdAt: Date.now() },
+        id: `session-compact-${name}${suffix}`,
+        header: { cwd, createdAt: Date.now(), ...header },
         deriveMessages: () => [],
       },
       ctx: {
@@ -7685,9 +7686,13 @@ try {
         },
         get: () => undefined,
       },
-    }
+    })
+    const agent = makeAgent('')
     const fakeCtx = {
-      on: () => () => {},
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
       get: () => undefined,
       agents: { roots: () => [agent], currentInitiator: () => agent },
       tools: {
@@ -7707,14 +7712,19 @@ try {
       }),
     )
     await waitForTool(() => tools.get('memory_search').execute({ query: 'compact-warmup-probe' }, { agent }))
-    const compact = () => tools.get('memory_compact').execute({}, { agent })
+    const compact = (target = agent) => tools.get('memory_compact').execute({}, { agent: target })
+    // 显式跑完 install()：子代理用例要在不重试的前提下断言精确抛错，且必须走真实 apply()/install() 路径。
+    const installAgent = async (target) => {
+      const onCreated = listeners.get('agent/created')
+      if (typeof onCreated === 'function') await onCreated({ agent: target })
+    }
     const render = (result) =>
       tools
         .get('memory_compact')
         .output.render({}, result)
         .map((part) => part.text)
         .join('\n')
-    return { cwd, dir, tools, agent, compact, render, dispose }
+    return { cwd, dir, tools, agent, makeAgent, installAgent, compact, render, dispose }
   }
 
   await test('compact thresholds default and clamp to their ranges', () => {
@@ -8298,6 +8308,150 @@ try {
     }
   })
 
+  await test('memory_compact is root-only: subagent calls throw while root still compacts the same fixture', async () => {
+    const run = await mountCompactPlugin('root-only', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const sessionName = '2026-01-15_old00001.md'
+      const sessionPath = join(sessionsDir, sessionName)
+      const sessionContent = [
+        '# 会话记录 · 2026-01-15',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0001',
+        '- 开始：2026-01-15 10:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-15 10:00:05',
+        '- 用户：子代理不得归档这条旧会话',
+        '- 助手：旧会话回答',
+        '',
+      ].join('\n')
+      await writeFile(sessionPath, sessionContent, 'utf8')
+      await utimes(sessionPath, oldAt, oldAt)
+      const existingRecapPath = join(recapDir, '2026-01-01_manual.md')
+      const existingRecap = '# 已有摘要\n\n- 手工摘要：必须保留\n'
+      await writeFile(existingRecapPath, existingRecap, 'utf8')
+
+      // 子代理走真实 apply()/install()：会话头带显式子代理标记。
+      const subAgent = run.makeAgent('-sub', { origin: 'subagent', delegationDepth: 1 })
+      await run.installAgent(subAgent)
+      await assert.rejects(
+        () => run.compact(subAgent),
+        { message: 'memory_compact is root-only: subagent sessions must not modify workspace-level artifacts' },
+      )
+      assert.equal(
+        await readFile(sessionPath, 'utf8'),
+        sessionContent,
+        'a subagent call must leave the stale session log untouched',
+      )
+      assert.equal(await exists(join(recapDir, sessionName)), false, 'a subagent call must not create a recap')
+      assert.equal(
+        await readFile(existingRecapPath, 'utf8'),
+        existingRecap,
+        'a subagent call must not touch existing recaps',
+      )
+      assert.deepEqual((await readdir(recapDir)).sort(), ['2026-01-01_manual.md'])
+
+      // 同一夹具里 root 调用照常成功。
+      const rootResult = await run.compact()
+      assert.equal(rootResult.ok, true)
+      assert.equal(rootResult.sessionsArchived, 1)
+      assert.equal(await exists(sessionPath), false)
+      assert.equal(await exists(join(recapDir, sessionName)), true)
+      assert.equal(await readFile(existingRecapPath, 'utf8'), existingRecap)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact aligns a generated recap mtime with its source log so latestRecap stays correct', async () => {
+    const run = await mountCompactPlugin('recap-mtime', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+
+      // 真实最近的会话摘要是 newer；待压缩的是 60 天前的老会话。
+      const now = Date.now()
+      const newerAt = new Date(now - 1 * DAY_MS)
+      const oldAt = new Date(now - 60 * DAY_MS)
+      const newerRecapName = '2026-12-19_newer.md'
+      const newerRecapContent = '# 会话摘要 · 2026-12-19\n\n- 首问：NEWER-RECAP-MARKER 最近一次真实会话\n'
+      const newerRecapPath = join(recapDir, newerRecapName)
+      await writeFile(newerRecapPath, newerRecapContent, 'utf8')
+      await utimes(newerRecapPath, newerAt, newerAt)
+
+      const sessionName = '2026-01-15_old00001.md'
+      const sessionPath = join(sessionsDir, sessionName)
+      await writeFile(
+        sessionPath,
+        [
+          '# 会话记录 · 2026-01-15',
+          '',
+          `- 工作区：${run.cwd}`,
+          '- 会话：session-old-0001',
+          '- 开始：2026-01-15 10:00:00',
+          '',
+          '## 第 1 轮 · 2026-01-15 10:00:05',
+          '- 用户：OLD-SESSION-MARKER 旧会话问题',
+          '- 助手：旧会话回答',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      await utimes(sessionPath, oldAt, oldAt)
+
+      const result = await run.compact()
+      assert.equal(result.sessionsArchived, 1)
+      assert.equal(await exists(sessionPath), false, 'the stale session log must be deleted after its recap is written')
+      const recapPath = join(recapDir, sessionName)
+      assert.equal(await exists(recapPath), true, 'a same-name recap must be created')
+      assert.equal(await readFile(newerRecapPath, 'utf8'), newerRecapContent, 'unrelated recaps must stay untouched')
+
+      const recapInfo = await stat(recapPath)
+      assert.ok(
+        Math.abs(recapInfo.mtimeMs - oldAt.getTime()) <= 2000,
+        `the generated recap mtime must match its source log (${recapInfo.mtimeMs} vs ${oldAt.getTime()})`,
+      )
+
+      // 新 root 会话的 digest 仍把真实最近的摘要当「上次会话摘要」；修复前旧 recap 的 mtime=now 会抢到第一位。
+      const freshRoot = {
+        cwd: run.cwd,
+        dir: run.dir,
+        sessionId: 'session-fresh-root-0001',
+        slug: t.sessionSlug('session-fresh-root-0001'),
+        startedAt: Date.now(),
+        isRoot: true,
+      }
+      const digest = await t.buildDigest(
+        freshRoot,
+        t.resolveConfig({ sessionMaxAgeDays: 30, compactThresholdChars: 0, compactThresholdEntries: 0 }),
+      )
+      assert.match(digest, /上次会话摘要（2026-12-19_newer）/u, 'latestRecap must still pick the genuinely newest recap')
+      assert.match(digest, /NEWER-RECAP-MARKER/u)
+      assert.doesNotMatch(
+        digest,
+        /OLD-SESSION-MARKER/u,
+        'the archived old session must not become the last-session summary',
+      )
+    } finally {
+      run.dispose()
+    }
+  })
+
   await test('memory_search scans the internal archive directory even without archiveDirs', async () => {
     const run = await searchHarness('search-internal-archive-workspace', {
       'archive/memory-2020-01.md': [
@@ -8390,6 +8544,112 @@ try {
       assert.equal(full.truncated, false)
       assert.equal(full.matches.filter((match) => match.file.endsWith('high.md')).length, 2)
       assert.equal(full.matches.filter((match) => match.file.endsWith('memory-2020-01.md')).length, 2)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search dedupes overlapping file sources and sorts internal archive reads deterministically', async () => {
+    const run = await searchHarness(
+      'search-dedupe-archive-workspace',
+      {
+        'archive/memory-2020-01.md': [
+          '# 记忆归档 · MEMORY · 2020-01',
+          '',
+          '- 2020-01-05 10:00:00 [事实] 去重命中甲：DEDUPEKEY',
+          '',
+        ].join('\n'),
+        'archive/memory-2020-02.md': [
+          '# 记忆归档 · MEMORY · 2020-02',
+          '',
+          '- 2020-01-06 10:00:00 [事实] 去重命中乙：DEDUPEKEY',
+          '',
+        ].join('\n'),
+      },
+      // archiveDirs 直接指向内部归档目录：同一批文件会被内部扫描与外部归档扫描各收集一次
+      { archiveDirs: ['.dsh-memory/archive'], relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const result = await run.search({ query: 'DEDUPEKEY', limit: 10 })
+      const locations = result.matches.map((match) => `${match.file}:${match.line}`)
+      assert.equal(new Set(locations).size, locations.length, 'the same file:line must appear at most once')
+      assert.equal(result.totalMatches, 2, 'two archive files with one hit each must total exactly 2')
+      assert.equal(result.matches.length, 2)
+      assert.deepEqual(
+        result.files,
+        [
+          { file: '.dsh-memory/archive/memory-2020-01.md', hits: 1 },
+          { file: '.dsh-memory/archive/memory-2020-02.md', hits: 1 },
+        ],
+        'equal-score archive files must keep the deterministic filename order',
+      )
+      assert.equal(new Set(result.files.map((item) => item.file)).size, result.files.length, 'files must be unique by path')
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+      assert.deepEqual(result.matches.map((match) => match.file), [
+        '.dsh-memory/archive/memory-2020-01.md',
+        '.dsh-memory/archive/memory-2020-02.md',
+      ])
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search tie epsilon treats a 1-second mtime gap as a tie and pure scoring helpers keep their contract', async () => {
+    const now = Date.now()
+    assert.equal(t.searchFileKey(1, 1, now, now, 0), 3)
+    assert.equal(t.searchFileKey(2, 2, now, now, 0), 5)
+    assert.equal(t.searchFileKey(1, 2, now, now, 0), 2)
+    assert.equal(t.searchFileKey(0, 1, now, now, 0), 0)
+    assert.equal(t.scoreSearchLine('foo bar', ['foo', 'bar']), 5.5)
+    assert.equal(t.scoreSearchLine('bar', ['foo', 'bar']), 2.5)
+    assert.equal(t.scoreSearchLine('x', []), 0)
+
+    const run = await searchHarness(
+      'search-tie-epsilon-workspace',
+      {
+        'archive/memory-2026-01.md': [
+          '# 记忆归档 · MEMORY · 2026-01',
+          '',
+          '- 2026-01-05 10:00:00 [事实] TIEKEY 同分同内容甲',
+          '',
+        ].join('\n'),
+        'archive/memory-2026-02.md': [
+          '# 记忆归档 · MEMORY · 2026-02',
+          '',
+          '- 2026-01-06 10:00:00 [事实] TIEKEY 同分同内容乙',
+          '',
+        ].join('\n'),
+      },
+      { relevanceHalfLifeDays: 30 },
+    )
+    try {
+      // 旧文件在发现顺序前（文件名排序 01 < 02），mtime 相差正好 1 秒：新文件 key 略高但差值 ≈ 8e-7 < 1e-6。
+      const base = Date.now()
+      const oldAt = new Date(base - 10000)
+      const newAt = new Date(base - 9000)
+      await run.setMtime('archive/memory-2026-01.md', oldAt)
+      await run.setMtime('archive/memory-2026-02.md', newAt)
+
+      const probeNow = Date.now()
+      const delta =
+        t.searchFileKey(1, 1, newAt.getTime(), probeNow, 30) -
+        t.searchFileKey(1, 1, oldAt.getTime(), probeNow, 30)
+      assert.ok(delta > 0, 'the newer file must have the higher raw key for SEARCH_FILE_TIE_EPSILON to matter')
+      assert.ok(delta < 1e-6, `the 1-second key gap must stay inside the tie epsilon, got ${delta}`)
+
+      const result = await run.search({ query: 'TIEKEY', limit: 10 })
+      const expected = ['.dsh-memory/archive/memory-2026-01.md', '.dsh-memory/archive/memory-2026-02.md']
+      assert.deepEqual(
+        result.files.map((item) => item.file),
+        expected,
+        'a sub-epsilon mtime gap must not override discovery order',
+      )
+      assert.deepEqual(
+        result.matches.map((match) => match.file),
+        expected,
+        'round-robin must follow the tie-preserving file order',
+      )
+      assert.equal(result.totalMatches, 2)
     } finally {
       run.dispose()
     }

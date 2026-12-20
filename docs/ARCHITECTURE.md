@@ -112,6 +112,7 @@ export function apply(ctx, rawConfig) { ... }
 ### 5.3 `memory_compact`：月度归档与 sessions 瘦身
 
 - **显式工具，无隐式钩子**：只有模型/用户调用 `memory_compact` 才动文件，不在会话结束等时机自动删东西。参数为空对象（`properties: {}`，`additionalProperties: false`）；`output.schema` 固定为 `ok` / `archivedEntries` / `archivedFiles`（`string[]`）/ `sessionsArchived` / `sessionsKept`；`render` 给人类可读摘要，无操作时也输出「无需压缩…」。
+- **仅 root 会话可调用；子代理调用会抛错**：`memory_compact.execute()` 拿到会话状态后、调用 `compactMemoryState()` 之前检查 `state.isRoot === false`，子代理会话直接抛 `memory_compact is root-only: subagent sessions must not modify workspace-level artifacts`，不创建 `recaps/`、不删除 `sessions/*.md`（工作区级产物由 root 独占）。
 - **触发判据**（`MEMORY.md` 与 `PROGRESS.md` 各自独立）：`(compactThresholdChars > 0 && text.length > compactThresholdChars) || (compactThresholdEntries > 0 && splitMemoryEntries(text).length > compactThresholdEntries)`；全部严格 `>`，与 `maxInjectChars` 无关。两个阈值都为 `0` 或没有可归档条目时不动活动文件。
 - **纯函数归档计划**：`extractEntryMonth(text)` 从条目首行取 `- YYYY-MM-DD HH:mm:ss `（也容忍 `- YYYY-MM-DD `）的 `YYYY-MM` 桶，解析不到返回 `''`；`archivePlanFor(text, { now, pinnedTitles = [] })` 返回 `{ text, archived: [{ month, block }] }`（默认 `[]` 保持旧调用行为不变）。条目块 = `- ` 行 + 后续非空且不以 `- ` 开头的续行（与 `splitMemoryEntries()` / `upsertNoteEntry()` 同一块边界）。活动文本保留原骨架/表头/非条目行与所有保留条目，被归档条目连同续行整块移除，结尾规范为单个换行。
 - **保留判据**：月份等于当前月（`now` 本地年月）、月份晚于当前月、解析不到时间戳、条目块含 `当前状态`、kind 标签为 `[偏好]`、标题（`] ` 之后到第一个 `：` 之间，与 `NOTE_TITLE` 同语义，不依赖 token 数）以 `★` 开头、标题非空且精确命中 `pinnedTitles`（`entryIsPinned()` 与注入侧同一套判定；`compactMemoryState()` 传入 `config.pinnedTitles`）——满足任一即留在活动文件；其余早于当前月的条目归档。

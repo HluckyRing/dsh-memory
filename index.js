@@ -890,7 +890,7 @@ async function readIfExists(path) {
 /**
  * 读健康面板需要的文件元信息：全文 + mtime + 是否存在。
  * 缺失（ENOENT/ENOTDIR）或不可读都按「没有数据」处理：`lastUpdateDays` 用 -1
- * （R11：output.schema 只用基础类型，不能用 null），字符数按 0。
+ * （output.schema 只用基础 JSON Schema 类型，不能出现 null），字符数按 0。
  */
 async function readHealthFile(path) {
   try {
@@ -1765,6 +1765,10 @@ async function compactMemoryState(state, config, now = Date.now()) {
           // 锁内复查：并发期间出现的非空 recap 一律不覆盖。
           if (await nonEmptyFile(recapPath)) return
           await writeFileAtomic(recapPath, recapText)
+          // 归档摘要沿用原会话日志的 mtime：latestRecap() 按 mtime 倒序选「上次会话摘要」，
+          // 若这里落成 now，刚压缩出的老会话会排在真实最近的会话摘要前面，污染下一次注入。
+          // 只在锁内真的写了文件时才设；已有非空 recap 的分支绝不改它的 mtime。
+          await utimes(recapPath, new Date(file.mtime), new Date(file.mtime))
         })
         await rm(file.path, { force: true })
         sessionsArchived += 1
@@ -3263,6 +3267,10 @@ export function apply(ctx, rawConfig) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_compact requires a live agent session with a workspace')
+      // 工作区级产物（recaps/、sessions/ 清理）由 root 独占：子代理只能写自己的会话日志。
+      if (state.isRoot === false) {
+        throw new Error('memory_compact is root-only: subagent sessions must not modify workspace-level artifacts')
+      }
       const result = await compactMemoryState(state, config, Date.now())
       if (result.archivedEntries > 0 || result.sessionsArchived > 0) void refreshDigest(state)
       return result
@@ -3361,21 +3369,32 @@ export function apply(ctx, rawConfig) {
       // 文件分两层收集：第 1 层「精修层」= 人工/插件提炼过的长期记忆与摘要；
       // 第 2 层「会话层」= 逐轮原始日志。层内仍按 fileKey 降序，层间顺序固定，
       // 避免 50 个会话文件把 MEMORY / PROGRESS / archive / recaps 摊薄。
-      const refinementFiles = []
+      // 同一文件可能被多个来源重复收集（例如 archiveDirs 指向 .dsh-memory/archive），
+      // 按规范化绝对路径去重并保留首次出现的层与顺序（精修层先、会话层后）。
+      const seen = new Set()
+      const files = []
+      const addFile = (path, layer) => {
+        const resolved = resolvePath(path)
+        const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+        if (seen.has(key)) return
+        seen.add(key)
+        files.push({ path, layer })
+      }
       const rootMemory = join(state.cwd, 'MEMORY.md')
-      if (config.includeWorkspaceMemoryDoc && (await exists(rootMemory))) refinementFiles.push(rootMemory)
+      if (config.includeWorkspaceMemoryDoc && (await exists(rootMemory))) addFile(rootMemory, 0)
       for (const name of ['MEMORY.md', 'PROGRESS.md', TODOS_FILE]) {
         const path = join(state.dir, name)
-        if (await exists(path)) refinementFiles.push(path)
+        if (await exists(path)) addFile(path, 0)
       }
       // 内部月度归档无条件扫描（与 archiveDirs 无关）：memory_compact 移进去的旧条目仍可检索。
+      // readdir 排序让层内同分时的「发现顺序」确定可复现，不依赖文件系统枚举顺序。
       const archiveDir = join(state.dir, ARCHIVE_DIR)
       try {
-        for (const name of await readdir(archiveDir)) {
+        for (const name of (await readdir(archiveDir)).sort()) {
           if (!name.endsWith('.md')) continue
           const path = join(archiveDir, name)
           try {
-            if ((await stat(path)).isFile()) refinementFiles.push(path)
+            if ((await stat(path)).isFile()) addFile(path, 0)
           } catch {
             /* ignore */
           }
@@ -3385,21 +3404,17 @@ export function apply(ctx, rawConfig) {
       }
       const recapsDir = join(state.dir, RECAP_DIR)
       try {
-        for (const name of await readdir(recapsDir)) {
-          if (name.endsWith('.md')) refinementFiles.push(join(recapsDir, name))
+        for (const name of (await readdir(recapsDir)).sort()) {
+          if (name.endsWith('.md')) addFile(join(recapsDir, name), 0)
         }
       } catch {
         /* ignore */
       }
       if (config.archiveDirs.length > 0) {
         const archives = await listArchiveFiles(state, config)
-        for (const item of archives.slice(0, 100)) refinementFiles.push(item.path)
+        for (const item of archives.slice(0, 100)) addFile(item.path, 0)
       }
-      const sessionFiles = (await listSessionFiles(join(state.dir, 'sessions'))).map((file) => file.path)
-      const files = [
-        ...refinementFiles.map((path) => ({ path, layer: 0 })),
-        ...sessionFiles.map((path) => ({ path, layer: 1 })),
-      ]
+      for (const file of await listSessionFiles(join(state.dir, 'sessions'))) addFile(file.path, 1)
 
       // 阶段一：逐文件收集全部命中（不提前截断，否则后面的文件永远轮不到）
       const perFile = []
@@ -3546,7 +3561,7 @@ export function apply(ctx, rawConfig) {
           // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
           origin: { type: 'string' },
           delegationDepth: { type: 'integer' },
-          // 最近更新距今整数天；文件缺失/不可读为 -1（R11：schema 只用基础类型，不用 null）。
+          // 最近更新距今整数天；文件缺失/不可读为 -1（output.schema 只用基础 JSON Schema 类型，避免 provider 校验拒绝 null / union）。
           lastUpdateDays: {
             type: 'object',
             additionalProperties: false,
@@ -3790,7 +3805,7 @@ function todosUpdatedAt(text, mtime) {
   return Number.isFinite(mtime) ? mtime : null
 }
 
-/** 距今整天数：向下取整且不小于 0；拿不到时间返回 -1（R11：不用 null）。 */
+/** 距今整天数：向下取整且不小于 0；拿不到时间返回 -1（output.schema 只用基础类型，不用 null，避免 provider 校验拒绝）。 */
 function ageDaysSince(at, now) {
   if (typeof at !== 'number' || !Number.isFinite(at)) return -1
   return Math.max(0, Math.floor((now - at) / 86400000))

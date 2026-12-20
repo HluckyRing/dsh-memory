@@ -73,6 +73,7 @@
 
 ## `memory_compact` 归档与清理口径
 
+- **仅 root 会话可调用；子代理调用会抛错**：`memory_compact` 会写工作区级产物（创建 `recaps/`、删除 `sessions/*.md`），只允许 root 会话调用；子代理（`state.isRoot === false`）调用时在 `compactMemoryState()` 之前直接抛错（`memory_compact is root-only: subagent sessions must not modify workspace-level artifacts`），不产生任何写盘副作用。
 - **条目触发**（`MEMORY.md` 与 `PROGRESS.md` 各自判断）：`(compactThresholdChars > 0 && fileChars > compactThresholdChars) || (compactThresholdEntries > 0 && entryCount > compactThresholdEntries)`；全部**严格大于**才触发，`fileChars` 是文件全文 `string.length`，`entryCount` 是以 `- ` 开头的条目数；两个阈值都为 `0` 时不归档条目。阈值未触发或没有可归档条目时不改写文件。
 - **保留判据**（满足任一即留在活动文件）：① 月份 == 当前月（`now` 本地年月）；② 月份晚于当前月（未来时间）；③ 解析不到时间戳（条目首行需匹配 `- YYYY-MM-DD HH:mm:ss `，也容忍 `- YYYY-MM-DD `）；④ 条目内容含 `当前状态`（标题或正文）；⑤ kind 标签为 `[偏好]`；⑥ 标题以 `★` 开头（标题按 `] ` 之后到第一个 `：` 之间取，与 `NOTE_TITLE` 同语义）；⑦ 标题非空且精确等于 `pinnedTitles` 中某一项（`pinnedTitles` 缺省 `[]` 时该项不生效，行为与旧调用一致）。其余早于当前月的条目原样移入归档。
 - **归档文件**：`.dsh-memory/archive/memory-YYYY-MM.md` / `progress-YYYY-MM.md`。新建时带头 `# 记忆归档 · MEMORY · YYYY-MM`（PROGRESS 同理）+ 空行；已有归档只追加、不重写头。被归档条目原样保留标题行与手工续行；活动文件保留原骨架 / 表头 / 非条目行与所有保留条目（被归档条目连同续行整体移除），结尾保持单个换行。
