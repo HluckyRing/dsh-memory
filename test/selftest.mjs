@@ -7972,6 +7972,29 @@ try {
     assert.match(tie.text, /等长甲/u, 'equal normalized scores must fall back to the earlier index')
     assert.doesNotMatch(tie.text, /等长乙/u)
     assert.equal(tie.omitted, 1)
+    // 场景 C：长度归一本身必须能被单独变异验证——长条目放在 index 0、短条目放在 index 2，
+    // 两条同命中 1 个词。去掉 `/ Math.log2(entry.length + 2)` 后同分按 index 升序会选 index 0
+    // 的长条目；保留归一化时短条目（index 2）分数更高而翻盘。
+    const longFirst = `- 2026-11-01 [事实] 迁移：长条目 ${'长'.repeat(950)}`
+    const neutral = `- 2026-11-01 [事实] 填充条目：${'中'.repeat(100)}`
+    const shortLast = '- 2026-11-01 [事实] 迁移：短条目'
+    const orderBody = [longFirst, neutral, shortLast].join('\n')
+    const orderLimit = 200
+    assert.ok(orderBody.length > orderLimit, 'ordered fixture must exceed charLimit')
+    const flipped = t.pickEntries(orderBody, '迁移', {
+      charLimit: orderLimit,
+      keepHead: 0,
+      keepTail: 0,
+      scoreLimit: 1,
+    })
+    assert.ok(flipped.text.length <= orderLimit, `flipped pick ${flipped.text.length} must stay within ${orderLimit}`)
+    assert.match(
+      flipped.text,
+      /短条目/u,
+      'length normalization must beat the earlier index when the earlier entry is much longer',
+    )
+    assert.doesNotMatch(flipped.text, /长条目/u, 'without normalization the earlier long entry would win on tie-break')
+    assert.equal(flipped.omitted, 2)
   })
 
   await test('pickEntries pins star titles, preference entries, and configured titles without keyword hits', () => {
