@@ -27,6 +27,7 @@
 | `inject` | boolean | `true` | — | 是否把记忆注入会话上下文。关掉后只写不读 |
 | `captureSubagents` | boolean | `false` | — | 是否记录**子代理**会话的逐轮日志。子代理只写自己的 `sessions/*.md`；三类工作区级产物（`index.md` / `recaps/` / `TODOS.md`）在任何路径下都不写（逐轮记录 / 会话摘要 / 待办快照 / 索引重建四处判据一致，重建时还会按日志头部的 `- 归属：subagent` 标记跳过该文件并清掉索引里已有的旧行）。**全新的记忆目录骨架仍可能由首次装载创建**（`ensureRoot()` 对 root 与子代理都跑）。判定只认会话记录里自带的 `origin` / `parentSession` / `delegationDepth`；拿不到显式标记时一律按 root（失败方向故意不对称：宁可多记噪音，不静默丢根会话）。**清理依赖日志仍在**：重建时用来判"这一行属于子代理"的 `subagentKeys` 由扫描 `sessions/*.md` 建立，所以一旦手工删掉了那个子代理日志，索引里它残留的那条行就再没有证据可依、会永久留存（要清就手工删掉那一行）。 |
 | `injectSubagents` | boolean | `false` | — | 是否也向子代理会话注入记忆上下文（默认关，省 token；子代理默认也不记录） |
+| `noteFromSubagent` | string | `tag` | `tag` \| `block` | 子代理调用 `memory_note` 时的处理（非法/缺省值回退 `tag`）：`tag`（默认）在该条正文最末追加 `（subagent）` 标记——位于 `reason` 的 `（依据：…）` 之后、整行最末；无 `reason` 直接跟在正文后；无 `title` 同理；标记不含冒号，不改变 `title` 键、`NOTE_TITLE` / `noteHygiene` 解析与 `titleNormalized` 返回值。`block` 直接抛错 `memory_note from subagent is blocked by noteFromSubagent=block`，不写盘（在解析出会话状态之后、任何 note 文件读写之前判定）。**判定口径：`state.isRoot === false`**（与归属门控同一判据：`origin: 'subagent'` / `parentSession` 非空 / `delegationDepth > 0` 任一显式标记；缺失标记按 root）。root 调用不受影响、照常写入且不追加标记 |
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
 | `pinnedTitles` | string[] | `[]` | 字符串数组，最多 50 项 | 额外钉住的条目标题（**精确匹配**，不是前缀）：标题等于其中某项的条目在注入时占独立槽（不占头尾锚点与 `scoreLimit`、不参与打分竞争），`memory_compact` 归档时也会保留。归一化：非数组 → `[]`；只留字符串；每项 `collapse()` 折叠空白；折叠后为空丢弃；去重（保留首次出现顺序）；最多 50 项。与「标题以 `★` 开头」「kind 为 `[偏好]`」并列；后两者无需配置 |
@@ -159,7 +160,7 @@
 | `README.md` | 目录说明 | 插件生成：首次自动创建，schema 升级时**整份重写**该文件（升级会覆盖你对这段说明的修改） |
 | `.gitignore` | 内容为 `*` | 首次自动创建，保证数据不进 git |
 
-`memory_note` 单条文本上限为 2000 字符，超出会截断并在工具返回值里标记 `truncated: true`，避免一条超长 note 长期占满注入预算。fallback 目录同样会写 `.gitignore`（内容 `*`）与 `README.md`；工具与检索结果里的路径在工作区内是相对路径（`.dsh-memory/...`），在 fallback 目录下则返回绝对路径。
+`memory_note` 单条文本上限为 2000 字符，超出会截断并在工具返回值里标记 `truncated: true`，避免一条超长 note 长期占满注入预算。子代理调用 `memory_note` 时按 `noteFromSubagent` 处理：`tag`（默认）在条目正文最末追加 `（subagent）`，`block` 直接拒绝且不写盘。fallback 目录同样会写 `.gitignore`（内容 `*`）与 `README.md`；工具与检索结果里的路径在工作区内是相对路径（`.dsh-memory/...`），在 fallback 目录下则返回绝对路径。
 
 ### 记忆条目的键：`title`
 

@@ -2138,6 +2138,342 @@ try {
     })
   })
 
+  // ───────────── 任务 7：子代理写入归属（noteFromSubagent） ─────────────
+  // 夹具只伪造 session.header 里的显式归属标记，判定口径与生产一致：走 resolveSessionOrigin()
+  // 得出 state.isRoot；绝不在测试里直接改 state，也不手搓装好的 state。
+  const mountNoteHarness = (cwd, rawConfig, { header = {}, rootsIncludeAgent = false, suffix = 'a' } = {}) => {
+    const tools = new Map()
+    const listeners = new Map()
+    const agent = {
+      id: `agent-note7-${suffix}`,
+      session: {
+        id: `session-note7-${suffix}`,
+        header: { cwd, createdAt: Date.now(), ...header },
+        snapshotEvents: () => [],
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: (name) => (name === 'systemPrompt' ? { context: () => () => {} } : undefined),
+      },
+    }
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      agents: { roots: () => (rootsIncludeAgent ? [agent] : []), currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(rawConfig))
+    // 显式把 install() 跑完再调用工具：block 用例要能在不重试的前提下断言精确抛错，
+    // 免得 waitForTool 把预期的拒绝当成「state 还没装好」反复重试。
+    const installAgent = async () => {
+      const onCreated = listeners.get('agent/created')
+      if (typeof onCreated === 'function') await onCreated({ agent })
+    }
+    return { agent, dispose, listeners, note: tools.get('memory_note'), installAgent }
+  }
+
+  await test('resolveConfig normalizes noteFromSubagent to tag or block', () => {
+    assert.equal(t.resolveConfig({}).noteFromSubagent, 'tag', 'noteFromSubagent must default to tag')
+    assert.equal(t.resolveConfig({ noteFromSubagent: 'tag' }).noteFromSubagent, 'tag')
+    assert.equal(t.resolveConfig({ noteFromSubagent: 'block' }).noteFromSubagent, 'block')
+    // 非法/缺省值一律回退 tag，不能把非字符串带进写入路径
+    for (const bogus of ['bogus', '', 'BLOCK', null, undefined, 42, true, {}]) {
+      assert.equal(
+        t.resolveConfig({ noteFromSubagent: bogus }).noteFromSubagent,
+        'tag',
+        `noteFromSubagent=${String(bogus)} must fall back to tag`,
+      )
+    }
+  })
+
+  await test('applySubagentTag appends the marker only for subagent bodies', () => {
+    assert.equal(typeof t.applySubagentTag, 'function', 'applySubagentTag must be exported on __test')
+    // root 写入逐字不变（默认配置下既有 memory_note 用例也依赖这一点）
+    assert.equal(t.applySubagentTag('注入预算：8000 字符', false), '注入预算：8000 字符')
+    assert.equal(t.applySubagentTag('注入预算：8000 字符（依据：实测）', false), '注入预算：8000 字符（依据：实测）')
+    // 子代理：标记追加在整段正文最末（依据之后），没有依据时直接跟在正文后
+    assert.equal(t.applySubagentTag('注入预算：8000 字符', true), '注入预算：8000 字符（subagent）')
+    assert.equal(
+      t.applySubagentTag('注入预算：8000 字符（依据：实测）', true),
+      '注入预算：8000 字符（依据：实测）（subagent）',
+    )
+    assert.equal(t.applySubagentTag('无标题正文', true), '无标题正文（subagent）')
+    const tagged = t.applySubagentTag('标题：正文（依据：实测）', true)
+    assert.equal(
+      tagged.indexOf('（subagent）'),
+      tagged.length - '（subagent）'.length,
+      'the marker must sit at the very end of the body',
+    )
+  })
+
+  await test('subagent memory_note entries end with （subagent） and keep the title key intact', async () => {
+    // 子代理（delegationDepth: 1）写带标题 + 带依据的条目
+    const cwd = join(root, 'note-subagent-depth-workspace')
+    const harness = mountNoteHarness(cwd, {}, {
+      header: { origin: 'subagent', delegationDepth: 1, parentSession: 'session-root-0001' },
+      suffix: 'depth',
+    })
+    try {
+      const note = harness.note
+      assert.ok(note, 'memory_note must be registered')
+      const schemaKeys = Object.keys(note.output.schema.properties).sort()
+      const call = (args) => waitForTool(() => note.execute(args, { agent: harness.agent }))
+      const memoryPath = join(cwd, '.dsh-memory', 'MEMORY.md')
+      // 与 NOTE_TITLE 同一口径：标题 = `] ` 之后到第一个全角冒号为止
+      const titleOf = (line) => (line.match(/^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u) ?? [])[1] ?? ''
+      const entryLines = async () =>
+        (await readFile(memoryPath, 'utf8')).split(/\r?\n/u).filter((line) => line.startsWith('- '))
+
+      const created = await call({
+        title: '部署：子代理方案',
+        text: '子代理写了这条记录',
+        kind: 'decision',
+        reason: '子代理会话实测',
+      })
+      assert.equal(created.action, 'created')
+      assert.equal(created.titleNormalized, true, 'title normalization must keep working for subagent writes')
+      assert.deepEqual(
+        Object.keys(created).sort(),
+        schemaKeys,
+        'subagent writes must return exactly the fields declared in output.schema',
+      )
+
+      const lines = await entryLines()
+      assert.equal(lines.length, 1)
+      const [line] = lines
+      // 时间戳之后逐字同格式：标题键 / 正文 / 依据 / 标记各就各位，标记在整行最末
+      assert.match(
+        line,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 部署-子代理方案：子代理写了这条记录（依据：子代理会话实测）（subagent）$/u,
+      )
+      assert.equal(titleOf(line), '部署-子代理方案', 'the title key must not absorb the subagent marker')
+      const hygiene = t.noteHygiene(await readFile(memoryPath, 'utf8'), '')
+      assert.equal(hygiene.entries, 1)
+      assert.equal(hygiene.titled, 1, 'a tagged entry must still parse as titled')
+      assert.equal(hygiene.untitled, 0)
+      assert.equal(hygiene.duplicateTitleCount, 0, 'the marker must not pollute the title key')
+
+      // 同一标题再写一次仍按标题覆盖：标记不能让键分裂成两条
+      const updated = await call({ title: '部署：子代理方案', text: '覆盖后的正文', kind: 'decision' })
+      assert.equal(updated.action, 'updated')
+      const after = await entryLines()
+      assert.equal(after.length, 1, 're-writing the same title must replace the tagged entry')
+      assert.equal((after[0].match(/（subagent）/gu) ?? []).length, 1, 'the replaced entry must carry exactly one marker')
+      assert.match(after[0], /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 部署-子代理方案：覆盖后的正文（subagent）$/u)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  await test('subagent tagging follows state.isRoot === false, not delegationDepth alone', async () => {
+    // ① 只有 origin: 'subagent' 且 delegationDepth === 0：isRoot 仍是 false，必须打标；
+    //    显式 noteFromSubagent: 'tag' 与默认行为一致。
+    const originCwd = join(root, 'note-subagent-origin-workspace')
+    const originHarness = mountNoteHarness(originCwd, { noteFromSubagent: 'tag' }, {
+      header: { origin: 'subagent', delegationDepth: 0 },
+      suffix: 'origin',
+    })
+    try {
+      const note = originHarness.note
+      assert.ok(note, 'memory_note must be registered')
+      const memoryPath = join(originCwd, '.dsh-memory', 'MEMORY.md')
+      const progressPath = join(originCwd, '.dsh-memory', 'PROGRESS.md')
+      // 无 reason 的带标题条目
+      const titled = await waitForTool(() =>
+        note.execute({ title: '无依据标题', text: '标题正文', kind: 'fact' }, { agent: originHarness.agent }),
+      )
+      assert.equal(titled.action, 'created')
+      // 无 title、无 reason 的条目（落 PROGRESS.md）
+      const untitled = await waitForTool(() =>
+        note.execute({ text: '无标题无依据', kind: 'progress' }, { agent: originHarness.agent }),
+      )
+      assert.equal(untitled.action, 'created')
+      const memoryText = await readFile(memoryPath, 'utf8')
+      const progressText = await readFile(progressPath, 'utf8')
+      assert.match(
+        memoryText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] 无依据标题：标题正文（subagent）$/mu,
+        'origin-only subagent (depth 0) must be tagged and the title key must stay intact',
+      )
+      assert.match(
+        progressText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[进度\] 无标题无依据（subagent）$/mu,
+        'an untitled subagent entry without reason gets the marker right after the body',
+      )
+      // 标题键与 untitled 判定都不受标记影响
+      const hygiene = t.noteHygiene(memoryText, progressText)
+      assert.deepEqual(
+        {
+          entries: hygiene.entries,
+          titled: hygiene.titled,
+          untitled: hygiene.untitled,
+          duplicateTitleCount: hygiene.duplicateTitleCount,
+        },
+        { entries: 2, titled: 1, untitled: 1, duplicateTitleCount: 0 },
+      )
+    } finally {
+      originHarness.dispose()
+    }
+
+    // ② 只有 parentSession 非空（无 origin、delegationDepth 0）：同一 isRoot === false 判据；
+    //    同时覆盖「无标题 + 有 reason」的标记位置。
+    const parentCwd = join(root, 'note-subagent-parent-workspace')
+    const parentHarness = mountNoteHarness(parentCwd, {}, {
+      header: { parentSession: 'session-root-0001', delegationDepth: 0 },
+      suffix: 'parent',
+    })
+    try {
+      const note = parentHarness.note
+      assert.ok(note, 'memory_note must be registered')
+      const memoryPath = join(parentCwd, '.dsh-memory', 'MEMORY.md')
+      const noTitle = await waitForTool(() =>
+        note.execute({ text: '无标题有依据', kind: 'fact', reason: '实测' }, { agent: parentHarness.agent }),
+      )
+      assert.equal(noTitle.action, 'created')
+      assert.match(
+        await readFile(memoryPath, 'utf8'),
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] 无标题有依据（依据：实测）（subagent）$/mu,
+        'a parentSession-only subagent must be tagged after the reason',
+      )
+    } finally {
+      parentHarness.dispose()
+    }
+  })
+
+  await test('root memory_note entries never carry the （subagent） marker', async () => {
+    const variants = [
+      // 真实 root 形状：只有 cwd/createdAt + depth 0，且 roots() 正向确认
+      ['confirmed-root', { delegationDepth: 0 }, true],
+      // 拿不到任何归属标记且 roots() 为空：按 root（未知不以子代理论处）
+      ['unknown-fallback-root', {}, false],
+      // 显式 origin: 'root'
+      ['explicit-root', { origin: 'root', delegationDepth: 0 }, false],
+    ]
+    for (const [suffix, header, rootsIncludeAgent] of variants) {
+      const cwd = join(root, `note-root-${suffix}`)
+      const harness = mountNoteHarness(cwd, {}, { header, rootsIncludeAgent, suffix })
+      try {
+        const note = harness.note
+        assert.ok(note, 'memory_note must be registered')
+        const titled = await waitForTool(() =>
+          note.execute(
+            { title: '注入预算', text: 'root 写入', kind: 'decision', reason: '根会话实测' },
+            { agent: harness.agent },
+          ),
+        )
+        assert.equal(titled.action, 'created')
+        const untitled = await waitForTool(() =>
+          note.execute({ text: 'root 无标题', kind: 'fact' }, { agent: harness.agent }),
+        )
+        assert.equal(untitled.action, 'created')
+        const memoryText = await readFile(join(cwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+        assert.doesNotMatch(memoryText, /（subagent）/u, `${suffix}: root entries must never be tagged`)
+        assert.match(
+          memoryText,
+          /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 注入预算：root 写入（依据：根会话实测）$/mu,
+        )
+        assert.match(memoryText, /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] root 无标题$/mu)
+      } finally {
+        harness.dispose()
+      }
+    }
+  })
+
+  await test('noteFromSubagent=block rejects subagent memory_note before writing while root still writes', async () => {
+    // ① 既有内容一律不动
+    const blockCwd = join(root, 'note-block-workspace')
+    const blockDir = await t.ensureRoot({ cwd: blockCwd, dir: '' }, t.resolveConfig({}))
+    const sentinelMemory = '# 长期记忆\n\n- 2026-12-01 10:00:00 [事实] 既有条目：必须保留\n'
+    const sentinelProgress = '# 任务进度\n\n- 2026-12-01 10:00:00 [进度] 既有进度：必须保留\n'
+    await writeFile(join(blockDir, 'MEMORY.md'), sentinelMemory, 'utf8')
+    await writeFile(join(blockDir, 'PROGRESS.md'), sentinelProgress, 'utf8')
+    const sub = mountNoteHarness(blockCwd, { noteFromSubagent: 'block' }, {
+      header: { origin: 'subagent', delegationDepth: 1, parentSession: 'session-root-0001' },
+      suffix: 'block',
+    })
+    try {
+      assert.ok(sub.note, 'memory_note must be registered')
+      await sub.installAgent()
+      await assert.rejects(
+        () =>
+          sub.note.execute(
+            { title: '子代理尝试', text: '子代理在 block 配置下不该写盘', kind: 'fact' },
+            { agent: sub.agent },
+          ),
+        { message: 'memory_note from subagent is blocked by noteFromSubagent=block' },
+      )
+      assert.equal(
+        await readFile(join(blockDir, 'MEMORY.md'), 'utf8'),
+        sentinelMemory,
+        'a blocked subagent note must not modify MEMORY.md',
+      )
+      assert.equal(
+        await readFile(join(blockDir, 'PROGRESS.md'), 'utf8'),
+        sentinelProgress,
+        'a blocked subagent note must not modify PROGRESS.md',
+      )
+    } finally {
+      sub.dispose()
+    }
+
+    // ② 全新工作区：block 判定在任何文件读写之前，目标文件不该被这条 note 创建
+    const freshCwd = join(root, 'note-block-fresh-workspace')
+    const freshDir = await t.ensureRoot({ cwd: freshCwd, dir: '' }, t.resolveConfig({ scaffoldDocs: false }))
+    const freshSub = mountNoteHarness(freshCwd, { noteFromSubagent: 'block', scaffoldDocs: false }, {
+      header: { origin: 'subagent', delegationDepth: 1 },
+      suffix: 'block-fresh',
+    })
+    try {
+      assert.ok(freshSub.note, 'memory_note must be registered')
+      await freshSub.installAgent()
+      await assert.rejects(
+        () => freshSub.note.execute({ text: '不该落盘的一条', kind: 'fact' }, { agent: freshSub.agent }),
+        { message: 'memory_note from subagent is blocked by noteFromSubagent=block' },
+      )
+      assert.equal(await exists(join(freshDir, 'MEMORY.md')), false, 'a blocked subagent note must not create MEMORY.md')
+      assert.equal(await exists(join(freshDir, 'PROGRESS.md')), false, 'a blocked subagent note must not create PROGRESS.md')
+    } finally {
+      freshSub.dispose()
+    }
+
+    // ③ root 在 block 配置下照常写入，且不带标记
+    const rootCwd = join(root, 'note-block-root-workspace')
+    const rootHarness = mountNoteHarness(rootCwd, { noteFromSubagent: 'block' }, {
+      header: { delegationDepth: 0 },
+      suffix: 'block-root',
+    })
+    try {
+      assert.ok(rootHarness.note, 'memory_note must be registered')
+      await rootHarness.installAgent()
+      const created = await rootHarness.note.execute(
+        { title: '根写入', text: 'block 配置下 root 照常写', kind: 'decision', reason: 'root 不受影响' },
+        { agent: rootHarness.agent },
+      )
+      assert.equal(created.action, 'created')
+      const memoryText = await readFile(join(rootCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+      assert.match(
+        memoryText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 根写入：block 配置下 root 照常写（依据：root 不受影响）$/mu,
+      )
+      assert.doesNotMatch(memoryText, /（subagent）/u)
+    } finally {
+      rootHarness.dispose()
+    }
+  })
+
   await test('search snippets always contain the matched keyword', async () => {
     const cwd = join(root, 'snippet-workspace')
     const dir = await t.ensureRoot({ cwd, dir: '' }, config)

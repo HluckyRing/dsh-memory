@@ -48,6 +48,8 @@ const DEFAULTS = {
   captureSubagents: false,
   /** 是否也向子代理会话注入记忆上下文（默认否，省 token） */
   injectSubagents: false,
+  /** 子代理调用 memory_note 时的处理：tag=行末追加（subagent）标记（默认）；block=直接拒绝写入 */
+  noteFromSubagent: 'tag',
   /** 是否把记忆注入会话上下文 */
   inject: true,
   /** 是否自动创建空的 MEMORY.md / PROGRESS.md 骨架 */
@@ -194,6 +196,7 @@ function resolveConfig(raw) {
     capture: c.capture !== false,
     captureSubagents: c.captureSubagents === true,
     injectSubagents: c.injectSubagents === true,
+    noteFromSubagent: c.noteFromSubagent === 'block' ? 'block' : 'tag',
     inject: c.inject !== false,
     scaffoldDocs: c.scaffoldDocs !== false,
     includeWorkspaceMemoryDoc: c.includeWorkspaceMemoryDoc !== false,
@@ -233,6 +236,19 @@ const collapse = (text) => String(text ?? '').replace(/\s+/gu, ' ').trim()
 function normalizeTitle(raw) {
   if (typeof raw !== 'string') return ''
   return collapse(raw).replace(/[：:]/gu, '-')
+}
+
+/** 子代理写入的条目行正文标记：追加在整段正文最末（`（依据：…）` 之后），不影响标题键解析。 */
+const SUBAGENT_NOTE_TAG = '（subagent）'
+
+/**
+ * 给 `memory_note` 的条目正文按归属打标：`isSubagent` 为假原样返回（root 写入逐字不变）；
+ * 为真在正文最末追加 `（subagent）`。调用方传 `state.isRoot === false`（缺失标记按 root）。
+ * 标记不含冒号，`NOTE_TITLE` / `noteHygiene` 解析出的标题与未打标时一致。
+ */
+function applySubagentTag(body, isSubagent) {
+  const text = String(body ?? '')
+  return isSubagent ? `${text}${SUBAGENT_NOTE_TAG}` : text
 }
 
 function clip(text, max) {
@@ -3143,13 +3159,21 @@ export function apply(ctx, rawConfig) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_note requires a live agent session with a workspace')
+      // 子代理写入归属：判定只认 state.isRoot === false（缺失标记按 root）。
+      // block 在任何 note 文件读写之前就拒绝，不落盘；tag（默认）在正文最末追加标记。
+      if (state.isRoot === false && config.noteFromSubagent === 'block') {
+        throw new Error('memory_note from subagent is blocked by noteFromSubagent=block')
+      }
       const target = kind === 'progress' || kind === 'error' || kind === 'todo' ? 'PROGRESS.md' : 'MEMORY.md'
       const file = join(state.dir, target)
       const label = KIND_LABELS[kind] ?? KIND_LABELS.note
-      // 正文 = 结论，依据跟在后面且随覆盖一起更新。
-      const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}${
-        reason !== '' ? `（依据：${reason}）` : ''
-      }`
+      // 正文 = 结论，依据跟在后面且随覆盖一起更新；子代理写入在整段正文最末追加（subagent）。
+      const body = applySubagentTag(
+        `${title !== '' ? `${title}：` : ''}${collapse(text)}${
+          reason !== '' ? `（依据：${reason}）` : ''
+        }`,
+        state.isRoot === false,
+      )
       // 签名锁"同一句话不重复写"，title 锁"同名覆盖"。
       const signature = `[${label}] ${body}`
       const line = `- ${stamp()} ${signature}`
@@ -3884,6 +3908,7 @@ export const __test = {
   archivePlanFor,
   entryIsPinned,
   normalizeTitle,
+  applySubagentTag,
   noteHygiene,
   healthReport,
   lastEntryTimestamp,
