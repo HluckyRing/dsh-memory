@@ -6838,7 +6838,8 @@ try {
     // ④ 开放存量：这个数字**只允许单调下降**；确实需要上调时（例如当轮新记入一条 M/L 级发现），
     //    改这里的常量并在提交信息里说明理由即可——所以这里**只**断言计数，不再叠一条「必须为空」的
     //    硬断言：那会让「上调这个数字」变成永远无效的死路（死逃生口本身就是 bug）。
-    const expectedOpenItems = 0
+    //    本轮新记入 KI-14 / KI-15 两条 M 级开放项（0 → 2），既有存量仍为 0。
+    const expectedOpenItems = 2
     assert.equal(
       open.length,
       expectedOpenItems,
