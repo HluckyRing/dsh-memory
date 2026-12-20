@@ -2244,7 +2244,12 @@ try {
         type: 'user/message',
         data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
       })
-      assert.ok(await waitFor(() => /数据库迁移/u.test(digestText())), 'human message must refresh digest even with injectRefresh=session')
+      // 刷新后旧查询的匹配条目必须消失：旧的非 relevance 分支把两个条目都当锚点注入，
+      // 只断言「包含新词」在旧实现上会巧合为绿，抓不到刷新缺失。
+      assert.ok(
+        await waitFor(() => /数据库迁移/u.test(digestText()) && !/登录限流/u.test(digestText())),
+        'human message must refresh digest even with injectRefresh=session',
+      )
     } finally {
       dispose()
     }
@@ -2316,6 +2321,47 @@ try {
       )
       assert.ok(digest.includes('&lt;/dsh_memory&gt;'), `budget ${budget}: matched content must be escaped`)
     }
+  })
+
+  await test('onDemand reflows leftover into a section that cannot absorb it all at once', async () => {
+    const cwd = join(root, 'ondemand-reflow-tight-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(join(cwd, 'MEMORY.md'), `## 既有约定\n登录限流：${'约定内容'.repeat(40)}\n`, 'utf8')
+    const lines = ['# 长期记忆', '', '> 由 dsh-memory 维护：x', '']
+    for (let i = 0; i < 10; i += 1) {
+      lines.push(`- 2026-12-01 10:00:00 [事实] 登录限流短${i}：${'甲'.repeat(100)}`)
+    }
+    for (let i = 0; i < 10; i += 1) {
+      lines.push(`- 2026-12-01 10:00:00 [事实] 登录限流长${i}：${'乙'.repeat(170)}`)
+    }
+    await writeFile(join(dir, 'MEMORY.md'), lines.join('\n'), 'utf8')
+    await writeFile(
+      join(dir, 'index.md'),
+      `# 会话索引\n\n- 2026-12-01 10:00:00 session-tight：登录限流 ${'索引内容'.repeat(20)}\n`,
+      'utf8',
+    )
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-0006',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-0006'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 1000 }))
+    assert.ok(digest.length <= 1000, `digest ${digest.length} exceeds 1000`)
+    assert.match(
+      digest,
+      /登录限流短\d+|登录限流长\d+/u,
+      'at least one matched MEMORY entry must be injected from the leftover budget',
+    )
+    assert.ok((state.digestMeta.hits.memory ?? 0) >= 1, 'meta.hits.memory must report the reflowed entries')
   })
 
   await test('pickEntries trims the lowest-scoring hits before the anchors', () => {

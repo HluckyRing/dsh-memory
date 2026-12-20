@@ -2801,6 +2801,9 @@ async function buildOnDemandDigest(state, config) {
   const limitOf = new Map(plan.sections.map((section) => [section.key, section.limit]))
   const caps = new Map(active.map((item) => [item.key, limitOf.get(item.key) ?? 0]))
   const latestRes = new Map(active.map((item) => [item.key, item.probe]))
+  // 当前各段实际渲染出的块长度：回流时要算「除了这一段，其他段已经占了多少」，
+  // 才能把候选段能用的上限精确压到剩余额度内（而不是把 leftover 整份加满再判超）。
+  const blockLen = new Map(active.map((item) => [item.key, 0]))
   const buildFixed = () => {
     const blocks = []
     let used = 0
@@ -2810,10 +2813,14 @@ async function buildOnDemandDigest(state, config) {
       const room = Math.max(0, cap - gap - item.headingPrefix.length - 1)
       const res = room > 0 ? item.run(room) : { text: '', total: item.probe.total, shown: 0, nextScore: item.probe.nextScore }
       latestRes.set(item.key, res)
-      if (res.text === '') continue
+      if (res.text === '') {
+        blockLen.set(item.key, 0)
+        continue
+      }
       const block = `${item.headingPrefix}\n${res.text}`
       blocks.push(block)
       used += gap + block.length
+      blockLen.set(item.key, block.length)
     }
     return { text: blocks.join('\n\n'), used }
   }
@@ -2859,7 +2866,9 @@ async function buildOnDemandDigest(state, config) {
     const candidates = active
       .filter((item) => {
         const res = latestRes.get(item.key)
-        return res !== undefined && res.total > res.shown
+        if (res === undefined) return false
+        // 有未展示条目，或段被裁剪但还有更多正文可装（单条超长条目也要能吃到 leftover）。
+        return res.total > res.shown || (item.probe.text ?? '').length > res.text.length
       })
       .sort((a, b) => {
         const sa = latestRes.get(a.key)?.nextScore ?? 0
@@ -2869,8 +2878,31 @@ async function buildOnDemandDigest(state, config) {
     if (candidates.length === 0) break
     let accepted = false
     for (const item of candidates) {
+      const currentCap = caps.get(item.key) ?? 0
+      const currentBlock = blockLen.get(item.key) ?? 0
+      const hasOthers = fixedText.length > currentBlock
+      // 去掉候选段当前块后的其余 fixed 正文长度（连同它占掉的那一个 2 字符段间空行）。
+      const others =
+        currentBlock === 0 ? fixedText.length : Math.max(0, fixedText.length - currentBlock - (hasOthers ? 2 : 0))
+      // 候选段在 buildFixed 里的 gap 只取决于排在它前面的段是否有正文；调大它的 cap 不会改变前面的段。
+      let gapBefore = 0
+      for (let i = 0; i < active.indexOf(item); i += 1) {
+        if ((blockLen.get(active[i].key) ?? 0) > 0) {
+          gapBefore = 2
+          break
+        }
+      }
+      // 候选段一旦有正文，与历史段之间的 2 字符拼缝也要算进去。
+      const historyCost = historyPart === '' ? 0 : historyPart.length + 2
+      // 候选段能占的最大块长：其余 fixed 块 + 若有其他块则多一个 2 字符段间空行 + 历史段。
+      // buildFixed 里块长 ≤ cap - gapBefore，所以 capLimit 就是「刚好装下」的上限；
+      // 同时 cap 至多加 leftover，保证只吃空闲额度、不抢其他段已分到的配额。
+      const maxBlock = matchBudget - historyCost - others - (others > 0 ? 2 : 0)
+      const capLimit = maxBlock + gapBefore
+      const nextCap = Math.min(currentCap + leftover, capLimit)
+      if (nextCap <= currentCap) continue
       const before = new Map(caps)
-      caps.set(item.key, (caps.get(item.key) ?? 0) + leftover)
+      caps.set(item.key, nextCap)
       const nextFixed = buildFixed()
       const nextUsed =
         nextFixed.text.length + historyPart.length + (nextFixed.text !== '' && historyPart !== '' ? 2 : 0)
