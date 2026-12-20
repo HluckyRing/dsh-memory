@@ -1390,7 +1390,7 @@ try {
     const dispose = mod.apply(fakeCtx, {})
     try {
       const names = registered.map((definition) => definition.name).sort()
-      assert.deepEqual(names, ['memory_note', 'memory_search', 'memory_status'])
+      assert.deepEqual(names, ['memory_compact', 'memory_note', 'memory_search', 'memory_status'])
       for (const definition of registered) {
         assert.equal(definition.parameters?.type, 'object', `${definition.name}: parameters must be wrapped`)
         assert.equal(typeof definition.parameters.properties, 'object', `${definition.name}: properties required`)
@@ -7204,6 +7204,741 @@ try {
     const digest = await t.buildDigest(emptyState, config)
     assert.match(digest, /暂无历史记忆/)
     assert.match(digest, /memory_search/)
+  })
+
+  /**
+   * 任务 5（`memory_compact`）夹具：真实 `mod.apply()` + 独立工作区。
+   * 先用无副作用的 `memory_search` 探针等异步 install 把 state 装好，再写夹具文件——
+   * `ensureRoot()` 会给缺失的 `MEMORY.md` / `PROGRESS.md` 建骨架，先装好再覆盖才能得到精确夹具。
+   * 默认把所有压缩阈值设成 0（关闭），需要哪一项就在 configOverrides 里显式打开。
+   */
+  const mountCompactPlugin = async (name, configOverrides = {}) => {
+    const cwd = join(root, `compact-${name}`)
+    const dir = join(cwd, '.dsh-memory')
+    const tools = new Map()
+    const agent = {
+      id: `agent-compact-${name}`,
+      session: {
+        id: `session-compact-${name}`,
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(
+      fakeCtx,
+      t.resolveConfig({
+        compactThresholdChars: 0,
+        compactThresholdEntries: 0,
+        sessionMaxAgeDays: 0,
+        ...configOverrides,
+      }),
+    )
+    await waitForTool(() => tools.get('memory_search').execute({ query: 'compact-warmup-probe' }, { agent }))
+    const compact = () => tools.get('memory_compact').execute({}, { agent })
+    const render = (result) =>
+      tools
+        .get('memory_compact')
+        .output.render({}, result)
+        .map((part) => part.text)
+        .join('\n')
+    return { cwd, dir, tools, agent, compact, render, dispose }
+  }
+
+  await test('compact thresholds default and clamp to their ranges', () => {
+    const defaults = t.resolveConfig({})
+    assert.equal(defaults.compactThresholdChars, 12000)
+    assert.equal(defaults.compactThresholdEntries, 40)
+    assert.equal(defaults.sessionMaxAgeDays, 30)
+    // 0 是显式关闭开关，不是缺省值：必须原样保留
+    assert.equal(t.resolveConfig({ compactThresholdChars: 0 }).compactThresholdChars, 0)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: 0 }).compactThresholdEntries, 0)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: 0 }).sessionMaxAgeDays, 0)
+    assert.equal(t.resolveConfig({ compactThresholdChars: 1000001 }).compactThresholdChars, 1000000)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: 10001 }).compactThresholdEntries, 10000)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: 3651 }).sessionMaxAgeDays, 3650)
+    assert.equal(t.resolveConfig({ compactThresholdChars: -1 }).compactThresholdChars, 0)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: -1 }).compactThresholdEntries, 0)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: -1 }).sessionMaxAgeDays, 0)
+    assert.equal(t.resolveConfig({ compactThresholdChars: 'bogus' }).compactThresholdChars, 12000)
+  })
+
+  await test('extractEntryMonth parses production timestamps and rejects untimestamped lines', () => {
+    assert.equal(t.extractEntryMonth('- 2026-11-05 10:20:30 [事实] 标题：正文'), '2026-11')
+    assert.equal(t.extractEntryMonth('- 2026-11-05 10:20:30 [事实] 标题：正文\n  续行'), '2026-11')
+    assert.equal(t.extractEntryMonth('- 没有时间戳的手工条目'), '')
+    assert.equal(t.extractEntryMonth('## 章节标题'), '')
+  })
+
+  await test('archivePlanFor keeps live entries and hands old entries to month buckets', () => {
+    const now = new Date(2026, 11, 20, 12, 0, 0).getTime()
+    const text = [
+      '# 长期记忆',
+      '',
+      '> 由 dsh-memory 维护：跨会话的长期事实。',
+      '',
+      '## 固定段落',
+      '',
+      '- 2026-10-05 10:00:00 [事实] 十月旧条目：应归档',
+      '  十月续行：必须跟着条目一起走',
+      '- 2026-11-02 09:30:00 [决定] 十一月旧条目：也归档',
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '- 2027-01-01 08:00:00 [事实] 未来条目：保留',
+      '- 手工条目：没有时间戳要保留',
+      '- 2026-10-06 10:00:00 [事实] 当前状态：部署进行中',
+      '- 2026-10-07 10:00:00 [事实] 部署计划：当前状态是灰度中',
+      '- 2026-10-08 10:00:00 [偏好] 旧偏好条目：保留',
+      '- 2026-10-09 10:00:00 [事实] ★ 核心约束：保留',
+      '- 2026-10-10 10:00:00 [事实] 普通说明 ★ 非标题开头：归档',
+      '',
+    ].join('\n')
+    const plan = t.archivePlanFor(text, { now })
+    assert.deepEqual(
+      plan.archived.map((item) => item.month),
+      ['2026-10', '2026-11', '2026-10'],
+      'archived entries must carry their month bucket in source order',
+    )
+    assert.equal(
+      plan.archived[0].block,
+      '- 2026-10-05 10:00:00 [事实] 十月旧条目：应归档\n  十月续行：必须跟着条目一起走',
+      'an archived entry must keep its title line and manual continuation verbatim',
+    )
+    for (const kept of [
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '- 2027-01-01 08:00:00 [事实] 未来条目：保留',
+      '- 手工条目：没有时间戳要保留',
+      '- 2026-10-06 10:00:00 [事实] 当前状态：部署进行中',
+      '- 2026-10-07 10:00:00 [事实] 部署计划：当前状态是灰度中',
+      '- 2026-10-08 10:00:00 [偏好] 旧偏好条目：保留',
+      '- 2026-10-09 10:00:00 [事实] ★ 核心约束：保留',
+    ]) {
+      assert.ok(plan.text.includes(kept), `live entry must stay active: ${kept}`)
+    }
+    for (const moved of ['十月旧条目', '十月续行', '十一月旧条目', '普通说明 ★ 非标题开头']) {
+      assert.ok(!plan.text.includes(moved), `archived entry must leave the active file: ${moved}`)
+    }
+    assert.ok(plan.text.includes('# 长期记忆'), 'skeleton header must survive')
+    assert.ok(plan.text.includes('## 固定段落'), 'non-entry section heading must survive')
+    assert.ok(plan.text.endsWith('\n') && !plan.text.endsWith('\n\n'), 'active file must end with exactly one newline')
+  })
+
+  await test('memory_compact output schema is closed and reports a readable no-op', async () => {
+    const run = await mountCompactPlugin('schema-noop')
+    try {
+      const tool = run.tools.get('memory_compact')
+      assert.ok(tool, 'memory_compact must be registered')
+      assert.deepEqual(tool.parameters, { type: 'object', additionalProperties: false, properties: {} })
+      assert.equal(typeof tool.output?.render, 'function')
+      assert.deepEqual(tool.output.schema, {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'archivedEntries', 'archivedFiles', 'sessionsArchived', 'sessionsKept'],
+        properties: {
+          ok: { type: 'boolean' },
+          archivedEntries: { type: 'integer' },
+          archivedFiles: { type: 'array', items: { type: 'string' } },
+          sessionsArchived: { type: 'integer' },
+          sessionsKept: { type: 'integer' },
+        },
+      })
+      const result = await run.compact()
+      assert.deepEqual(result, {
+        ok: true,
+        archivedEntries: 0,
+        archivedFiles: [],
+        sessionsArchived: 0,
+        sessionsKept: 0,
+      })
+      const rendered = run.render(result)
+      assert.equal(typeof rendered, 'string')
+      assert.ok(rendered.trim().length > 0, 'no-op render must still be readable text')
+      assert.doesNotMatch(rendered, /undefined|NaN/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact archives old entries into monthly files and keeps live entries', async () => {
+    const run = await mountCompactPlugin('archive-by-month', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const nowDate = new Date()
+      const oldYear = nowDate.getFullYear() - 1
+      const currentStamp = localStamp(nowDate.getTime())
+      const futureStamp = `${nowDate.getFullYear() + 2}-01-01 08:00:00`
+      const octStamp = `${oldYear}-10-05 10:00:00`
+      const novStamp = `${oldYear}-11-02 09:30:00`
+      const memoryText = [
+        '# 长期记忆',
+        '',
+        '> 由 dsh-memory 维护：跨会话的长期事实、决定、偏好。纯文本，可自由编辑。',
+        `> 工作区：${run.cwd}`,
+        '',
+        '## 固定段落',
+        '',
+        `- ${octStamp} [事实] 十月旧条目：应移入归档`,
+        '  旧条目续行：手工补充不能丢',
+        `- ${novStamp} [决定] 十一月旧条目：也归档`,
+        `- ${currentStamp} [事实] 当前月条目：保留`,
+        `- ${futureStamp} [事实] 未来条目：保留`,
+        '- 手工条目无时间戳：保留',
+        `- ${octStamp} [事实] 当前状态：部署进行中`,
+        `- ${octStamp} [事实] 部署计划：当前状态是灰度中`,
+        `- ${octStamp} [偏好] 旧偏好条目：保留`,
+        `- ${octStamp} [事实] ★ 核心约束：保留`,
+        `- ${octStamp} [事实] 普通说明 ★ 非标题开头：归档`,
+        '',
+      ].join('\n')
+      const progressText = [
+        '# 任务进度',
+        '',
+        '> 由 dsh-memory 维护：任务进度、错误、待办。纯文本，可自由编辑。',
+        `> 工作区：${run.cwd}`,
+        '',
+        `- ${octStamp} [进度] 十月旧进度：归档`,
+        `- ${currentStamp} [进度] 当前进度：保留`,
+        `- ${novStamp} [错误] 十一月旧错误：归档`,
+        '',
+      ].join('\n')
+      await writeFile(join(run.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(run.dir, 'PROGRESS.md'), progressText, 'utf8')
+
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.archivedEntries, 5, '3 MEMORY + 2 PROGRESS entries must be archived')
+      assert.deepEqual(result.archivedFiles, [
+        `.dsh-memory/archive/memory-${oldYear}-10.md`,
+        `.dsh-memory/archive/memory-${oldYear}-11.md`,
+        `.dsh-memory/archive/progress-${oldYear}-10.md`,
+        `.dsh-memory/archive/progress-${oldYear}-11.md`,
+      ])
+      assert.equal(result.sessionsArchived, 0)
+      assert.equal(result.sessionsKept, 0)
+
+      const memoryAfter = await readFile(join(run.dir, 'MEMORY.md'), 'utf8')
+      for (const kept of [
+        `- ${currentStamp} [事实] 当前月条目：保留`,
+        `- ${futureStamp} [事实] 未来条目：保留`,
+        '- 手工条目无时间戳：保留',
+        `- ${octStamp} [事实] 当前状态：部署进行中`,
+        `- ${octStamp} [事实] 部署计划：当前状态是灰度中`,
+        `- ${octStamp} [偏好] 旧偏好条目：保留`,
+        `- ${octStamp} [事实] ★ 核心约束：保留`,
+      ]) {
+        assert.ok(memoryAfter.includes(kept), `live entry must stay in MEMORY.md: ${kept}`)
+      }
+      for (const moved of ['十月旧条目', '旧条目续行', '十一月旧条目', '普通说明 ★ 非标题开头']) {
+        assert.ok(!memoryAfter.includes(moved), `archived entry must leave MEMORY.md: ${moved}`)
+      }
+      assert.ok(memoryAfter.includes('# 长期记忆') && memoryAfter.includes('## 固定段落'))
+      assert.ok(memoryAfter.endsWith('\n') && !memoryAfter.endsWith('\n\n'), 'MEMORY.md must end with one newline')
+
+      const progressAfter = await readFile(join(run.dir, 'PROGRESS.md'), 'utf8')
+      assert.ok(progressAfter.includes(`- ${currentStamp} [进度] 当前进度：保留`))
+      assert.ok(!progressAfter.includes('十月旧进度') && !progressAfter.includes('十一月旧错误'))
+      assert.ok(progressAfter.includes('# 任务进度'))
+
+      const octMemory = await readFile(join(run.dir, 'archive', `memory-${oldYear}-10.md`), 'utf8')
+      assert.ok(
+        octMemory.startsWith(`# 记忆归档 · MEMORY · ${oldYear}-10\n\n`),
+        'monthly archive must start with its header + blank line',
+      )
+      assert.ok(
+        octMemory.includes(`- ${octStamp} [事实] 十月旧条目：应移入归档\n  旧条目续行：手工补充不能丢`),
+        'archived block must preserve the entry line and its continuation verbatim',
+      )
+      assert.ok(octMemory.includes(`- ${octStamp} [事实] 普通说明 ★ 非标题开头：归档`))
+      assert.ok(!octMemory.includes('当前月条目') && !octMemory.includes('★ 核心约束'))
+      assert.ok(octMemory.endsWith('\n') && !octMemory.endsWith('\n\n'), 'monthly archive must end with one newline')
+      assert.ok(!octMemory.includes('\n\n\n'), 'monthly archive must not pile up blank lines')
+
+      const novMemory = await readFile(join(run.dir, 'archive', `memory-${oldYear}-11.md`), 'utf8')
+      assert.ok(novMemory.startsWith(`# 记忆归档 · MEMORY · ${oldYear}-11\n\n`))
+      assert.ok(novMemory.includes(`- ${novStamp} [决定] 十一月旧条目：也归档`))
+
+      const octProgress = await readFile(join(run.dir, 'archive', `progress-${oldYear}-10.md`), 'utf8')
+      assert.ok(octProgress.startsWith(`# 记忆归档 · PROGRESS · ${oldYear}-10\n\n`))
+      assert.ok(octProgress.includes(`- ${octStamp} [进度] 十月旧进度：归档`))
+      assert.ok(!octProgress.includes('当前进度'))
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact appends to an existing monthly archive without rewriting its header', async () => {
+    const run = await mountCompactPlugin('archive-append', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const now = new Date()
+      const oldYear = now.getFullYear() - 1
+      const stamp = `${oldYear}-10-05 10:00:00`
+      const archiveDir = join(run.dir, 'archive')
+      await mkdir(archiveDir, { recursive: true })
+      const archivePath = join(archiveDir, `memory-${oldYear}-10.md`)
+      await writeFile(
+        archivePath,
+        `# 记忆归档 · MEMORY · ${oldYear}-10\n\n- ${oldYear}-10-01 09:00:00 [事实] 既有归档条目：必须保留\n`,
+        'utf8',
+      )
+      await writeFile(
+        join(run.dir, 'MEMORY.md'),
+        [
+          '# 长期记忆',
+          '',
+          `- ${stamp} [事实] 追加归档条目一：新增`,
+          `- ${stamp} [事实] 追加归档条目二：新增`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const result = await run.compact()
+      assert.equal(result.archivedEntries, 2)
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-10.md`])
+      const text = await readFile(archivePath, 'utf8')
+      assert.equal(
+        (text.match(/# 记忆归档 · MEMORY/gu) ?? []).length,
+        1,
+        'existing archive header must not be duplicated',
+      )
+      assert.ok(text.includes('既有归档条目：必须保留'), 'existing archived entry must survive')
+      assert.ok(text.includes('追加归档条目一') && text.includes('追加归档条目二'))
+      assert.ok(
+        text.indexOf('既有归档条目') < text.indexOf('追加归档条目一'),
+        'new entries must be appended after existing archive content',
+      )
+      assert.ok(text.endsWith('\n') && !text.endsWith('\n\n'))
+      assert.ok(!text.includes('\n\n\n'))
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact triggers only above the char and entry thresholds', async () => {
+    const now = new Date()
+    const oldYear = now.getFullYear() - 1
+    const oldStamp = `${oldYear}-03-04 05:06:07`
+    const limit = 300
+    const memoryPrefix = `# 长期记忆\n\n- ${oldStamp} [事实] 字符阈值旧条目：归档\n\n`
+    const progressPrefix = `# 任务进度\n\n- ${oldStamp} [进度] 字符阈值旧进度：归档\n\n`
+    assert.ok(memoryPrefix.length < limit && progressPrefix.length < limit, 'threshold fixture prefixes must fit')
+
+    // ① 恰好等于字符阈值：不触发
+    const atChar = await mountCompactPlugin('threshold-chars-at', {
+      compactThresholdChars: limit,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = fitChars(memoryPrefix, limit, '甲')
+      const progressText = fitChars(progressPrefix, limit - 1, '乙')
+      await writeFile(join(atChar.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(atChar.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await atChar.compact()
+      assert.equal(result.archivedEntries, 0, 'fileChars === threshold must not trigger')
+      assert.deepEqual(result.archivedFiles, [])
+      assert.equal(await readFile(join(atChar.dir, 'MEMORY.md'), 'utf8'), memoryText)
+      assert.equal(await readFile(join(atChar.dir, 'PROGRESS.md'), 'utf8'), progressText)
+    } finally {
+      atChar.dispose()
+    }
+
+    // ② 超过字符阈值 1：只触发 MEMORY（PROGRESS 低于同一阈值 → 两文件各自判断）
+    const overChar = await mountCompactPlugin('threshold-chars-over', {
+      compactThresholdChars: limit,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = fitChars(memoryPrefix, limit + 1, '甲')
+      const progressText = fitChars(progressPrefix, limit - 1, '乙')
+      await writeFile(join(overChar.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(overChar.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await overChar.compact()
+      assert.equal(result.archivedEntries, 1, 'fileChars === threshold + 1 must trigger')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-03.md`])
+      assert.ok(!(await readFile(join(overChar.dir, 'MEMORY.md'), 'utf8')).includes('字符阈值旧条目'))
+      assert.equal(
+        await readFile(join(overChar.dir, 'PROGRESS.md'), 'utf8'),
+        progressText,
+        'PROGRESS.md under the same threshold must stay untouched',
+      )
+      assert.equal(await exists(join(overChar.dir, 'archive', `progress-${oldYear}-03.md`)), false)
+    } finally {
+      overChar.dispose()
+    }
+
+    const makeEntries = (marker, count) =>
+      [
+        '# 长期记忆',
+        '',
+        ...Array.from({ length: count }, (_, i) => `- ${oldStamp} [事实] ${marker}${i + 1}：正文`),
+        '',
+      ].join('\n')
+
+    // ③ 恰好等于条数阈值：不触发
+    const atEntries = await mountCompactPlugin('threshold-entries-at', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 2,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = makeEntries('条数阈值条目', 2)
+      await writeFile(join(atEntries.dir, 'MEMORY.md'), memoryText, 'utf8')
+      const result = await atEntries.compact()
+      assert.equal(result.archivedEntries, 0, 'entryCount === threshold must not trigger')
+      assert.equal(await readFile(join(atEntries.dir, 'MEMORY.md'), 'utf8'), memoryText)
+    } finally {
+      atEntries.dispose()
+    }
+
+    // ④ 超过条数阈值 1：只触发 MEMORY（PROGRESS 恰好等于阈值不触发）
+    const overEntries = await mountCompactPlugin('threshold-entries-over', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 2,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = makeEntries('条数阈值条目', 3)
+      const progressText = [
+        '# 任务进度',
+        '',
+        `- ${oldStamp} [进度] 条数阈值进度1：正文`,
+        `- ${oldStamp} [进度] 条数阈值进度2：正文`,
+        '',
+      ].join('\n')
+      await writeFile(join(overEntries.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(overEntries.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await overEntries.compact()
+      assert.equal(result.archivedEntries, 3, 'entryCount === threshold + 1 must trigger')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-03.md`])
+      assert.equal(await readFile(join(overEntries.dir, 'PROGRESS.md'), 'utf8'), progressText)
+    } finally {
+      overEntries.dispose()
+    }
+  })
+
+  await test('memory_compact turns old sessions into recaps and deletes the originals', async () => {
+    const run = await mountCompactPlugin('sessions-recap', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      await mkdir(sessionsDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const freshAt = new Date()
+      const sessionA = [
+        '# 会话记录 · 2026-01-15',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0001',
+        '- 开始：2026-01-15 10:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
+        '',
+        '## 第 1 轮 · 2026-01-15 10:00:05',
+        '- 用户：旧会话第一问',
+        '- 助手：旧会话第一答',
+        '- 状态：完成',
+        '',
+        '## 第 2 轮 · 2026-01-15 10:05:00',
+        '- 用户：旧会话最后问',
+        '- 助手：旧会话最终结论',
+        '- 状态：完成',
+        '',
+      ].join('\n')
+      const sessionB = [
+        '# 会话记录 · 2026-01-16',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0002',
+        '- 开始：2026-01-16 09:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-16 09:00:05',
+        '- 用户：只有一问没有助手',
+        '- 状态：完成',
+        '',
+      ].join('\n')
+      const sessionC = [
+        '# 会话记录 · 2026-01-17',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0003',
+        '- 开始：2026-01-17 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
+        '',
+      ].join('\n')
+      const sessionD = [
+        '# 会话记录 · 2026-01-18',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-fresh-0004',
+        '- 开始：2026-01-18 09:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-18 09:00:05',
+        '- 用户：新鲜会话问题',
+        '- 助手：新鲜回答',
+        '',
+      ].join('\n')
+      const fixtures = [
+        ['2026-01-15_sessold001.md', sessionA, oldAt],
+        ['2026-01-16_sessold002.md', sessionB, oldAt],
+        ['2026-01-17_sessold003.md', sessionC, oldAt],
+        ['2026-01-18_fresh001.md', sessionD, freshAt],
+      ]
+      for (const [fileName, content, when] of fixtures) {
+        const path = join(sessionsDir, fileName)
+        await writeFile(path, content, 'utf8')
+        await utimes(path, when, when)
+      }
+
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.sessionsArchived, 2, 'two old sessions with user turns must be archived')
+      assert.equal(result.sessionsKept, 1, 'the old session without user lines must be kept')
+      assert.equal(result.archivedEntries, 0)
+      assert.deepEqual(result.archivedFiles, [])
+
+      // 生成 recap 的两份原日志被删；无用户行的那份与新鲜会话原样保留
+      assert.equal(await exists(join(sessionsDir, '2026-01-15_sessold001.md')), false)
+      assert.equal(await exists(join(sessionsDir, '2026-01-16_sessold002.md')), false)
+      assert.equal(await readFile(join(sessionsDir, '2026-01-17_sessold003.md'), 'utf8'), sessionC)
+      assert.equal(await readFile(join(sessionsDir, '2026-01-18_fresh001.md'), 'utf8'), sessionD)
+
+      // recaps/ 原本不存在，必须被创建；无用户行的旧日志与新鲜会话都不该有 recap
+      const recapDir = join(run.dir, 'recaps')
+      const recapNames = (await readdir(recapDir)).sort()
+      assert.deepEqual(recapNames, ['2026-01-15_sessold001.md', '2026-01-16_sessold002.md'])
+
+      const recapA = await readFile(join(recapDir, '2026-01-15_sessold001.md'), 'utf8')
+      assert.match(recapA, /^# 会话摘要 · 2026-01-15$/mu)
+      assert.match(recapA, /^- 会话：session-old-0001$/mu)
+      assert.match(recapA, /^- 轮数：2；状态：已归档（memory_compact）$/mu)
+      assert.match(recapA, /^- 首问：旧会话第一问$/mu)
+      assert.match(recapA, /^- 末问：旧会话最后问$/mu)
+      assert.match(recapA, /^- 最后结论：旧会话最终结论$/mu)
+      assert.match(recapA, /^- 来源：sessions\/2026-01-15_sessold001\.md$/mu)
+      assert.ok(recapA.endsWith('\n') && !recapA.endsWith('\n\n'))
+      assert.doesNotMatch(recapA, /undefined|NaN/u)
+
+      const recapB = await readFile(join(recapDir, '2026-01-16_sessold002.md'), 'utf8')
+      assert.match(recapB, /^# 会话摘要 · 2026-01-16$/mu)
+      assert.match(recapB, /^- 会话：session-old-0002$/mu)
+      assert.match(recapB, /^- 轮数：1；状态：已归档（memory_compact）$/mu)
+      assert.match(recapB, /^- 首问：只有一问没有助手$/mu)
+      assert.match(recapB, /^- 末问：只有一问没有助手$/mu)
+      assert.match(recapB, /^- 来源：sessions\/2026-01-16_sessold002\.md$/mu)
+      assert.doesNotMatch(recapB, /^- 最后结论：/mu, 'recap must omit 最后结论 when the log has no assistant line')
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact never overwrites existing recaps and keeps unrelated recaps', async () => {
+    const run = await mountCompactPlugin('sessions-existing-recap', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const sessionName = '2026-02-01_sessold005.md'
+      await writeFile(
+        join(sessionsDir, sessionName),
+        [
+          '# 会话记录 · 2026-02-01',
+          '',
+          '- 会话：session-old-0005',
+          '- 开始：2026-02-01 10:00:00',
+          '',
+          '## 第 1 轮 · 2026-02-01 10:00:05',
+          '- 用户：旧会话问题',
+          '- 助手：旧会话回答',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      await utimes(join(sessionsDir, sessionName), oldAt, oldAt)
+      const existingRecap = '# 已有摘要\n\n- 手工摘要：不可覆盖\n'
+      await writeFile(join(recapDir, sessionName), existingRecap, 'utf8')
+      const unrelated = '# 别人的摘要\n\n- 保留我\n'
+      await writeFile(join(recapDir, '2026-01-01_manual.md'), unrelated, 'utf8')
+
+      const result = await run.compact()
+      assert.equal(result.sessionsArchived, 1, 'a session with an existing recap still gets its stale log deleted')
+      assert.equal(result.sessionsKept, 0)
+      assert.equal(await exists(join(sessionsDir, sessionName)), false)
+      assert.equal(await readFile(join(recapDir, sessionName), 'utf8'), existingRecap)
+      assert.equal(await readFile(join(recapDir, '2026-01-01_manual.md'), 'utf8'), unrelated)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact leaves sessions untouched when sessionMaxAgeDays is 0', async () => {
+    const run = await mountCompactPlugin('sessions-disabled', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      await mkdir(sessionsDir, { recursive: true })
+      const sessionName = '2026-03-01_sessold009.md'
+      const content = [
+        '# 会话记录 · 2026-03-01',
+        '',
+        '- 会话：session-old-0009',
+        '- 开始：2026-03-01 10:00:00',
+        '',
+        '## 第 1 轮 · 2026-03-01 10:00:05',
+        '- 用户：超龄但配置关闭清理',
+        '- 助手：也不该写摘要',
+        '',
+      ].join('\n')
+      const path = join(sessionsDir, sessionName)
+      await writeFile(path, content, 'utf8')
+      const oldAt = new Date(Date.now() - 365 * DAY_MS)
+      await utimes(path, oldAt, oldAt)
+
+      const result = await run.compact()
+      assert.deepEqual(result, {
+        ok: true,
+        archivedEntries: 0,
+        archivedFiles: [],
+        sessionsArchived: 0,
+        sessionsKept: 0,
+      })
+      assert.equal(await readFile(path, 'utf8'), content)
+      assert.deepEqual(await readdir(join(run.dir, 'recaps')).catch(() => []), [])
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search scans the internal archive directory even without archiveDirs', async () => {
+    const run = await searchHarness('search-internal-archive-workspace', {
+      'archive/memory-2020-01.md': [
+        '# 记忆归档 · MEMORY · 2020-01',
+        '',
+        '- 2020-01-05 10:00:00 [事实] 内部归档条目：ARCHIVEINTERNALKEY',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'ARCHIVEINTERNALKEY' })
+      assert.equal(result.matches.length, 1, 'internal archive must be scanned even with archiveDirs empty')
+      assert.equal(result.matches[0].file, '.dsh-memory/archive/memory-2020-01.md')
+      assert.equal(result.files[0].file, '.dsh-memory/archive/memory-2020-01.md')
+      assert.equal(result.totalMatches, 1)
+      assert.equal(result.truncated, false)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search puts refinement files before sessions even when a session scores higher', async () => {
+    const run = await searchHarness(
+      'search-layers-workspace',
+      {
+        'MEMORY.md': ['# 长期记忆', '', '- 2026-01-01 [事实] LAYERKEY 但只命中一个词', ''].join('\n'),
+        'PROGRESS.md': ['# 任务进度', '', '- 2026-01-01 [进度] LAYERKEY 另一个单词命中', ''].join('\n'),
+        'archive/memory-2020-01.md': [
+          '# 记忆归档 · MEMORY · 2020-01',
+          '',
+          '- 2020-01-01 10:00:00 [事实] LAYERKEY SESSKEY 归档双词命中一',
+          '- 2020-01-02 10:00:00 [事实] LAYERKEY SESSKEY 归档双词命中二',
+          '',
+        ].join('\n'),
+        'recaps/2026-01-01_r.md': ['# 会话摘要 · 2026-01-01', '', '- LAYERKEY 摘要单词命中', ''].join('\n'),
+        'sessions/2026-01-01_high.md': [
+          '# 会话记录 · 2026-01-01',
+          '',
+          '- 会话：session-high-0001',
+          '',
+          '## 第 1 轮 · 2026-01-01 10:00:00',
+          '- 用户：LAYERKEY SESSKEY BONUSKEY 会话三词命中一',
+          '',
+          '## 第 2 轮 · 2026-01-01 10:05:00',
+          '- 用户：LAYERKEY SESSKEY BONUSKEY 会话三词命中二',
+          '',
+        ].join('\n'),
+        'sessions/2026-01-02_low.md': [
+          '# 会话记录 · 2026-01-02',
+          '',
+          '- 会话：session-low-0002',
+          '',
+          '## 第 1 轮 · 2026-01-02 10:00:00',
+          '- 用户：SESSKEY 会话单词命中',
+          '',
+        ].join('\n'),
+      },
+      { relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const expectedFiles = [
+        '.dsh-memory/archive/memory-2020-01.md',
+        '.dsh-memory/MEMORY.md',
+        '.dsh-memory/PROGRESS.md',
+        '.dsh-memory/recaps/2026-01-01_r.md',
+        '.dsh-memory/sessions/2026-01-01_high.md',
+        '.dsh-memory/sessions/2026-01-02_low.md',
+      ]
+      const result = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY' })
+      assert.equal(result.totalMatches, 8)
+      assert.equal(result.matches.length, 8)
+      assert.equal(result.truncated, false)
+      assert.deepEqual(
+        result.files.map((item) => item.file),
+        expectedFiles,
+        'refinement layer (sorted by score) must come before sessions (sorted by score)',
+      )
+      assert.deepEqual(result.files.map((item) => item.hits), [2, 1, 1, 1, 2, 1])
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+
+      // round-robin：limit=6 时每个文件各取一条，高分会话文件不能抢跑；limit=8 时双命中文件补上第二条
+      const cut = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY', limit: 6 })
+      assert.equal(cut.matches.length, 6)
+      assert.equal(cut.truncated, true)
+      assert.deepEqual(cut.matches.map((match) => match.file), expectedFiles)
+      assert.equal(cut.matches.filter((match) => match.file.endsWith('high.md')).length, 1)
+
+      const full = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY', limit: 8 })
+      assert.equal(full.matches.length, 8)
+      assert.equal(full.truncated, false)
+      assert.equal(full.matches.filter((match) => match.file.endsWith('high.md')).length, 2)
+      assert.equal(full.matches.filter((match) => match.file.endsWith('memory-2020-01.md')).length, 2)
+    } finally {
+      run.dispose()
+    }
   })
 
   console.log(failures === 0 ? '\nALL SELFTESTS PASSED' : `\n${failures} SELFTEST(S) FAILED`)

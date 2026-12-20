@@ -44,6 +44,9 @@
 | `archiveDirs` | string[] | `[]` | 工作区内相对目录，最多 5 个 | 人工归档目录（如 `["docs/session-log"]`）：注入“最近归档”（文件名 + 标题）并纳入 `memory_search`；绝对路径与含 `..` 的写法会被忽略 |
 | `archiveRecent` | number | `3` | 1–10 | “最近归档”注入的文件数 |
 | `todoMaxAgeDays` | number | `7` | 0–365 | `TODOS.md` 快照超过这么多天就不再原文注入，只留一行「已过期」提示；`0` = 任何带更新时间的快照都算过期。全部 `[x]` 时无论多新都只留一行「已全部完成」。 |
+| `compactThresholdChars` | number | `12000` | 0–1000000 | `memory_compact` 的字符触发阈值：`MEMORY.md` / `PROGRESS.md` **各自判断**，按文件全文 `string.length`，**严格大于**该值才触发条目归档；`0` = 不按字符触发。与 `maxInjectChars` 无关 |
+| `compactThresholdEntries` | number | `40` | 0–10000 | `memory_compact` 的条目数触发阈值（`- ` 开头的条目数，两文件各自判断），**严格大于**才触发条目归档；`0` = 不按条数触发 |
+| `sessionMaxAgeDays` | number | `30` | 0–3650 | `memory_compact` 清理 `sessions/` 超龄日志的天数：`now - mtime > 天数 × 86400000` 才算超龄；`0` = 不清理 sessions（不读写 `recaps/`） |
 | `userTextLimit` | number | `500` | 80–4000 | 单条用户文本记录上限（字符） |
 | `assistantTextLimit` | number | `700` | 80–8000 | 单条助手文本记录上限（字符） |
 | `sessionTextLimit` | number | `900` | 120–8000 | 注入时每个历史会话块的上限（字符） |
@@ -59,10 +62,26 @@
 
 ## `memory_search` 检索口径
 
+- **扫描范围**：工作区根 `MEMORY.md`（`includeWorkspaceMemoryDoc` 开启且存在时）、`.dsh-memory/MEMORY.md` / `PROGRESS.md` / `TODOS.md`、**内部 `archive/*.md`（无条件扫描，不需要配置 `archiveDirs`）**、`recaps/*.md`、外部 `archiveDirs` 文件、`sessions/*.md`。展示路径用 `displayPath`（工作区内相对路径，如 `.dsh-memory/archive/memory-2026-10.md`）。
+- **两层文件顺序**：先精修层（根 `MEMORY.md` → `.dsh-memory/MEMORY.md` → `PROGRESS.md` → `TODOS.md` → `.dsh-memory/archive/*.md` → `recaps/*.md` → 外部 `archiveDirs`），再会话层（`sessions/*.md`）。层间顺序固定：**即使某个会话文件的 fileKey 更高，精修层仍整体排在前面**；层内仍按「该文件最高行分」降序（差 `< 1e-6` 视为同分并保持发现顺序）；两层拼接后再做每轮每文件一条的 round-robin。这样 50 个会话文件不会把 `MEMORY.md` / `PROGRESS.md` / 归档 / recaps 摊薄。
 - **拆词**：查询用 `queryTerms()` 拆成「中文相邻二字组 + 英文词」（已小写、去停用词）；拆不出词（纯停用词）时退回 `collapse(query).toLowerCase()` 作为唯一 term。
 - **命中与打分**：行（小写后）包含任意一个 term 即命中；逐行分 = `命中不同词数 × 2 + (全中 ? 1 : 0) + 位置加权(0–0.5)`，再乘文件 mtime 的 `decayFactor(mtime, now, relevanceHalfLifeDays)`（`0` = 不衰减，见字段表 `relevanceHalfLifeDays`）。
-- **排序**：同一文件内按分数降序、同分按原始行号升序；多文件按「该文件最高行分」降序（不含位置加权，差 `< 1e-6` 视为同分并保持原文件发现顺序），再按每轮每个文件取一条的 round-robin 分配，直到 `limit`。
+- **排序**：同一文件内按分数降序、同分按原始行号升序；多文件在**各自层内**按「该文件最高行分」降序（不含位置加权，差 `< 1e-6` 视为同分并保持原文件发现顺序），两层拼接后再按每轮每个文件取一条的 round-robin 分配，直到 `limit`。
 - **返回**：`matches`（`file` / `line` / `text`，片段围绕最早出现的命中词）、`truncated`、`totalMatches`、`files`（`file` / `hits`，hits 之和 = `totalMatches`）、`dir`；`limit` 默认 20、上限 50，只影响返回条数，不影响 `totalMatches` 与 `truncated`。
+
+## `memory_compact` 归档与清理口径
+
+- **条目触发**（`MEMORY.md` 与 `PROGRESS.md` 各自判断）：`(compactThresholdChars > 0 && fileChars > compactThresholdChars) || (compactThresholdEntries > 0 && entryCount > compactThresholdEntries)`；全部**严格大于**才触发，`fileChars` 是文件全文 `string.length`，`entryCount` 是以 `- ` 开头的条目数；两个阈值都为 `0` 时不归档条目。阈值未触发或没有可归档条目时不改写文件。
+- **保留判据**（满足任一即留在活动文件）：① 月份 == 当前月（`now` 本地年月）；② 月份晚于当前月（未来时间）；③ 解析不到时间戳（条目首行需匹配 `- YYYY-MM-DD HH:mm:ss `，也容忍 `- YYYY-MM-DD `）；④ 条目内容含 `当前状态`（标题或正文）；⑤ kind 标签为 `[偏好]`；⑥ 标题以 `★` 开头（标题按 `] ` 之后到第一个 `：` 之间取，与 `NOTE_TITLE` 同语义）。其余早于当前月的条目原样移入归档。
+- **归档文件**：`.dsh-memory/archive/memory-YYYY-MM.md` / `progress-YYYY-MM.md`。新建时带头 `# 记忆归档 · MEMORY · YYYY-MM`（PROGRESS 同理）+ 空行；已有归档只追加、不重写头。被归档条目原样保留标题行与手工续行；活动文件保留原骨架 / 表头 / 非条目行与所有保留条目（被归档条目连同续行整体移除），结尾保持单个换行。
+- **返回**：`{ ok, archivedEntries, archivedFiles, sessionsArchived, sessionsKept }`。`archivedEntries` = 本次归档条目总数；`archivedFiles` = 本次触碰的归档文件展示路径（去重，顺序固定为 memory 月份升序 → progress 月份升序）；`sessionsArchived` = 本次删除的超龄会话日志数；`sessionsKept` = 超龄但因无法生成 recap（如无 `- 用户：` 行）或写盘/删除失败而保留原文件的日志数（新鲜会话不计入）。
+- **sessions 清理**（仅 `sessionMaxAgeDays > 0`）：`listSessionFiles(sessions/)` 中 `now - mtime > sessionMaxAgeDays × 86400000` 的日志超龄。目标 recap 为 `recaps/<与会话日志同名>.md`：
+  - 已存在且非空 → **不覆盖**，直接删除原会话日志；
+  - 不存在（或为空）→ 从日志生成确定性 recap 后删除原日志：`# 会话摘要 · <日期>`、`- 会话：<id>`、`- 轮数：N；状态：已归档（memory_compact）`、`- 首问：…`、`- 末问：…`、`- 最后结论：…`（有则写）、`- 来源：sessions/<name>`；
+  - 无任何 `- 用户：` 行 / 无有效轮次 → 跳过（保留原文件、计 `sessionsKept`），不写空 recap；
+  - 写 recap 或删原日志失败 → 保留原文件并计 `sessionsKept`，不中断整次压缩；
+  - 绝不删除或覆盖任何已有 recap；`recaps/` 不存在时按需创建。
+- **并发**：活动文件、归档文件与 recap 写盘沿用 `withPathLock(path, ...)` 串行 + `writeFileAtomic` 原子替换；归档目录 / `recaps/` 写入前 `mkdir(..., { recursive: true })`。
 
 ## `memory_status` 健康面板口径
 
@@ -131,6 +150,7 @@
 | --- | --- | --- |
 | `MEMORY.md` | 长期事实 / 决定 / 偏好 | `memory_note`（`kind` = note/fact/decision/preference）或人手改 |
 | `PROGRESS.md` | 任务进度 / 错误 / 待办 | `memory_note`（`kind` = progress/error/todo）或人手改 |
+| `archive/{memory,progress}-YYYY-MM.md` | `memory_compact` 的月度归档（旧条目原样保留，含标题行与手工续行；仍被 `memory_search` 扫描） | 插件 `memory_compact` 自动追加（不重写已有内容与归档头） |
 | `index.md` | 会话索引（日期 + **会话短 id（slug）** + **完整会话 id** + 首条用户输入摘要；完整 id 才是主键，slug 是历史遗留的第二标识。新写入的行必带完整会话 id；极老的行在对应日志已不存在时可能只有 slug，那种行不会被自动修复，只能手工删掉那一行；这类孤儿 slug 行对应的会话若后来结束并写了 recap（索引行按完整 id 升级），索引里会看到两行（一行无 id、一行带 id），插件不会自动收拾，手工删掉无 id 那行即可）。**整份由插件重建**：以完整会话 id 为键、按会话开始时间升序重写，手工加进去的行会被丢弃 | 插件自动维护（**会话首轮落盘** + **会话结束**时按需重建；装载路径只在同一进程内对该工作区的**第一个**会话重建一次；没有条数上限，也不再只回填 200 个旧会话） |
 | `TODOS.md` | 最近一次 `todo_write` 的待办快照 | 插件自动（仅 root 会话写入；每次 todo 更新覆盖） |
 | `recaps/<日期>_<会话>.md` | 会话结束时的确定性摘要（轮数 / 首末问 / 最后结论 / 状态 / 错误） | 插件自动（`agent/disposed` 时写入，下一次会话注入“上次会话摘要”） |

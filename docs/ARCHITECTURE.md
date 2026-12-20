@@ -20,6 +20,9 @@ export function apply(ctx, rawConfig) { ... }
                                         ▼
                          <工作区>/.dsh-memory/sessions/<日期>_<会话>.md
 
+  memory_compact ──► .dsh-memory/archive/{memory,progress}-YYYY-MM.md
+                     超龄 sessions/*.md ──► recaps/（写成功后才删原日志）
+
   agent/created ──► systemPrompt.context（按会话作用域的动态上下文）
                           ▲
                           │ buildDigest()：每次请求现读磁盘
@@ -93,7 +96,9 @@ export function apply(ctx, rawConfig) { ... }
 - **逐行命中与打分**（`analyzeSearchLine()` / `scoreSearchLine()`）：一行（小写后）包含任意一个 term 即命中；`base = 命中不同词数 × 2 + (全中 ? 1 : 0)`，再加 `posBonus = 0.5 × max(0, 1 - 首个命中索引 / max(1, 行长度))`。三层优先级：命中词数 > 全中 > 位置靠前（位置加权上限 0.5 远小于一档命中差 2，所以「只中一词但位置靠前」翻不过「两词都中」）。行分再乘文件 mtime 的 `decayFactor(mtime, now, relevanceHalfLifeDays)`（`halfLifeDays <= 0` 时不衰减）。
 - **同一文件内排序**：行分降序，同分按原始行号升序；`line` 始终是 1-based 原行号，片段由 `snippetAround()` 以**最早出现的命中 term** 定位（不是整条 query），所以多词、非连续命中也能在片段里看见关键词。
 - **跨文件排序与轮转**：文件键 = 该文件命中行 `searchFileKey()` 的最大值（`base × decay`，**不含位置加权**——单 term 查询不该因为偶然的命中位置改变文件顺序）；按文件键降序稳定排序，差 `< 1e-6`（`SEARCH_FILE_TIE_EPSILON`）视为同分并保持原文件发现顺序（吸收同一批写入的毫秒级 mtime 抖动）。阶段二仍是 round-robin：每轮每个文件取一条，贪心文件不会吃满 `limit`，靠后的文件不会饿死。
-- **返回契约**：`matches`（`{ file, line, text }`）/ `truncated` / `totalMatches` / `files`（按同一文件顺序的 `{ file, hits }`，hits 之和 = `totalMatches`）/ `dir`。`limit`（默认 20、上限 50）只限制返回条数，不影响 `totalMatches` 与 `truncated`。扫描范围不变：工作区根 `MEMORY.md`（`includeWorkspaceMemoryDoc` 开启时）、`.dsh-memory/` 的 `MEMORY.md` / `PROGRESS.md` / `TODOS.md` / `recaps/*.md` / `sessions/*.md`、`archiveDirs`。
+- **返回契约**：`matches`（`{ file, line, text }`）/ `truncated` / `totalMatches` / `files`（按同一文件顺序的 `{ file, hits }`，hits 之和 = `totalMatches`）/ `dir`。`limit`（默认 20、上限 50）只限制返回条数，不影响 `totalMatches` 与 `truncated`。
+- **扫描范围**：工作区根 `MEMORY.md`（`includeWorkspaceMemoryDoc` 开启时）、`.dsh-memory/MEMORY.md` / `PROGRESS.md` / `TODOS.md`、**`.dsh-memory/archive/*.md`（无条件扫描，与 `archiveDirs` 无关）**、`recaps/*.md`、外部 `archiveDirs` 文件、`sessions/*.md`。展示路径统一走 `displayPath()`（如 `.dsh-memory/archive/memory-2026-10.md`）。
+- **两层文件顺序**：第 1 层「精修层」按发现顺序收根 `MEMORY.md` → `.dsh-memory/MEMORY.md` → `PROGRESS.md` → `TODOS.md` → `.dsh-memory/archive/*.md` → `recaps/*.md` → 外部 `archiveDirs` 文件；第 2 层「会话层」是 `sessions/*.md`。每层内部各自按文件最高行分（`searchFileKey()`，不含位置加权）降序稳定排序，差 `< SEARCH_FILE_TIE_EPSILON` 视为同分并保持发现顺序；两层列表**先拼接再 round-robin**，所以精修层整体先于会话层（即使会话文件的 fileKey 更高），且会话层不会被精修层或贪心文件饿死。
 
 不调用模型、不发网络请求（与 §5 的注入打分共用 `queryTerms()` / `decayFactor()`，但排序口径各自独立）。
 
@@ -103,6 +108,20 @@ export function apply(ctx, rawConfig) { ... }
 - **最近更新天数**（`lastUpdateDays: { memory, progress, rootMemory }`）：整数天 = `max(0, floor((now - t) / 86400000))`，`now = Date.now()` 每次调用只取一次；**文件缺失/不可读为 `-1`**（`output.schema` 只用基础类型，不用 `null`）。`MEMORY.md` / `PROGRESS.md` 从文件末尾向前找最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间（本地时间解析，与 `todoSnapshotForDigest()` 同口径），解析不到退回该文件 `mtime`；`rootMemory` 用工作区根 `MEMORY.md` 的 `mtime`。
 - **告警**（`warnings: string[]`，顺序固定）：① 根 `MEMORY.md` 超过 `planBudget(config.maxInjectChars, config.historyReserveRatio)` 里 `rootMemory` 段的**缩放后配额**（与其它段同一 scale，与 `buildDigest()` 的段配额同源——实际注入还会扣 `<dsh_memory>` 边框开销、裁剪边界略早于该配额；`config.includeWorkspaceMemoryDoc === false` 时根文件不进注入、不产生该告警，字段照常返回）；② `MEMORY.md` / `PROGRESS.md` 超过同一 `planBudget()` 缩放后的对应段配额（不硬编码 8000 / 0.3，文案含文件名与配额数字）；③ `TODOS.md` 快照年龄 > `config.todoMaxAgeDays`（优先解析 `- 更新：YYYY-MM-DD HH:mm:ss`，解析不到退回 `mtime`；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）；④ `notes.duplicateTitleCount > 0` 时并入同名键重复文案（`duplicateTitleNotice()` 让 render 原行与 `warnings` 共用同一句）。所有阈值都是**严格大于**才告警。
 - **render**：既有行与原文案全部保留；字节行补字符数与根文件字符数、另起一行 `最近更新：… N 天前`（`-1` 显示「缺失」）；仅当 `warnings.length > 0` 时在末尾追加一行 `⚠ 健康提示：${warnings.join('；')}`，无告警不显示该行。
+
+### 5.3 `memory_compact`：月度归档与 sessions 瘦身
+
+- **显式工具，无隐式钩子**：只有模型/用户调用 `memory_compact` 才动文件，不在会话结束等时机自动删东西。参数为空对象（`properties: {}`，`additionalProperties: false`）；`output.schema` 固定为 `ok` / `archivedEntries` / `archivedFiles`（`string[]`）/ `sessionsArchived` / `sessionsKept`；`render` 给人类可读摘要，无操作时也输出「无需压缩…」。
+- **触发判据**（`MEMORY.md` 与 `PROGRESS.md` 各自独立）：`(compactThresholdChars > 0 && text.length > compactThresholdChars) || (compactThresholdEntries > 0 && splitMemoryEntries(text).length > compactThresholdEntries)`；全部严格 `>`，与 `maxInjectChars` 无关。两个阈值都为 `0` 或没有可归档条目时不动活动文件。
+- **纯函数归档计划**：`extractEntryMonth(text)` 从条目首行取 `- YYYY-MM-DD HH:mm:ss `（也容忍 `- YYYY-MM-DD `）的 `YYYY-MM` 桶，解析不到返回 `''`；`archivePlanFor(text, { now })` 返回 `{ text, archived: [{ month, block }] }`。条目块 = `- ` 行 + 后续非空且不以 `- ` 开头的续行（与 `splitMemoryEntries()` / `upsertNoteEntry()` 同一块边界）。活动文本保留原骨架/表头/非条目行与所有保留条目，被归档条目连同续行整块移除，结尾规范为单个换行。
+- **保留判据**：月份等于当前月（`now` 本地年月）、月份晚于当前月、解析不到时间戳、条目块含 `当前状态`、kind 标签为 `[偏好]`、标题（`] ` 之后到第一个 `：` 之间，与 `NOTE_TITLE` 同语义，不依赖 token 数）以 `★` 开头——满足任一即留在活动文件；其余早于当前月的条目归档。
+- **归档写盘**：按月份桶写入 `.dsh-memory/archive/{memory,progress}-YYYY-MM.md`。新建时带 `# 记忆归档 · MEMORY · YYYY-MM`（PROGRESS 同理）+ 空行；已有归档只追加（`appendArchiveText()`，不重写头、保留既有内容、条目前后换行整洁、结尾单换行）。活动文件与归档文件都在 `withPathLock(activePath)` 内完成读-改-写，归档先写、活动文件后写（归档失败时活动条目不会先消失）；落盘走 `writeFileAtomic()`，归档目录 `mkdir(..., { recursive: true })`。`archivedFiles` 按 memory 月份升序 → progress 月份升序去重返回展示路径（`displayPath()`）。
+- **sessions 清理**（仅 `sessionMaxAgeDays > 0`）：遍历 `listSessionFiles(sessions/)`，`now - mtime > sessionMaxAgeDays × 86400000` 的日志超龄；目标 recap 为 `recaps/<与会话日志同名>.md`。
+  - 已有非空 recap → 不覆盖，直接 `rm(path, { force: true })` 删除原日志（计 `sessionsArchived`）；
+  - 否则用 `buildCompactRecap()` 从日志生成确定性 recap（`# 会话摘要 · <日期>`、`- 会话：<id>`、`- 轮数：N；状态：已归档（memory_compact）`、`- 首问` / `- 末问`、有助手行时 `- 最后结论`、`- 来源：sessions/<name>`），`mkdir(recaps, { recursive: true })` 后在 `withPathLock(recapPath)` 内先复查非空（锁内再次拒绝覆盖）再 `writeFileAtomic()`，写成功后才删原日志（计 `sessionsArchived`）；
+  - 无任何 `- 用户：` 行 / 无有效轮次（`buildCompactRecap()` 返回 `null`）→ 不写空 recap、保留原文件并计 `sessionsKept`；
+  - 单文件写 recap / 删日志失败 → 保留原文件并计 `sessionsKept`，`warn` 一条后继续处理其它文件，不中断整次压缩；工具级致命错误（如无 live state）仍按既有风格 throw；
+  - 新鲜会话不进入超龄分支、不计入两个计数；`sessionMaxAgeDays: 0` 时完全不读写 sessions/recaps。
 
 ### 6. 工具注册必须给原生 JSON Schema
 
@@ -163,6 +182,7 @@ ctx.tools.register({
 | `updateRecap()` / `finalizeRecap()` | 会话结束写 `recaps/<日期>_<会话>.md`，并把索引行升级成“首问 → 末问（N 轮，状态）” |
 | `writeTodoSnapshot()` | 收到 `todo/write` 时覆盖写 `TODOS.md`（仅 root 会话） |
 | `listArchiveFiles()` | 读取 `archiveDirs` 里按 mtime 最新的 Markdown（注入“最近归档”+ 供 `memory_search`） |
+| `extractEntryMonth()` / `archivePlanFor()` / `appendArchiveText()` / `buildCompactRecap()` / `compactMemoryState()` | `memory_compact` 的纯函数与执行逻辑：条目月份桶解析、活动文件保留/归档计划、月度归档文件新建/追加文案、超龄会话日志 → 确定性 recap、阈值触发 → 归档 → sessions 清理的完整流程（归档/recap 目录按需 `mkdir`，写盘串行锁 + 原子写） |
 | `planBudget()` | 把注入预算切成「每段配额 + 历史保底」的纯函数（`DIGEST_SECTIONS` / `MIN_SECTION_CHARS` 是同组常量），自检直接锁数字 |
 | `pickEntries()` / `clipIndexForDigest()` | 条目级挑选（锚点 + 命中条目 + 份额裁剪 + `另有 N 条` 标记）与索引尾部保留；两者都只保证「不超过给定额度」，不再由 `clipDoc` 二次硬裁 |
 | `upsertNoteEntry()` | 记忆条目的**写入语义**纯函数：`title` 是键，同名覆盖（整块替换旧条目 + 移到末尾），无标题则退回「同正文不重复写」；返回 `created` / `updated` / `duplicate` |
@@ -171,7 +191,7 @@ ctx.tools.register({
 | `buildDigest()` | 磁盘 → `<dsh_memory>` 文本（配额表 → 逐段渲染 → 未用额度回流 → 硬上限收敛） |
 | `historyCandidates()` / `selectHistoryBlocks()` / `recentHistorySections()` | 相关度候选打分、选块装箱与 `recent` 模式的固定挑选策略 |
 | `analyzeSearchLine()` / `scoreSearchLine()` / `searchFileKey()` | `memory_search` 的逐行命中与打分（命中词数 ×2 + 全中 +1 + 首个命中位置 0–0.5，同文件内排序用）与跨文件排序键（只取基础分 × mtime 衰减、不含位置加权）；`SEARCH_FILE_TIE_EPSILON = 1e-6` 是跨文件同分容差 |
-| `memory_note` / `memory_search` / `memory_status` | 三个模型工具 |
+| `memory_note` / `memory_search` / `memory_status` / `memory_compact` | 四个模型工具 |
 
 ## 测试
 

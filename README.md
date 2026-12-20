@@ -73,6 +73,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 ├─ PROGRESS.md            # 任务进度 / 错误 / 待办（同样由 memory_note 写入）
 ├─ index.md               # 会话索引：日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入（插件整份重建）
 ├─ TODOS.md               # 最近一次 todo 快照（自动维护）
+├─ archive/               # memory_compact 的月度归档（memory-YYYY-MM.md / progress-YYYY-MM.md）
 ├─ recaps/                # 每次会话结束的确定性摘要（自动维护）
 ├─ README.md              # 目录说明（插件生成；首次自动创建，schema 升级时整份重写）
 ├─ .gitignore             # 内容为 *，因此数据永远不会进 git
@@ -158,12 +159,15 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
     archiveDirs: []           # 人工归档目录（如 ["docs/session-log"]）：注入最近归档 + 纳入检索
     archiveRecent: 3          # “最近归档”注入几个文件
     todoMaxAgeDays: 7          # 待办快照过期天数
+    compactThresholdChars: 12000 # MEMORY/PROGRESS 超过这么多字符才归档旧条目；0 = 不按字符触发
+    compactThresholdEntries: 40  # MEMORY/PROGRESS 超过这么多条才归档旧条目；0 = 不按条数触发
+    sessionMaxAgeDays: 30        # sessions/*.md 超过这么多天转 recap 后删除；0 = 不清理
     scaffoldDocs: true        # 新工作区自动创建 MEMORY.md / PROGRESS.md 骨架
     captureSubagents: false   # 是否也记录子代理会话
     injectSubagents: false    # 是否也向子代理会话注入记忆
 ```
 
-全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`relevanceMinScore`、`relevanceTemplatePenalty`、`relevanceAnchorTurns`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
+全部字段（`dirName`、`capture`、`inject`、`injectMode`、`injectRefresh`、`maxInjectChars`、`historyReserveRatio`、`scaffoldDocs`、`includeWorkspaceMemoryDoc`、`recentSessions`、`recentTurns`、`relevanceScanSessions`、`relevanceKeepRecent`、`relevanceHalfLifeDays`、`relevanceMinScore`、`relevanceTemplatePenalty`、`relevanceAnchorTurns`、`archiveDirs`、`archiveRecent`、`todoMaxAgeDays`、`compactThresholdChars`、`compactThresholdEntries`、`sessionMaxAgeDays`、`userTextLimit`、`assistantTextLimit`、`sessionTextLimit`、`captureSubagents`、`injectSubagents`、`fallbackDir`）见 [docs/CONFIG.md](docs/CONFIG.md)。
 
 ### 注入方式：recent 与 relevance
 
@@ -183,8 +187,9 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | 工具 | 作用 |
 | --- | --- |
 | `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需，写**结论**）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`（**条目的键**，同名再写会覆盖上一条）、`reason`（可选，写**依据**，渲染成 `（依据：…）`）。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true`；返回值里有 `action`（`created` / `updated` / `duplicate`） |
-| `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里检索。查询按「中文相邻二字组 + 英文词」拆词（全是停用词时退回折叠后的整条 query），一行命中任意一个词即返回（大小写不敏感，不再要求整串字面量连续出现）；逐行按「命中不同词数 > 全中 > 首个命中越靠前」打分，再乘基于文件 mtime 的时间衰减（`relevanceHalfLifeDays`）。同一文件内按分数降序、同分按原始行号升序；多文件按「该文件最高行分」降序轮转分配结果（贪心文件不会吃满 `limit`）。返回命中位置与**围绕最早命中词的上下文片段**，并报告总命中数；`limit` 默认 20、上限 50 |
+| `memory_search` | 在 MEMORY / PROGRESS / 内部 `archive/` / recaps / sessions / 归档目录里检索。查询按「中文相邻二字组 + 英文词」拆词（全是停用词时退回折叠后的整条 query），一行命中任意一个词即返回（大小写不敏感，不再要求整串字面量连续出现）；逐行按「命中不同词数 > 全中 > 首个命中越靠前」打分，再乘基于文件 mtime 的时间衰减（`relevanceHalfLifeDays`）。同一文件内按分数降序、同分按原始行号升序；**文件顺序两层**：精修层（根 `MEMORY.md`、`.dsh-memory/MEMORY.md`、`PROGRESS.md`、`TODOS.md`、`.dsh-memory/archive/*.md`、`recaps/*.md`、外部 `archiveDirs`）整体先于会话层（`sessions/*.md`），层内仍按「该文件最高行分」降序（差 `< 1e-6` 同分保持发现顺序），再按每轮每文件一条 round-robin 分配结果（贪心文件不会吃满 `limit`）。内部 `archive/` 无条件扫描，不需要配置 `archiveDirs`。返回命中位置与**围绕最早命中词的上下文片段**，并报告总命中数；`limit` 默认 20、上限 50 |
 | `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理”；`notes` 字段给出**条目卫生**：条目总数、带标题 / 无标题条数、以及“同名键重复”的标题（重复的键下次写入只会覆盖其中一条，需要手工合并）。**健康面板**：`memoryChars` / `progressChars` / `rootMemoryChars` 报全文**字符数**（`string.length`，与既有 `memoryBytes` / `progressBytes` 并列——注入预算按字符算，中文下字节数会大 3 倍）；`lastUpdateDays` 报 `MEMORY.md` / `PROGRESS.md` / 工作区根 `MEMORY.md` 距今**整数天**（`memory` / `progress` 取文件末尾最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间，找不到或解析不到时退回该文件 mtime；`rootMemory` 只看工作区根 `MEMORY.md` 的 mtime；文件缺失/不可读为 `-1`，不用 `null`）；`warnings` 按固定顺序列健康提示：根 `MEMORY.md` / `MEMORY.md` / `PROGRESS.md` 超过 `planBudget(maxInjectChars, historyReserveRatio)` 缩放后的对应段配额（根 `MEMORY.md` 走 `rootMemory` 段、与其它段同一缩放比例，实际注入还会扣 `<dsh_memory>` 边框开销；`includeWorkspaceMemoryDoc: false` 时根文件不进注入、不产生根告警；文案含文件名与配额数字）→ `TODOS.md` 快照年龄 > `todoMaxAgeDays`（优先 `- 更新：`，解析不到退回 mtime，文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）→ 同名键重复（沿用既有重复键文案）。等额不计（严格大于）。`render` 在字节行补字符数、另起一行「最近更新：… N 天前」（缺失显示「缺失」），并**仅在** `warnings` 非空时于末尾追加一行 `⚠ 健康提示：…`（多条以 `；` 连接） |
+| `memory_compact` | 显式归档瘦身。对 `MEMORY.md` / `PROGRESS.md` 各自判断：`(compactThresholdChars > 0 && 文件字符数 > 阈值) || (compactThresholdEntries > 0 && 条目数 > 阈值)`（全部严格 `>`）时，把早于当前月的旧条目按月份移入 `.dsh-memory/archive/memory-YYYY-MM.md` / `progress-YYYY-MM.md`（保留标题行与原样续行；新建归档带 `# 记忆归档 · MEMORY / PROGRESS · YYYY-MM` 头，已有归档只追加不重写头）；当前月、未来月份、无时间戳、内容含 `当前状态`、kind 为 `[偏好]`、标题以 `★` 开头的条目留在活动文件。`sessions/*.md` 中 `now - mtime > sessionMaxAgeDays × 86400000` 的日志：已有非空 `recaps/<同名>.md` 则不覆盖、直接删原日志；否则生成确定性 recap（`# 会话摘要 · <日期>`、`- 会话：…`、`- 轮数：N；状态：已归档（memory_compact）`、`- 首问 / 末问`、有则写 `- 最后结论`、`- 来源：sessions/<name>`）后再删原日志；无 `- 用户：` 行的超龄日志保留并计入 `sessionsKept`，绝不覆盖或删除任何已有 recap。返回 `{ ok, archivedEntries, archivedFiles, sessionsArchived, sessionsKept }`；`archivedFiles` 顺序固定为 memory 月份升序 → progress 月份升序；`sessionMaxAgeDays: 0` 不清理 sessions |
 
 ### 记忆条目的格式与“标题即键”
 
