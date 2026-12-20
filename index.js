@@ -828,6 +828,82 @@ function formatOnDemandTodoLine(text, { now = Date.now(), maxAgeDays = 7 } = {})
   return `待办：${detail}${stampText === '' ? '' : `（${stampText}）`}。`
 }
 
+/** 常驻小抄：提示行 + 待办一行 + 钉住条目；为无命中提示预留空间，整块无命中时 ≤300。 */
+function buildOnDemandReserve({
+  memoryEntries = [],
+  progressEntries = [],
+  pinnedTitles = [],
+  todoLine = '',
+  totalMemories = 0,
+  noMatchHint = false,
+} = {}) {
+  const pinned = []
+  for (const entry of [...memoryEntries, ...progressEntries]) {
+    if (!entryIsPinned(entry, pinnedTitles)) continue
+    const line = `- ${collapse(String(entry).replace(/^- /u, ''))}`
+    if (line !== '- ' && !pinned.includes(line)) pinned.push(line)
+  }
+  const hint = `记忆提示：本工作区有 ${Math.max(0, Number(totalMemories) || 0)} 条记忆；需要时调 memory_search。`
+  const baseLines = [hint]
+  if (todoLine !== '') baseLines.push(todoLine)
+  const frameCost = ondemandFrameHtml('').length
+  const noMatchCost = ONDEMAND_NO_MATCH_HINT.length + 1
+  const bodyLimit = Math.max(0, ONDEMAND_NO_MATCH_CAP - frameCost - noMatchCost)
+  const lines = [...baseLines]
+  let used = lines.join('\n').length
+  let omitted = 0
+  for (let i = 0; i < pinned.length; i += 1) {
+    const remainingAfter = pinned.length - i - 1
+    const reserve = remainingAfter > 0 ? 1 + `…另有 ${remainingAfter} 条钉住记忆未展示`.length : 0
+    const room = bodyLimit - used - 1 - reserve
+    if (room <= 0) {
+      omitted = pinned.length - i
+      break
+    }
+    const line = pinned[i].length <= room ? pinned[i] : room >= 20 ? clip(pinned[i], room - 1) : ''
+    if (line === '') {
+      omitted = pinned.length - i
+      break
+    }
+    lines.push(line)
+    used += 1 + line.length
+  }
+  if (omitted > 0) {
+    let marker = `…另有 ${omitted} 条钉住记忆未展示`
+    while (lines.length > baseLines.length && used + 1 + marker.length > bodyLimit) {
+      const removed = lines.pop()
+      used -= removed.length + 1
+      omitted += 1
+      marker = `…另有 ${omitted} 条钉住记忆未展示`
+    }
+    if (used + 1 + marker.length <= bodyLimit) {
+      lines.push(marker)
+      used += 1 + marker.length
+    }
+  }
+  if (noMatchHint) {
+    lines.push(ONDEMAND_NO_MATCH_HINT)
+    used += 1 + ONDEMAND_NO_MATCH_HINT.length
+  }
+  return { text: lines.join('\n'), omitted, used }
+}
+
+/** 无命中时的装配：常驻小抄 + 可选兜底摘要；整块受 300 / 1000 上限约束。 */
+function buildOnDemandNoMatch({ reserveText = '', recapName = '', recapBody = '' } = {}) {
+  const reserve = String(reserveText ?? '')
+  if (reserve === '') return { body: '', fallback: '', fallbackChars: 0 }
+  const body = String(recapBody ?? '')
+  if (body === '') return { body: reserve, fallback: '', fallbackChars: 0 }
+  const heading = `## 上次会话摘要（${escapeMemoryTags(recapName)}）`
+  const room =
+    ONDEMAND_FALLBACK_CAP - ondemandFrameHtml('').length - reserve.length - 2 - heading.length - 1
+  if (room < MIN_SECTION_CHARS) return { body: reserve, fallback: '', fallbackChars: 0 }
+  const clipped = clipDoc(body, room)
+  if (clipped === '') return { body: reserve, fallback: '', fallbackChars: 0 }
+  const block = `${heading}\n${clipped}`
+  return { body: `${reserve}\n\n${block}`, fallback: 'recap', fallbackChars: block.length }
+}
+
 /**
  * 索引注入：保留表头 + 从**尾部**（最新会话）往前装，装不下的旧行折叠成一行提示。
  * 索引是按时间正序追加的，用 clipDoc 会先保最旧的行，与"发现最近历史"的目的相反。
@@ -4148,6 +4224,8 @@ export const __test = {
   pickOnDemandLines,
   pickOnDemandSections,
   formatOnDemandTodoLine,
+  buildOnDemandReserve,
+  buildOnDemandNoMatch,
   clipIndexForDigest,
   snippetAround,
   escapeMemoryTags,

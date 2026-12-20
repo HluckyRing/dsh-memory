@@ -1951,6 +1951,54 @@ try {
     assert.match(doneLine, /全部完成（2 项）/u)
   })
 
+  await test('onDemand reserve and no-match fallback stay within their character caps', () => {
+    const entries = [
+      '- 2026-12-01 10:00:00 [偏好] ★ 核心偏好：始终用中文回答',
+      '- 2026-12-02 10:00:00 [偏好] ★ 第二条：回答要简洁',
+    ]
+    const todoLine = '待办：未完成 3 项（更新于 2026-12-13）。'
+    const reserve = t.buildOnDemandReserve({
+      memoryEntries: entries,
+      progressEntries: [],
+      pinnedTitles: [],
+      todoLine,
+      totalMemories: 3,
+      noMatchHint: true,
+    })
+    const noMatchBlock = t.ondemandFrameHtml(reserve.text)
+    assert.ok(noMatchBlock.length <= t.ONDEMAND_NO_MATCH_CAP, `no-match block must be <= 300, got ${noMatchBlock.length}`)
+    assert.match(reserve.text, /核心偏好/u)
+    assert.match(reserve.text, /未匹配到更多记忆/u)
+
+    const many = t.buildOnDemandReserve({
+      memoryEntries: Array.from(
+        { length: 30 },
+        (_, i) => `- 2026-12-01 10:00:00 [偏好] ★ 钉住${i}：${'内容'.repeat(20)}`,
+      ),
+      progressEntries: [],
+      pinnedTitles: [],
+      todoLine,
+      totalMemories: 30,
+      noMatchHint: true,
+    })
+    const manyBlock = t.ondemandFrameHtml(many.text)
+    assert.ok(manyBlock.length <= t.ONDEMAND_NO_MATCH_CAP, `overflow reserve must stay <= 300, got ${manyBlock.length}`)
+    assert.match(many.text, /另有 \d+ 条钉住记忆未展示/u)
+
+    const withRecap = t.buildOnDemandNoMatch({
+      reserveText: reserve.text,
+      recapName: '2026-12-19_abcd123456',
+      recapBody: '# 会话摘要\n\n' + '上次做了很多事。'.repeat(200),
+    })
+    assert.equal(withRecap.fallback, 'recap')
+    assert.ok(t.ondemandFrameHtml(withRecap.body).length <= t.ONDEMAND_FALLBACK_CAP)
+    assert.match(withRecap.body, /上次会话摘要（2026-12-19_abcd123456）/u)
+
+    const noRecap = t.buildOnDemandNoMatch({ reserveText: reserve.text, recapName: '', recapBody: '' })
+    assert.equal(noRecap.fallback, '')
+    assert.ok(t.ondemandFrameHtml(noRecap.body).length <= t.ONDEMAND_NO_MATCH_CAP)
+  })
+
   await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
     const entries = [
       `- 条目1 ${'内'.repeat(95)}`,
