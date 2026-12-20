@@ -7941,6 +7941,361 @@ try {
     }
   })
 
+  // ── 任务 6：注入排序去长度偏差 + 钉住 ──────────────────────────────
+
+  await test('pickEntries prefers the shorter entry when both hit the same query term', () => {
+    // 旧口径只数命中词数：两条都只命中 1 个词（scoreTerms 都是 1），同分按 index 降序选，
+    // 尾部的长条目胜出；长度归一后短条目分数更高——这条用例在旧实现上必红。
+    const short = '- 2026-11-01 [事实] 迁移：短条目'
+    const long = `- 2026-11-01 [事实] 迁移：长条目 ${'长'.repeat(700)}`
+    const body = [short, long].join('\n')
+    for (const charLimit of [90, 200]) {
+      assert.ok(body.length > charLimit, 'fixture must exceed charLimit so pickEntries actually selects')
+      const picked = t.pickEntries(body, '迁移', { charLimit, keepHead: 0, keepTail: 0, scoreLimit: 1 })
+      assert.ok(picked.text.length <= charLimit, `pickEntries ${charLimit} returned ${picked.text.length}`)
+      assert.match(
+        picked.text,
+        /短条目/u,
+        `the shorter hit must win under length normalization (charLimit=${charLimit})`,
+      )
+      assert.doesNotMatch(picked.text, /长条目/u, 'the longer entry with the same hit count must lose')
+      assert.equal(picked.omitted, 1)
+    }
+    // 等长同分时按 index 升序；旧实现是 `b.index - a.index`（降序），同样是可断言的 RED 点。
+    const a = `- 2026-11-01 [事实] 迁移：等长甲 ${'甲'.repeat(60)}`
+    const b = `- 2026-11-01 [事实] 迁移：等长乙 ${'乙'.repeat(60)}`
+    assert.equal(a.length, b.length, 'tie fixture entries must have identical length')
+    const tieLimit = a.length + 45
+    const tieBody = [a, b].join('\n')
+    assert.ok(tieBody.length > tieLimit, 'tie fixture must exceed charLimit')
+    const tie = t.pickEntries(tieBody, '迁移', { charLimit: tieLimit, keepHead: 0, keepTail: 0, scoreLimit: 1 })
+    assert.match(tie.text, /等长甲/u, 'equal normalized scores must fall back to the earlier index')
+    assert.doesNotMatch(tie.text, /等长乙/u)
+    assert.equal(tie.omitted, 1)
+  })
+
+  await test('pickEntries pins star titles, preference entries, and configured titles without keyword hits', () => {
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${'甲'.repeat(20)}`,
+      `- 2026-11-01 [事实] 头锚点二：${'甲'.repeat(20)}`,
+      '- 2026-11-01 [事实] ★ 星标钉住：正文',
+      '- 2026-11-01 [偏好] 偏好钉住：正文',
+      '- 2026-11-01 [事实] 配置钉住：正文',
+      `- 2026-11-01 [事实] 未钉住中间条目：${'乙'.repeat(500)}`,
+      '- 2026-11-01 [事实] 尾锚点一：正文',
+      '- 2026-11-01 [事实] 尾锚点二：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 400
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit so middle entries need pinning to survive')
+    const picked = t.pickEntries(body, 'ZZZQQQ', {
+      charLimit,
+      keepHead: 2,
+      keepTail: 2,
+      scoreLimit: 3,
+      pinnedTitles: ['配置钉住'],
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /★ 星标钉住/u, 'a ★ title must be pinned even with no keyword hit')
+    assert.match(picked.text, /偏好钉住/u, 'a [偏好] entry must be pinned even with no keyword hit')
+    assert.match(picked.text, /配置钉住/u, 'a pinnedTitles match must be pinned even with no keyword hit')
+    assert.doesNotMatch(picked.text, /未钉住中间条目/u, 'an unpinned middle entry must stay omitted')
+    assert.equal(picked.omitted, 1)
+  })
+
+  await test('pickEntries gives pinned entries an independent slot and keeps the scored quota', () => {
+    const entries = [
+      '- 2026-11-01 [事实] ★ 钉住且命中 NEEDLE：正文',
+      '- 2026-11-01 [事实] 打分子命中 NEEDLE：正文',
+      `- 2026-11-01 [事实] 填充二：${'丙'.repeat(120)}`,
+      `- 2026-11-01 [事实] 填充三：${'丙'.repeat(120)}`,
+      '- 2026-11-01 [事实] 尾锚点：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 250
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit')
+    const picked = t.pickEntries(body, 'NEEDLE', {
+      charLimit,
+      keepHead: 0,
+      keepTail: 1,
+      scoreLimit: 1,
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /钉住且命中/u, 'the pinned entry must be chosen even though it also hits the query')
+    assert.match(
+      picked.text,
+      /打分子命中/u,
+      'the pinned entry must not consume scoreLimit: one scored entry must still be chosen',
+    )
+    assert.doesNotMatch(picked.text, /填充二/u)
+    assert.equal(picked.omitted, 2)
+  })
+
+  await test('pickEntries never pulls an unrelated .pdf entry into the injected entries', () => {
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${'甲'.repeat(20)}`,
+      `- 2026-11-01 [事实] 头锚点二：${'甲'.repeat(20)}`,
+      '- 2026-11-01 [事实] ★ 星标钉住：正文',
+      '- 2026-11-01 [事实] 无关填充三：正文',
+      `- 2026-11-01 [事实] 附件说明：参考 workflow.pdf 文档 ${'乙'.repeat(400)}`,
+      '- 2026-11-01 [事实] 无关填充五：正文',
+      '- 2026-11-01 [事实] 尾锚点一：正文',
+      '- 2026-11-01 [事实] 尾锚点二：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 400
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit')
+    const picked = t.pickEntries(body, 'ZZZQQQ', {
+      charLimit,
+      keepHead: 2,
+      keepTail: 2,
+      scoreLimit: 3,
+      pinnedTitles: ['另一个无关标题'],
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /★ 星标钉住/u, 'the pinned entry must be injected')
+    assert.doesNotMatch(picked.text, /\.pdf/u, 'an unrelated .pdf entry must not ride along')
+    assert.equal(picked.omitted, 3)
+  })
+
+  await test('resolveConfig normalizes pinnedTitles', () => {
+    assert.deepEqual(t.resolveConfig({}).pinnedTitles, [], 'pinnedTitles defaults to an empty array')
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: '核心约束' }).pinnedTitles, [], 'a non-array must normalize to []')
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: 42 }).pinnedTitles, [])
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: { 0: 'x' } }).pinnedTitles, [])
+    assert.deepEqual(
+      t.resolveConfig({
+        pinnedTitles: ['  核心  约束  ', '核心 约束', '', '   ', 42, null, undefined, { title: 'x' }, '部署 方案'],
+      }).pinnedTitles,
+      ['核心 约束', '部署 方案'],
+      'collapse whitespace, drop empty/non-string items, and dedupe preserving first occurrence',
+    )
+    const many = Array.from({ length: 60 }, (_, i) => `标题 ${i + 1}`)
+    const capped = t.resolveConfig({ pinnedTitles: many }).pinnedTitles
+    assert.equal(capped.length, 50, 'pinnedTitles is capped at 50 items')
+    assert.deepEqual(capped, many.slice(0, 50))
+  })
+
+  await test('entryIsPinned recognizes star titles, preference labels, and exact configured titles', () => {
+    assert.equal(typeof t.entryIsPinned, 'function', 'entryIsPinned must be exported via __test')
+    const star = '- 2026-11-01 10:00:00 [事实] ★ 核心约束：正文'
+    const pref = '- 2026-11-01 10:00:00 [偏好] 沟通风格：正文'
+    const configured = '- 2026-11-01 10:00:00 [事实] 部署方案：正文'
+    const plain = '- 2026-11-01 10:00:00 [事实] 普通事实：正文'
+    assert.equal(t.entryIsPinned(star, []), true, '★ at the start of the title pins the entry')
+    assert.equal(t.entryIsPinned(pref, []), true, '[偏好] pins the entry')
+    assert.equal(t.entryIsPinned(configured, ['部署方案']), true, 'exact title match pins the entry')
+    assert.equal(t.entryIsPinned(plain, []), false)
+    assert.equal(t.entryIsPinned(plain, ['部署方案']), false)
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 普通事实：正文提到 ★ 但不是标题开头', []),
+      false,
+      '★ must lead the title, not merely appear in the body',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 部署方案补充：正文', ['部署方案']),
+      false,
+      'pinnedTitles must match the whole title, not a prefix',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 部署方案 ：正文', ['部署方案']),
+      true,
+      'the parsed title is trimmed before comparison',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 普通事实：正文\n  续行 ★ 不在标题', []),
+      false,
+      'pinning must inspect the first line only',
+    )
+    assert.equal(t.entryIsPinned('', ['部署方案']), false)
+  })
+
+  await test('archivePlanFor keeps old entries whose title is pinned via pinnedTitles', () => {
+    const now = new Date(2026, 11, 20, 12, 0, 0).getTime()
+    const text = [
+      '# 长期记忆',
+      '',
+      '- 2026-10-05 10:00:00 [事实] 核心约束：旧月份钉住条目',
+      '  续行：钉住条目续行',
+      '- 2026-10-06 10:00:00 [事实] 核心约束补充：只认标题精确命中',
+      '- 2026-10-07 10:00:00 [事实] 普通旧条目：应归档',
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '',
+    ].join('\n')
+    const base = t.archivePlanFor(text, { now })
+    const empty = t.archivePlanFor(text, { now, pinnedTitles: [] })
+    assert.deepEqual(empty, base, 'an empty/omitted pinnedTitles must keep the old archive behavior')
+    assert.equal(base.archived.length, 3, 'without pinnedTitles every old entry is archived')
+    assert.ok(!base.text.includes('核心约束：旧月份钉住条目'), 'without pinnedTitles the entry leaves the active file')
+
+    const pinned = t.archivePlanFor(text, { now, pinnedTitles: ['核心约束'] })
+    assert.equal(pinned.archived.length, 2, 'the exact-title pinned entry must not be archived')
+    assert.deepEqual(pinned.archived.map((item) => item.month), ['2026-10', '2026-10'])
+    assert.ok(
+      pinned.text.includes(
+        '- 2026-10-05 10:00:00 [事实] 核心约束：旧月份钉住条目\n  续行：钉住条目续行',
+      ),
+      'the pinned entry must stay active with its continuation intact',
+    )
+    assert.ok(!pinned.text.includes('核心约束补充'), 'pinnedTitles must match the title exactly, not as a prefix')
+    assert.ok(!pinned.text.includes('普通旧条目'), 'unpinned old entries must still be archived')
+    assert.ok(pinned.text.includes('当前月条目'), 'current-month entries must still be kept')
+  })
+
+  await test('memory_compact keeps old pinned-title entries when pinnedTitles is configured', async () => {
+    const run = await mountCompactPlugin('pinned-keep', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+      pinnedTitles: ['核心约束'],
+    })
+    try {
+      const nowDate = new Date()
+      const oldYear = nowDate.getFullYear() - 1
+      const oldStamp = `${oldYear}-10-05 10:00:00`
+      const currentStamp = localStamp(nowDate.getTime())
+      await writeFile(
+        join(run.dir, 'MEMORY.md'),
+        [
+          '# 长期记忆',
+          '',
+          `- ${oldStamp} [事实] 核心约束：旧月份钉住条目`,
+          `- ${oldStamp} [事实] 普通旧条目：应归档`,
+          `- ${currentStamp} [事实] 当前月条目：保留`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.archivedEntries, 1, 'only the unpinned old entry may be archived')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-10.md`])
+      assert.equal(result.sessionsArchived, 0)
+      assert.equal(result.sessionsKept, 0)
+
+      const memoryAfter = await readFile(join(run.dir, 'MEMORY.md'), 'utf8')
+      assert.ok(
+        memoryAfter.includes(`- ${oldStamp} [事实] 核心约束：旧月份钉住条目`),
+        'a pinned-title old entry must stay in MEMORY.md',
+      )
+      assert.ok(memoryAfter.includes(`- ${currentStamp} [事实] 当前月条目：保留`))
+      assert.ok(!memoryAfter.includes('普通旧条目'), 'an unpinned old entry must still be archived')
+      const archive = await readFile(join(run.dir, 'archive', `memory-${oldYear}-10.md`), 'utf8')
+      assert.ok(archive.includes('普通旧条目'), 'the unpinned old entry must land in the monthly archive')
+      assert.ok(!archive.includes('核心约束'), 'the pinned entry must not be archived')
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('buildDigest injects pinned entries from both MEMORY and PROGRESS without keyword hits', async () => {
+    const cwd = join(root, 'pinned-digest-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    const memoryEntries = []
+    for (let i = 0; i < 18; i += 1) {
+      let label = '事实'
+      let title = `MEMORY 填充 ${i + 1}`
+      let extra = ''
+      if (i === 0) title = 'MEMORY 头锚点一'
+      if (i === 1) title = 'MEMORY 头锚点二'
+      if (i === 2) title = '★ 星标钉住条目'
+      if (i === 3) {
+        label = '偏好'
+        title = '偏好钉住条目'
+      }
+      if (i === 4) title = '配置钉住条目'
+      if (i === 5) {
+        title = '附件说明'
+        extra = '参考 workflow.pdf 文档 '
+      }
+      if (i === 8) title = 'MEMORY 未钉住中间条目'
+      memoryEntries.push(`- 2026-11-01 [${label}] ${title}：${extra}${'甲'.repeat(240)}`)
+    }
+    const progressEntries = []
+    for (let i = 0; i < 12; i += 1) {
+      let label = '进度'
+      let title = `PROGRESS 填充 ${i + 1}`
+      if (i === 2) title = '配置进度钉住'
+      if (i === 3) title = '★ 进度星标钉住'
+      if (i === 4) {
+        label = '偏好'
+        title = '进度偏好钉住'
+      }
+      if (i === 7) title = 'PROGRESS 未钉住中间条目'
+      progressEntries.push(`- 2026-11-02 [${label}] ${title}：${'乙'.repeat(240)}`)
+    }
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${memoryEntries.join('\n')}\n`, 'utf8')
+    await writeFile(join(dir, 'PROGRESS.md'), `# 任务进度\n\n${progressEntries.join('\n')}\n`, 'utf8')
+
+    const pinnedConfig = t.resolveConfig({
+      maxInjectChars: 8000,
+      includeWorkspaceMemoryDoc: false,
+      recentSessions: 0,
+      pinnedTitles: ['配置钉住条目', '配置进度钉住'],
+    })
+    const digest = await t.buildDigest(
+      { ...state, cwd, dir, sessionId: 'session-pinned-digest-0001', slug: t.sessionSlug('session-pinned-digest-0001') },
+      pinnedConfig,
+    )
+    assert.ok(digest.length <= pinnedConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    const [memorySection, progressSection] = digest.split('## 任务进度')
+    assert.ok(progressSection !== undefined, 'digest must contain the PROGRESS section')
+    assert.match(memorySection, /★ 星标钉住条目/u, '★ pinned entry must reach the MEMORY section without keyword hits')
+    assert.match(memorySection, /偏好钉住条目/u, '[偏好] pinned entry must reach the MEMORY section')
+    assert.match(memorySection, /配置钉住条目/u, 'config pinnedTitles entry must reach the MEMORY section')
+    assert.match(memorySection, /MEMORY 头锚点一/u, 'MEMORY head anchor must still be injected')
+    assert.doesNotMatch(memorySection, /\.pdf/u, 'an unrelated .pdf entry must not be injected')
+    assert.doesNotMatch(memorySection, /MEMORY 未钉住中间条目/u, 'unpinned middle MEMORY entries must stay omitted')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'MEMORY must announce omitted entries')
+    assert.match(progressSection, /配置进度钉住/u, 'pinnedTitles must also apply to PROGRESS')
+    assert.match(progressSection, /★ 进度星标钉住/u, '★ pin must also apply to PROGRESS')
+    assert.match(progressSection, /进度偏好钉住/u, '[偏好] pin must also apply to PROGRESS')
+    assert.doesNotMatch(progressSection, /PROGRESS 未钉住中间条目/u, 'unpinned middle PROGRESS entries must stay omitted')
+    assert.match(progressSection, /另有 \d+ 条记忆未注入/u, 'PROGRESS must announce omitted entries')
+  })
+
+  await test('pickEntries drops unpinned entries before pinned ones under a tight budget', () => {
+    // 9 条：2 头锚点 + 3 钉住 + 2 打分子 + 2 尾锚点，全部进入 chosen（9 条）。
+    // 每条都 > 240 字符，渲染份额下限 MIN_ENTRY_FRAGMENT=80，预算不足时按顺序逐条整条剔除：
+    // 打分子（normalized 低的先走）→ 尾锚点（index 升序）→ 头锚点（index 降序）→ 钉住（index 降序）。
+    const pad = '丙'.repeat(260)
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${pad}`,
+      `- 2026-11-01 [事实] 头锚点二：${pad}`,
+      `- 2026-11-01 [事实] ★ 钉住星标：${pad}`,
+      `- 2026-11-01 [偏好] 钉住偏好：${pad}`,
+      `- 2026-11-01 [事实] 钉住配置：${pad}`,
+      `- 2026-11-01 [事实] 打分子低：命中一个词 aaa ${'丁'.repeat(700)}`,
+      `- 2026-11-01 [事实] 打分子高：命中两个词 aaa bbb ${'戊'.repeat(220)}`,
+      `- 2026-11-01 [事实] 尾锚点一：${pad}`,
+      `- 2026-11-01 [事实] 尾锚点二：${pad}`,
+    ]
+    const body = entries.join('\n')
+    const options = { keepHead: 2, keepTail: 2, scoreLimit: 2, pinnedTitles: ['钉住配置'] }
+
+    // 预算 350：份额下限 80 装不下 4 条（两个省略标记各 35 字符），于是继续整条剔除；
+    // 非钉住条目全部丢完、只剩 3 条钉住（3*80 + 4 换行 + 70 标记 = 314 ≤ 350）时停止裁剪。
+    const wide = t.pickEntries(body, 'aaa bbb', { ...options, charLimit: 350 })
+    assert.ok(wide.text.length <= 350, `wide pick ${wide.text.length} must stay within 350`)
+    for (const pinned of ['钉住星标', '钉住偏好', '钉住配置']) {
+      assert.match(wide.text, new RegExp(pinned, 'u'), `${pinned} must survive after all unpinned entries are dropped`)
+    }
+    for (const dropped of ['头锚点一', '头锚点二', '尾锚点一', '尾锚点二', '打分子低', '打分子高']) {
+      assert.doesNotMatch(wide.text, new RegExp(dropped, 'u'), `${dropped} must be dropped before any pinned entry`)
+    }
+    assert.equal(wide.omitted, 6)
+
+    // 预算 200：3 条钉住也装不下（3*80 + 4 + 70 = 314 > 200 → 份额会跌破 80），
+    // 于是按 index 降序丢钉住条目（先丢靠后的钉住偏好 / 钉住配置），最靠前的钉住星标留到最后。
+    const tight = t.pickEntries(body, 'aaa bbb', { ...options, charLimit: 200 })
+    assert.ok(tight.text.length <= 200, `tight pick ${tight.text.length} must stay within 200`)
+    assert.match(tight.text, /钉住星标/u, 'the earliest pinned entry must be the last one standing')
+    assert.doesNotMatch(tight.text, /钉住偏好/u, 'later pinned entries must be dropped first')
+    assert.doesNotMatch(tight.text, /钉住配置/u, 'later pinned entries must be dropped first')
+    assert.doesNotMatch(tight.text, /头锚点一/u)
+    assert.equal(tight.omitted, 8)
+  })
+
   console.log(failures === 0 ? '\nALL SELFTESTS PASSED' : `\n${failures} SELFTEST(S) FAILED`)
 } finally {
   await rm(root, { recursive: true, force: true })

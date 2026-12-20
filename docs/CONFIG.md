@@ -29,6 +29,7 @@
 | `injectSubagents` | boolean | `false` | — | 是否也向子代理会话注入记忆上下文（默认关，省 token；子代理默认也不记录） |
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
+| `pinnedTitles` | string[] | `[]` | 字符串数组，最多 50 项 | 额外钉住的条目标题（**精确匹配**，不是前缀）：标题等于其中某项的条目在注入时占独立槽（不占头尾锚点与 `scoreLimit`、不参与打分竞争），`memory_compact` 归档时也会保留。归一化：非数组 → `[]`；只留字符串；每项 `collapse()` 折叠空白；折叠后为空丢弃；去重（保留首次出现顺序）；最多 50 项。与「标题以 `★` 开头」「kind 为 `[偏好]`」并列；后两者无需配置 |
 | `injectMode` | string | `relevance` | `relevance` \| `recent` | 历史挑选策略：按本轮问题打分，或固定取最近会话 |
 | `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。预算先切出 `historyReserveRatio` 的历史保底，其余按固定段配额表等比缩放；段落没吃满的额度回流给历史段。历史段超限时按模式收敛：`relevance` 由选块器按相关度名次装箱，超硬上限时按**会话组**从尾丢弃并提示可用 `memory_search` 检索；`recent` 在本字段剩余的历史额度内做**两端裁剪**（`clipDoc`），发生裁剪时同样留下「更多历史记录已省略」标记。**总长严格不超过这个值**（含所有边界、标题与省略标记） |
 | `historyReserveRatio` | number | `0.3` | 0–0.8 | 注入预算中给"相关历史轮次"留的保底比例。固定段落（两个 MEMORY / PROGRESS / TODOS / recap / index / 归档）按配额表等比缩放，剩余额度全给历史段。设 `0` = **历史段不再有保底**，只吃固定段落没用完的额度（额度真被吃满时历史段仍是 0，这一点与旧行为一致，但不再保证为 0）。 |
@@ -56,7 +57,7 @@
 
 ## 注入截断策略
 
-- `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段额度时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）。整条装不下时先按**份额**把每条裁成片段（命中条目把窗口对准命中词，保证片段里看得见关键词）；份额短于 80 字符才按「打分条目 → 尾锚点 → 头锚点」的顺序整条剔除。被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。段内**只有这一种省略标记**（渲染结果不再叠 `中间内容已省略`），段落长度严格不超过该段可用额度（标记也算在里面）。工作区根 `MEMORY.md` 先剥掉插件生成的 `> 由 … 维护：` 行与首个 H1 标题（`##` 章节与**用户手写的引用行**保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
+- `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段额度时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）。打分做**条目级长度归一**：`scoreTerms(entry, terms) / Math.log2(entry.length + 2)`（`terms` 为空记 0；`scoreTerms()` 本身的契约不变），同样命中词数时短条目不再输给长条目；`ranked` 与剔除顺序都按归一化分，同分按 index 升序。**钉住条目**（标题以 `★` 开头 / kind 为 `[偏好]` / 标题精确命中 `pinnedTitles`；标题口径为 `] ` 之后到第一个 `：` 之间、trim 后比较）先进入 `chosen` **独立槽**：不占 `keepHead` / `keepTail` / `scoreLimit`，也不进入 `ranked` 与 `scoreTerms` 竞争，因此无关键词命中也会注入。整条装不下时先按**份额**把每条裁成片段（命中条目把窗口对准命中词，保证片段里看得见关键词）；份额短于 80 字符才按「非锚点非钉住的打分条目（归一化分低的先走）→ 非钉住尾锚点（越旧越先走）→ 非钉住头锚点（越靠后越先走）→ 钉住条目（index 降序，越靠前留到最后）」的顺序整条剔除——钉住条目在极端预算下仍可被份额裁剪或最后剔除，`charLimit` 硬上限不破。被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。段内**只有这一种省略标记**（渲染结果不再叠 `中间内容已省略`），段落长度严格不超过该段可用额度（标记也算在里面）。工作区根 `MEMORY.md` 先剥掉插件生成的 `> 由 … 维护：` 行与首个 H1 标题（`##` 章节与**用户手写的引用行**保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
 - 历史轮次块超过 `sessionTextLimit` 时单块保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态。历史段的预算收敛按模式不同：`relevance` 模式由 `selectHistoryBlocks()` 按相关度名次贪心装箱，放不下时残量 ≥ `MIN_HISTORY_TAIL`（200）才 `clipTail` 收尾，否则整块放弃，超硬上限时按**组**从尾丢弃；`recent` 模式按 `historyLimit` 用 `clipDoc` 做**两端裁剪**（保留最早与最新两端），裁剪时留下「更多历史记录已省略」标记。
 - 被省略的内容仍可用 `memory_search` 检索原始文件；注入块内来自文件的 `<dsh_memory>` / `</dsh_memory>` 会被转义成 HTML 实体，不能伪造块边界。
 
@@ -72,7 +73,7 @@
 ## `memory_compact` 归档与清理口径
 
 - **条目触发**（`MEMORY.md` 与 `PROGRESS.md` 各自判断）：`(compactThresholdChars > 0 && fileChars > compactThresholdChars) || (compactThresholdEntries > 0 && entryCount > compactThresholdEntries)`；全部**严格大于**才触发，`fileChars` 是文件全文 `string.length`，`entryCount` 是以 `- ` 开头的条目数；两个阈值都为 `0` 时不归档条目。阈值未触发或没有可归档条目时不改写文件。
-- **保留判据**（满足任一即留在活动文件）：① 月份 == 当前月（`now` 本地年月）；② 月份晚于当前月（未来时间）；③ 解析不到时间戳（条目首行需匹配 `- YYYY-MM-DD HH:mm:ss `，也容忍 `- YYYY-MM-DD `）；④ 条目内容含 `当前状态`（标题或正文）；⑤ kind 标签为 `[偏好]`；⑥ 标题以 `★` 开头（标题按 `] ` 之后到第一个 `：` 之间取，与 `NOTE_TITLE` 同语义）。其余早于当前月的条目原样移入归档。
+- **保留判据**（满足任一即留在活动文件）：① 月份 == 当前月（`now` 本地年月）；② 月份晚于当前月（未来时间）；③ 解析不到时间戳（条目首行需匹配 `- YYYY-MM-DD HH:mm:ss `，也容忍 `- YYYY-MM-DD `）；④ 条目内容含 `当前状态`（标题或正文）；⑤ kind 标签为 `[偏好]`；⑥ 标题以 `★` 开头（标题按 `] ` 之后到第一个 `：` 之间取，与 `NOTE_TITLE` 同语义）；⑦ 标题非空且精确等于 `pinnedTitles` 中某一项（`pinnedTitles` 缺省 `[]` 时该项不生效，行为与旧调用一致）。其余早于当前月的条目原样移入归档。
 - **归档文件**：`.dsh-memory/archive/memory-YYYY-MM.md` / `progress-YYYY-MM.md`。新建时带头 `# 记忆归档 · MEMORY · YYYY-MM`（PROGRESS 同理）+ 空行；已有归档只追加、不重写头。被归档条目原样保留标题行与手工续行；活动文件保留原骨架 / 表头 / 非条目行与所有保留条目（被归档条目连同续行整体移除），结尾保持单个换行。
 - **返回**：`{ ok, archivedEntries, archivedFiles, sessionsArchived, sessionsKept }`。`archivedEntries` = 本次归档条目总数；`archivedFiles` = 本次触碰的归档文件展示路径（去重，顺序固定为 memory 月份升序 → progress 月份升序）；`sessionsArchived` = 本次删除的超龄会话日志数；`sessionsKept` = 超龄但因无法生成 recap（如无 `- 用户：` 行）或写盘/删除失败而保留原文件的日志数（新鲜会话不计入）。
 - **sessions 清理**（仅 `sessionMaxAgeDays > 0`）：`listSessionFiles(sessions/)` 中 `now - mtime > sessionMaxAgeDays × 86400000` 的日志超龄。目标 recap 为 `recaps/<与会话日志同名>.md`：

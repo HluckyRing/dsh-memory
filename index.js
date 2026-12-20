@@ -54,6 +54,8 @@ const DEFAULTS = {
   scaffoldDocs: true,
   /** 是否读取工作区根目录既有的 MEMORY.md 一并注入 */
   includeWorkspaceMemoryDoc: true,
+  /** 额外钉住的条目标题（精确匹配，最多 50 项）；★ 标题与 [偏好] 无需配置 */
+  pinnedTitles: [],
   /** 注入内容总上限（字符） */
   maxInjectChars: 8000,
   /** 注入预算里给"相关历史轮次"留的保底比例；0 = 退回旧行为（历史段可能为 0） */
@@ -168,6 +170,23 @@ function normalizeArchiveDirs(raw) {
   return dirs
 }
 
+/**
+ * `pinnedTitles` 归一化：只接受数组里的字符串，逐项 `collapse()` 后去重、丢弃空串，最多 50 项。
+ * 非数组一律按 `[]` 处理——配置项写错不能让插件起不来，也不能把非字符串带进标题比较。
+ */
+function normalizePinnedTitles(raw) {
+  if (!Array.isArray(raw)) return []
+  const titles = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const value = collapse(item)
+    if (value === '' || titles.includes(value)) continue
+    titles.push(value)
+    if (titles.length >= 50) break
+  }
+  return titles
+}
+
 function resolveConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {}
   return {
@@ -178,6 +197,7 @@ function resolveConfig(raw) {
     inject: c.inject !== false,
     scaffoldDocs: c.scaffoldDocs !== false,
     includeWorkspaceMemoryDoc: c.includeWorkspaceMemoryDoc !== false,
+    pinnedTitles: normalizePinnedTitles(c.pinnedTitles),
     maxInjectChars: clampInt(c.maxInjectChars, DEFAULTS.maxInjectChars, 1000, 60000),
     historyReserveRatio: clampFloat(c.historyReserveRatio, DEFAULTS.historyReserveRatio, 0, 0.8),
     recentSessions: clampInt(c.recentSessions, DEFAULTS.recentSessions, 0, 10),
@@ -376,17 +396,33 @@ function entryLabelAndTitle(firstLine) {
 }
 
 /**
+ * 一条条目是否被「钉住」（注入时占独立槽、归档时保留）：
+ *   - 标题以 `★` 开头；或
+ *   - kind 标签为 `[偏好]`（`KIND_LABELS.preference`）；或
+ *   - 标题非空且精确等于 `pinnedTitles` 中某一项（配置项已 collapse，标题 trim 后比较）。
+ * 只看条目首行；标题口径与 `entryLabelAndTitle()` 一致（`] ` 之后到第一个 `：` 之间）。
+ */
+function entryIsPinned(entry, pinnedTitles = []) {
+  const firstLine = String(entry ?? '').split(/\r?\n/u, 1)[0]
+  const { label, title } = entryLabelAndTitle(firstLine)
+  if (label === KIND_LABELS.preference) return true
+  if (title.startsWith('★')) return true
+  if (title === '') return false
+  const titles = Array.isArray(pinnedTitles) ? pinnedTitles : []
+  return titles.includes(title.trim())
+}
+
+/**
  * 一条旧条目是否必须留在活动文件里（返回 true = 保留，false = 可以归档）。
  * 保留判据（满足任一即留）：当前月 / 未来月份 / 无时间戳 / 内容含 `当前状态` /
- * kind 标签 `[偏好]` / 标题以 `★` 开头。其余早于当前月的条目才归档。
+ * 钉住条目（kind 标签 `[偏好]`、标题以 `★` 开头、或标题精确命中 `pinnedTitles`）。
+ * 其余早于当前月的条目才归档。
  */
-function shouldKeepEntry(block, month, currentMonth) {
+function shouldKeepEntry(block, month, currentMonth, pinnedTitles = []) {
   if (month === '') return true
   if (month === currentMonth || month > currentMonth) return true
   if (block.includes('当前状态')) return true
-  const { label, title } = entryLabelAndTitle(String(block).split(/\r?\n/u, 1)[0])
-  if (label === '偏好') return true
-  if (title.startsWith('★')) return true
+  if (entryIsPinned(block, pinnedTitles)) return true
   return false
 }
 
@@ -398,11 +434,13 @@ function shouldKeepEntry(block, month, currentMonth) {
  * 被归档条目连同续行整块移出，活动文件结尾规范成恰好一个换行。
  *
  * @param {string} text 活动文件全文
- * @param {{ now?: number | Date }} [options] 当前时刻（毫秒数或 Date；决定「当前月」）
+ * @param {{ now?: number | Date, pinnedTitles?: string[] }} [options] 当前时刻（毫秒数或 Date；
+ *   决定「当前月」）与额外钉住的标题列表（默认 `[]`，行为与旧调用一致）
  * @returns {{ text: string, archived: Array<{ month: string, block: string }> }}
  */
 function archivePlanFor(text, options) {
   const opts = options ?? {}
+  const pinnedTitles = Array.isArray(opts.pinnedTitles) ? opts.pinnedTitles : []
   const rawNow = opts.now instanceof Date ? opts.now.getTime() : Number(opts.now)
   const nowDate = new Date(Number.isFinite(rawNow) ? rawNow : Date.now())
   const currentMonth = `${nowDate.getFullYear()}-${pad2(nowDate.getMonth() + 1)}`
@@ -423,7 +461,7 @@ function archivePlanFor(text, options) {
     while (end < lines.length && lines[end].trim() !== '' && !lines[end].startsWith('- ')) end += 1
     const block = lines.slice(i, end).join('\n')
     const month = extractEntryMonth(block)
-    if (shouldKeepEntry(block, month, currentMonth)) {
+    if (shouldKeepEntry(block, month, currentMonth, pinnedTitles)) {
       for (let k = i; k < end; k += 1) kept.push(lines[k])
     } else {
       archived.push({ month, block })
@@ -465,16 +503,26 @@ function clipEntry(entry, cap, terms) {
 }
 
 /**
- * 条目级挑选：头部锚点 + 尾部锚点（保证“最新条目一定可见”）+ 按本轮问题打分最高的几条。
+ * 条目级挑选：头部锚点 + 尾部锚点（保证“最新条目一定可见”）+ 钉住条目 + 按本轮问题打分最高的几条。
  * 取代“整份文档按字符头尾剪”——后者会把中间那些真正相关的条目和章节一起剪掉。
+ *
+ * 打分做长度归一（`scoreTerms(entry, terms) / Math.log2(entry.length + 2)`），否则长条目仅凭
+ * 命中词数相同就天然占优、把短而精确的条目挤掉。`scoreTerms()` 本身的契约不变，只在条目级归一。
+ * 钉住条目（★ 标题 / `[偏好]` / `pinnedTitles` 精确标题）先进入 chosen 独立槽：不占
+ * `keepHead` / `keepTail` / `scoreLimit`，也不进入 `ranked` 与 `scoreTerms` 竞争。
  *
  * `charLimit` 是**输出**上限，`…（另有 N 条…）…` 标记的长度也算在里面。旧实现只累计条目
  * 长度，于是调用方拿到 1749 字符去填 1633 的额度，再由 `clipDoc` 二次硬裁：命中条目被
  * 整条剔掉、条目被从中间切断、两套省略标记同段并存。
  * 装不下时先按“份额”裁每一条（保住可见条数）；份额短到没有信息量（< MIN_ENTRY_FRAGMENT）
- * 才按“打分条目 → 尾锚点 → 头锚点”的顺序整条剔除——锚点也必须可剔，否则连硬上限都保不住。
+ * 才按“打分条目 → 非钉住尾锚点 → 非钉住头锚点 → 钉住条目”的顺序整条剔除——锚点与钉住
+ * 条目也必须可剔，否则连硬上限都保不住。
  */
-function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3 } = {}) {
+function pickEntries(
+  body,
+  query,
+  { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3, pinnedTitles = [] } = {},
+) {
   const text = String(body ?? '')
   const limit = Number.isFinite(charLimit) ? Math.max(0, Math.trunc(charLimit)) : 0
   const entries = splitMemoryEntries(text)
@@ -482,28 +530,45 @@ function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3
   if (limit <= 0) return { text: '', omitted: entries.length }
 
   const terms = queryTerms(query)
-  const scored = entries.map((entry, index) => ({
-    index,
-    score: terms.length === 0 ? 0 : scoreTerms(entry, terms),
-  }))
+  const pinnedIndices = new Set()
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entryIsPinned(entries[i], pinnedTitles)) pinnedIndices.add(i)
+  }
+  const scored = entries.map((entry, index) => {
+    // 钉住条目占独立槽，不参与打分竞争（连命中数都不算，避免挤占 scoreLimit）。
+    const hits = terms.length === 0 || pinnedIndices.has(index) ? 0 : scoreTerms(entry, terms)
+    return {
+      index,
+      score: hits,
+      // 除以 log2(长度 + 2) 抵消长度偏差：同样命中 1 个词时短条目得分更高；
+      // +2 保证空条目/极短条目的分母仍 >= 1（条目以 `- ` 开头，实际长度恒 >= 2）。
+      normalized: hits === 0 ? 0 : hits / Math.log2(entry.length + 2),
+    }
+  })
   const headPins = new Set()
   for (let i = 0; i < Math.min(keepHead, entries.length); i += 1) headPins.add(i)
   const tailPins = new Set()
   for (let i = Math.max(0, entries.length - keepTail); i < entries.length; i += 1) tailPins.add(i)
-  const chosen = new Set([...headPins, ...tailPins])
+  const chosen = new Set([...headPins, ...tailPins, ...pinnedIndices])
   const ranked = scored
-    .filter((item) => item.score > 0 && !chosen.has(item.index))
-    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .filter((item) => item.normalized > 0 && !chosen.has(item.index))
+    .sort((a, b) => b.normalized - a.normalized || a.index - b.index)
   for (const item of ranked.slice(0, scoreLimit)) chosen.add(item.index)
 
-  // 剔除顺序：打分条目（分数低的先走）→ 尾锚点（越旧越先走，最新的一定留到最后）
-  // → 头锚点（越靠后越先走，开头的约定留到最后）。
+  // 剔除顺序：打分条目（归一化分数低的先走，同分 index 升序）→ 非钉住尾锚点（越旧越先走，
+  // 最新的一定留到最后）→ 非钉住头锚点（越靠后越先走，开头的约定留到最后）→ 钉住条目
+  // （index 降序，越靠前的钉住条目留到最后）。钉住条目即使与锚点重合也只按钉住处理。
   const dropOrder = [
     ...[...chosen]
-      .filter((index) => !headPins.has(index) && !tailPins.has(index))
-      .sort((a, b) => scored[a].score - scored[b].score || a - b),
-    ...[...chosen].filter((index) => tailPins.has(index)).sort((a, b) => a - b),
-    ...[...chosen].filter((index) => headPins.has(index)).sort((a, b) => b - a),
+      .filter((index) => !headPins.has(index) && !tailPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => scored[a].normalized - scored[b].normalized || a - b),
+    ...[...chosen]
+      .filter((index) => tailPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => a - b),
+    ...[...chosen]
+      .filter((index) => headPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => b - a),
+    ...[...chosen].filter((index) => pinnedIndices.has(index)).sort((a, b) => b - a),
   ]
   const maxLength = entries.reduce((max, entry) => Math.max(max, entry.length), 0)
 
@@ -1627,7 +1692,7 @@ async function compactMemoryState(state, config, now = Date.now()) {
         (config.compactThresholdChars > 0 && current.length > config.compactThresholdChars) ||
         (config.compactThresholdEntries > 0 && entryCount > config.compactThresholdEntries)
       if (!triggered) return null
-      const plan = archivePlanFor(current, { now })
+      const plan = archivePlanFor(current, { now, pinnedTitles: config.pinnedTitles })
       if (plan.archived.length === 0) return null
       const byMonth = new Map()
       for (const item of plan.archived) {
@@ -2339,6 +2404,7 @@ async function buildDigest(state, config) {
           keepHead: 2,
           keepTail: 3,
           scoreLimit: 3,
+          pinnedTitles: config.pinnedTitles,
         }).text,
         { rendered: true },
       )
@@ -2354,6 +2420,7 @@ async function buildDigest(state, config) {
           keepHead: 0,
           keepTail: 3,
           scoreLimit: 2,
+          pinnedTitles: config.pinnedTitles,
         }).text,
         { rendered: true },
       )
@@ -3815,6 +3882,7 @@ export const __test = {
   upsertNoteEntry,
   extractEntryMonth,
   archivePlanFor,
+  entryIsPinned,
   normalizeTitle,
   noteHygiene,
   healthReport,
