@@ -703,6 +703,23 @@ async function readIfExists(path) {
 }
 
 /**
+ * 读健康面板需要的文件元信息：全文 + mtime + 是否存在。
+ * 缺失（ENOENT/ENOTDIR）或不可读都按「没有数据」处理：`lastUpdateDays` 用 -1
+ * （R11：output.schema 只用基础类型，不能用 null），字符数按 0。
+ */
+async function readHealthFile(path) {
+  try {
+    const [text, info] = await Promise.all([readFile(path, 'utf8'), stat(path)])
+    return { text, mtime: info.mtimeMs, exists: true }
+  } catch (error) {
+    if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) {
+      warn(`读取记忆文件失败（${path}）：${error instanceof Error ? error.message : error}`)
+    }
+    return { text: '', mtime: null, exists: false }
+  }
+}
+
+/**
  * 原子写：先写同目录临时文件再 rename，避免"写一半"被读走。
  * 临时名带 pid 与时间戳，同一路径上的并发写不会互相覆盖临时文件；
  * 写临时文件或 rename 失败都要顺手删掉临时文件，否则目录里会一直堆半成品。
@@ -3034,6 +3051,9 @@ export function apply(ctx, rawConfig) {
           'sessions',
           'memoryBytes',
           'progressBytes',
+          'memoryChars',
+          'progressChars',
+          'rootMemoryChars',
           'digestChars',
           'digest',
           'tracked',
@@ -3046,6 +3066,8 @@ export function apply(ctx, rawConfig) {
           'query',
           'origin',
           'delegationDepth',
+          'lastUpdateDays',
+          'warnings',
           'notes',
         ],
         properties: {
@@ -3053,6 +3075,10 @@ export function apply(ctx, rawConfig) {
           sessions: { type: 'integer' },
           memoryBytes: { type: 'integer' },
           progressBytes: { type: 'integer' },
+          // 字符数（string.length）：注入预算按字符算，字节数会因中文被放大 3 倍，两个都报。
+          memoryChars: { type: 'integer' },
+          progressChars: { type: 'integer' },
+          rootMemoryChars: { type: 'integer' },
           digestChars: { type: 'integer' },
           digest: { type: 'string' },
           tracked: { type: 'boolean' },
@@ -3066,6 +3092,19 @@ export function apply(ctx, rawConfig) {
           // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
           origin: { type: 'string' },
           delegationDepth: { type: 'integer' },
+          // 最近更新距今整数天；文件缺失/不可读为 -1（R11：schema 只用基础类型，不用 null）。
+          lastUpdateDays: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['memory', 'progress', 'rootMemory'],
+            properties: {
+              memory: { type: 'integer' },
+              progress: { type: 'integer' },
+              rootMemory: { type: 'integer' },
+            },
+          },
+          // 健康提示，顺序固定：根 MEMORY.md → MEMORY.md → PROGRESS.md → TODOS.md → 同名键重复。
+          warnings: { type: 'array', items: { type: 'string' } },
           // 条目卫生：带标题的条目才能被同名覆盖，无标题的只会堆叠；重复标题是"下次写只会覆盖到一条"的键。
           notes: {
             type: 'object',
@@ -3081,42 +3120,56 @@ export function apply(ctx, rawConfig) {
           },
         },
       },
-      render: (_args, value) => [
-        {
-          type: 'text',
-          text: [
-            `记忆目录：${value.dir}`,
-            `历史会话文件：${value.sessions}`,
-            `MEMORY.md：${value.memoryBytes} 字节；PROGRESS.md：${value.progressBytes} 字节`,
-            `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
-            `注入上下文：${value.digestChars} 字符`,
-            `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
-            `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
-            `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
-            `记忆条目：共 ${value.notes.entries} 条（带标题 ${value.notes.titled} / 无标题 ${value.notes.untitled}）${
-              value.notes.untitled > 0 ? '；无标题条目只追加、不会被同名覆盖' : ''
-            }${
-              value.notes.duplicateTitleCount > 0
-                ? `；同名键重复 ${value.notes.duplicateTitleCount} 个（下次写该键只会覆盖一条，建议手工合并）：${value.notes.duplicateTitles.join('、')}`
-                : ''
-            }`,
-            '—— 注入内容 ——',
-            value.digest,
-          ].join('\n'),
-        },
-      ],
+      render: (_args, value) => {
+        const warnings = Array.isArray(value.warnings) ? value.warnings : []
+        const days = value.lastUpdateDays ?? {}
+        const ageText = (daysAgo) => (Number.isInteger(daysAgo) && daysAgo >= 0 ? `${daysAgo} 天前` : '缺失')
+        const lines = [
+          `记忆目录：${value.dir}`,
+          `历史会话文件：${value.sessions}`,
+          // 既有「X 字节」子串原样保留，只是在其后补字符数（预算按字符算）与根文件字符数。
+          `MEMORY.md：${value.memoryBytes} 字节 / ${value.memoryChars} 字符；PROGRESS.md：${value.progressBytes} 字节 / ${value.progressChars} 字符；根 MEMORY.md：${value.rootMemoryChars} 字符`,
+          `最近更新：MEMORY.md ${ageText(days.memory)}；PROGRESS.md ${ageText(days.progress)}；根 MEMORY.md ${ageText(days.rootMemory)}`,
+          `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
+          `注入上下文：${value.digestChars} 字符`,
+          `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
+          `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
+          `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
+          `记忆条目：共 ${value.notes.entries} 条（带标题 ${value.notes.titled} / 无标题 ${value.notes.untitled}）${
+            value.notes.untitled > 0 ? '；无标题条目只追加、不会被同名覆盖' : ''
+          }${
+            value.notes.duplicateTitleCount > 0 ? `；${duplicateTitleNotice(value.notes)}` : ''
+          }`,
+          '—— 注入内容 ——',
+          value.digest,
+        ]
+        // 无告警时这一行完全不出现：健康面板安静才说明工作区没有需要处理的问题。
+        if (warnings.length > 0) lines.push(`⚠ 健康提示：${warnings.join('；')}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
     },
     async execute(_args, exec) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_status requires a live agent session with a workspace')
       await refreshDigest(state)
-      const memoryBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'MEMORY.md')), 'utf8')
-      const progressBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'PROGRESS.md')), 'utf8')
-      const notes = noteHygiene(
-        await readIfExists(join(state.dir, 'MEMORY.md')),
-        await readIfExists(join(state.dir, 'PROGRESS.md')),
-      )
+      // 每个文件只读一次：字节 / 字符 / 条目卫生 / 最近更新天数都吃同一份快照。
+      const memoryFile = await readHealthFile(join(state.dir, 'MEMORY.md'))
+      const progressFile = await readHealthFile(join(state.dir, 'PROGRESS.md'))
+      const rootMemoryFile = await readHealthFile(join(state.cwd, 'MEMORY.md'))
+      const todosFile = await readHealthFile(join(state.dir, TODOS_FILE))
+      const memoryBytes = Buffer.byteLength(memoryFile.text, 'utf8')
+      const progressBytes = Buffer.byteLength(progressFile.text, 'utf8')
+      const notes = noteHygiene(memoryFile.text, progressFile.text)
+      const health = healthReport({
+        now: Date.now(),
+        memory: memoryFile,
+        progress: progressFile,
+        rootMemory: rootMemoryFile,
+        todos: todosFile,
+        notes,
+        config,
+      })
       const sessions = (await listSessionFiles(join(state.dir, 'sessions'))).length
       const digest = state.digest ?? ''
       return {
@@ -3124,6 +3177,9 @@ export function apply(ctx, rawConfig) {
         sessions,
         memoryBytes,
         progressBytes,
+        memoryChars: health.memoryChars,
+        progressChars: health.progressChars,
+        rootMemoryChars: health.rootMemoryChars,
         digestChars: digest.length,
         digest: clip(digest, 4000),
         tracked: installed.has(agent) || installed.has(state.agent),
@@ -3136,6 +3192,8 @@ export function apply(ctx, rawConfig) {
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
         origin: state.origin ?? 'unknown',
         delegationDepth: state.delegationDepth ?? 0,
+        lastUpdateDays: health.lastUpdateDays,
+        warnings: health.warnings,
         notes,
       }
     },
@@ -3232,6 +3290,131 @@ function noteHygiene(memoryText, progressText) {
   }
 }
 
+/* ────────────────────────────── 健康面板（memory_status） ────────────────────────────── */
+
+/**
+ * 根 `MEMORY.md` 的注入配额：`DIGEST_SECTIONS` 里 rootMemory 段的固定配额（不随总预算缩放），
+ * 超过它就会被 `clipDoc` 裁掉，所以健康面板按同一个数字告警。
+ */
+const ROOT_MEMORY_HEALTH_LIMIT = DIGEST_SECTIONS.find((section) => section.key === 'rootMemory').quota
+
+/** 记忆条目的标准行首时间戳：`- YYYY-MM-DD HH:mm:ss `（`memory_note` 的写入格式）。 */
+const ENTRY_TIME = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /u
+
+/** 待办快照的更新时间行：与 `todoSnapshotForDigest()` 同一口径。 */
+const TODOS_TIME = /^- 更新：(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/mu
+
+/** 本地时间构造（与 `todoSnapshotForDigest()` 一致：不带时区偏移，按机器本地时区解析）。 */
+function localTimeMs(match) {
+  return new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+  ).getTime()
+}
+
+/**
+ * 文件末尾最后一条带标准时间戳的条目时间（ms）。
+ * 从后往前找：`memory_note` 是追加写入，最后一条才是「最近确认」的条目；找不到返回 null，
+ * 调用方再退回文件 mtime。
+ */
+function lastEntryTimestamp(text) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = ENTRY_TIME.exec(lines[i])
+    if (match !== null) return localTimeMs(match)
+  }
+  return null
+}
+
+/**
+ * 待办快照的更新时间（ms）：`- 更新：` 优先，解析不到退回 mtime；文件缺失/空返回 null（不告警）。
+ * 口径与 `todoSnapshotForDigest()` 相同（`docBody` 判空 + 同一行正则 + 同一本地时间解析）。
+ */
+function todosUpdatedAt(text, mtime) {
+  const body = String(text ?? '')
+  if (docBody(body) === '') return null
+  const match = TODOS_TIME.exec(body)
+  if (match !== null) return localTimeMs(match)
+  return Number.isFinite(mtime) ? mtime : null
+}
+
+/** 距今整天数：向下取整且不小于 0；拿不到时间返回 -1（R11：不用 null）。 */
+function ageDaysSince(at, now) {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return -1
+  return Math.max(0, Math.floor((now - at) / 86400000))
+}
+
+/** 同名键重复的提示文案：render 原行与 `warnings` 共用同一句，避免两处文案飘移。 */
+function duplicateTitleNotice(notes) {
+  const count = Number(notes?.duplicateTitleCount) || 0
+  if (count <= 0) return ''
+  const titles = Array.isArray(notes?.duplicateTitles) ? notes.duplicateTitles : []
+  return `同名键重复 ${count} 个（下次写该键只会覆盖一条，建议手工合并）：${titles.join('、')}`
+}
+
+/**
+ * `memory_status` 健康面板的纯计算：字符数 / 最近更新天数 / 告警列表。
+ * 告警顺序固定：根 `MEMORY.md` → `MEMORY.md` → `PROGRESS.md` → `TODOS.md` → 同名键重复。
+ *
+ * @param {{
+ *   now: number,
+ *   memory: {text: string, mtime: number|null, exists: boolean},
+ *   progress: {text: string, mtime: number|null, exists: boolean},
+ *   rootMemory: {text: string, mtime: number|null, exists: boolean},
+ *   todos: {text: string, mtime: number|null, exists: boolean},
+ *   notes: {duplicateTitleCount: number, duplicateTitles: string[]},
+ *   config: {maxInjectChars: number, historyReserveRatio: number, todoMaxAgeDays: number},
+ * }} input
+ */
+function healthReport({ now, memory, progress, rootMemory, todos, notes, config }) {
+  const memoryText = String(memory?.text ?? '')
+  const progressText = String(progress?.text ?? '')
+  const rootText = String(rootMemory?.text ?? '')
+  const memoryChars = memoryText.length
+  const progressChars = progressText.length
+  const rootMemoryChars = rootText.length
+  const lastUpdateDays = {
+    memory: memory?.exists ? ageDaysSince(lastEntryTimestamp(memoryText) ?? memory.mtime, now) : -1,
+    progress: progress?.exists ? ageDaysSince(lastEntryTimestamp(progressText) ?? progress.mtime, now) : -1,
+    // 根 MEMORY.md 是用户手写文件，没有统一条目格式，只按 mtime。
+    rootMemory: rootMemory?.exists ? ageDaysSince(rootMemory.mtime, now) : -1,
+  }
+  // 配额从当前 config 现算，不硬编码 8000 / 0.3：改了预算或历史保底，阈值必须跟着走。
+  const plan = planBudget(config.maxInjectChars, config.historyReserveRatio)
+  const limitOf = (key) => plan.sections.find((section) => section.key === key)?.limit ?? 0
+  const warnings = []
+  if (rootMemoryChars > ROOT_MEMORY_HEALTH_LIMIT) {
+    warnings.push(
+      `根 MEMORY.md ${rootMemoryChars} 字符，超过注入配额 ${ROOT_MEMORY_HEALTH_LIMIT}（超出部分会被裁剪，建议精简）`,
+    )
+  }
+  const memoryLimit = limitOf('memory')
+  if (memoryChars > memoryLimit) {
+    warnings.push(
+      `MEMORY.md ${memoryChars} 字符，超过注入配额 ${memoryLimit}（超出部分会被裁剪，建议归档或手工精简）`,
+    )
+  }
+  const progressLimit = limitOf('progress')
+  if (progressChars > progressLimit) {
+    warnings.push(
+      `PROGRESS.md ${progressChars} 字符，超过注入配额 ${progressLimit}（超出部分会被裁剪，建议归档或手工精简）`,
+    )
+  }
+  const todosAt = todosUpdatedAt(todos?.text, todos?.mtime)
+  if (todosAt !== null && (now - todosAt) / 86400000 > config.todoMaxAgeDays) {
+    warnings.push(
+      `TODOS.md 快照已过期（更新于 ${stamp(new Date(todosAt))}，超过 todoMaxAgeDays=${config.todoMaxAgeDays} 天）`,
+    )
+  }
+  const duplicateNotice = duplicateTitleNotice(notes)
+  if (duplicateNotice !== '') warnings.push(duplicateNotice)
+  return { memoryChars, progressChars, rootMemoryChars, lastUpdateDays, warnings }
+}
+
 function docHeader(target, state) {
   if (target === 'PROGRESS.md') {
     return [
@@ -3281,6 +3464,9 @@ export const __test = {
   upsertNoteEntry,
   normalizeTitle,
   noteHygiene,
+  healthReport,
+  lastEntryTimestamp,
+  todosUpdatedAt,
   pickEntries,
   clipIndexForDigest,
   snippetAround,

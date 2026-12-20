@@ -5577,6 +5577,623 @@ try {
     }
   })
 
+  /**
+   * 任务 3（`memory_status` 健康面板）夹具：走真实 apply() 注册工具，先等异步 install 把
+   * state 装好，再写夹具文件。顺序很重要：`ensureRoot()` 会给缺失的 MEMORY.md / PROGRESS.md
+   * 建骨架，所以「文件缺失 → -1」只能在 install 之后显式 rm 掉骨架造出来；mtime 也必须
+   * 写在安装期任何可能的写入之后才有意义。
+   */
+  const mountStatusPanel = async (name, { config: override = {}, files = {}, remove = [], mtimes = {} } = {}) => {
+    const cwd = join(root, `status-${name}`)
+    const dir = join(cwd, '.dsh-memory')
+    const tools = new Map()
+    const agent = {
+      id: `agent-status-${name}`,
+      session: {
+        id: `session-status-${name}`,
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(override))
+    let settled = false
+    for (let i = 0; i < 200 && !settled; i += 1) {
+      try {
+        settled = (await tools.get('memory_status').execute({}, { agent })).dir === dir
+      } catch {
+        /* 工具还没装好 state：稍等重试 */
+      }
+      if (!settled) await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    if (!settled) {
+      dispose()
+      throw new Error(`memory_status install did not settle for ${name}`)
+    }
+    for (const [rel, content] of Object.entries(files)) {
+      const path = join(cwd, rel)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    for (const rel of remove) await rm(join(cwd, rel), { force: true })
+    for (const [rel, when] of Object.entries(mtimes)) {
+      const at = when instanceof Date ? when : new Date(when)
+      await utimes(join(cwd, rel), at, at)
+    }
+    const status = () => tools.get('memory_status').execute({}, { agent })
+    const render = (result) =>
+      tools
+        .get('memory_status')
+        .output.render({}, result)
+        .map((part) => part.text)
+        .join('\n')
+    return { cwd, dir, tools, status, render, dispose }
+  }
+
+  const DAY_MS = 86400000
+  const pad2 = (n) => String(n).padStart(2, '0')
+  // 与 todoSnapshotForDigest() 同口径的本地时间戳：`- YYYY-MM-DD HH:mm:ss `
+  const localStamp = (ms) => {
+    const d = new Date(ms)
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+  }
+  // 精确造出 target 个字符的夹具文本（字符数 = string.length，不是 UTF-8 字节数）。
+  const fitChars = (prefix, target, filler = '甲') => prefix + filler.repeat(target - prefix.length)
+  // 数字断言要按“独立数字”匹配：`'12000'.includes('2000')` 这种子串假阳性不能算命中。
+  const hasNumber = (text, value) => new RegExp(`(?:^|\\D)${value}(?:\\D|$)`, 'u').test(text)
+  const ageLinesOf = (rendered) => rendered.split('\n').filter((line) => line.includes('天前'))
+
+  await test('memory_status health panel reports chars and update age, and stays quiet when healthy', async () => {
+    const now = Date.now()
+    const rootText = '# 根记忆（既有约定）\n\n- 工作区约定：根条目\n'
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 2.5 * DAY_MS)} [事实] 健康夹具：中文条目的字节数大于字符数`,
+      '',
+    ].join('\n')
+    const progressText = [
+      '# 任务进度',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [进度] 健康夹具：进度条目`,
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('healthy', {
+      files: {
+        'MEMORY.md': rootText,
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+      },
+      mtimes: {
+        'MEMORY.md': new Date(now - 3.5 * DAY_MS),
+        '.dsh-memory/MEMORY.md': new Date(now - 0.1 * DAY_MS),
+        '.dsh-memory/PROGRESS.md': new Date(now - 0.1 * DAY_MS),
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.deepEqual(result.warnings, [], 'a healthy workspace must report no warnings')
+      assert.equal(result.memoryChars, memoryText.length)
+      assert.equal(result.progressChars, progressText.length)
+      assert.equal(result.rootMemoryChars, rootText.length)
+      assert.equal(result.memoryBytes, Buffer.byteLength(memoryText, 'utf8'))
+      assert.equal(result.progressBytes, Buffer.byteLength(progressText, 'utf8'))
+      assert.ok(result.memoryChars < result.memoryBytes, 'chars must be string.length, distinct from UTF-8 bytes')
+      assert.deepEqual(result.lastUpdateDays, { memory: 2, progress: 1, rootMemory: 3 })
+      for (const days of Object.values(result.lastUpdateDays)) {
+        assert.ok(Number.isInteger(days), 'lastUpdateDays values must be integers (R11)')
+      }
+
+      const rendered = panel.render(result)
+      assert.doesNotMatch(rendered, /⚠ 健康提示/u, 'no warnings means no health line')
+      // 既有行与原文案全部保留
+      assert.ok(rendered.includes(`记忆目录：${result.dir}`))
+      assert.ok(rendered.includes(`MEMORY.md：${result.memoryBytes} 字节`))
+      assert.ok(rendered.includes(`PROGRESS.md：${result.progressBytes} 字节`))
+      assert.match(rendered, /注入方式：/u)
+      assert.ok(rendered.includes(`注入上下文：${result.digestChars} 字符`))
+      assert.match(rendered, /本会话：/u)
+      assert.match(rendered, /本会话归属：/u)
+      assert.ok(rendered.includes('—— 注入内容 ——'))
+      // 新增信息：三个字符数与三个最近更新天数都要露出来
+      const charLines = rendered.split('\n').filter((line) => line.includes('字符'))
+      for (const [label, count] of [
+        ['memoryChars', result.memoryChars],
+        ['progressChars', result.progressChars],
+        ['rootMemoryChars', result.rootMemoryChars],
+      ]) {
+        assert.ok(
+          charLines.some((line) => hasNumber(line, count)),
+          `render must show ${label} (${count}) on a line mentioning 字符`,
+        )
+      }
+      const ageLines = ageLinesOf(rendered)
+      assert.ok(ageLines.length >= 1, 'render must show lastUpdateDays')
+      for (const days of [2, 1, 3]) {
+        assert.ok(
+          ageLines.some((line) => new RegExp(`(?:^|\\D)${days} 天前`, 'u').test(line)),
+          `render must report ${days} 天前`,
+        )
+      }
+    } finally {
+      panel.dispose()
+    }
+  })
+
+  await test('memory_status warns only above the planBudget-derived memory and progress quotas', async () => {
+    const quotaConfig = { maxInjectChars: 4000, historyReserveRatio: 0.3 }
+    const plan = t.planBudget(4000, 0.3)
+    const memoryLimit = plan.sections.find((section) => section.key === 'memory').limit
+    const progressLimit = plan.sections.find((section) => section.key === 'progress').limit
+    // 锁住这是「当前 config 缩放后的配额」，不是默认 8000/0.3 的 1680 / 896
+    assert.ok(memoryLimit < 1680 && progressLimit < 896, 'fixture must use a smaller-than-default scaled quota')
+
+    const atLimit = await mountStatusPanel('quota-at-limit', {
+      config: quotaConfig,
+      files: {
+        '.dsh-memory/MEMORY.md': fitChars('# 长期记忆\n\n', memoryLimit),
+        '.dsh-memory/PROGRESS.md': fitChars('# 任务进度\n\n', progressLimit),
+      },
+    })
+    try {
+      const result = await atLimit.status()
+      assert.equal(result.memoryChars, memoryLimit)
+      assert.equal(result.progressChars, progressLimit)
+      assert.deepEqual(result.warnings, [], 'exactly at the quota must not warn (strictly greater)')
+    } finally {
+      atLimit.dispose()
+    }
+
+    const overLimit = await mountStatusPanel('quota-over-limit', {
+      config: quotaConfig,
+      files: {
+        '.dsh-memory/MEMORY.md': fitChars('# 长期记忆\n\n', memoryLimit + 1),
+        '.dsh-memory/PROGRESS.md': fitChars('# 任务进度\n\n', progressLimit + 1),
+      },
+    })
+    try {
+      const result = await overLimit.status()
+      assert.equal(result.memoryChars, memoryLimit + 1)
+      assert.equal(result.progressChars, progressLimit + 1)
+      assert.equal(
+        result.warnings.length,
+        2,
+        `expected memory + progress warnings, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /MEMORY\.md/u)
+      assert.doesNotMatch(result.warnings[0], /根 MEMORY\.md/u, 'memory quota warning must not be the root warning')
+      assert.ok(
+        hasNumber(result.warnings[0], memoryLimit),
+        `the memory warning must name the scaled quota ${memoryLimit}: ${result.warnings[0]}`,
+      )
+      assert.match(result.warnings[1], /PROGRESS\.md/u)
+      assert.ok(
+        hasNumber(result.warnings[1], progressLimit),
+        `the progress warning must name the scaled quota ${progressLimit}: ${result.warnings[1]}`,
+      )
+      const rendered = overLimit.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+      assert.ok(rendered.includes(result.warnings[1]))
+    } finally {
+      overLimit.dispose()
+    }
+  })
+
+  await test('memory_status warns when the workspace root MEMORY.md exceeds 2000 chars', async () => {
+    const over = await mountStatusPanel('root-over', {
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', 2001, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await over.status()
+      assert.equal(result.rootMemoryChars, 2001)
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected exactly the root warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /根 MEMORY\.md/u)
+      assert.ok(
+        hasNumber(result.warnings[0], 2000),
+        `root warning must name the 2000-char budget: ${result.warnings[0]}`,
+      )
+      const rendered = over.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+    } finally {
+      over.dispose()
+    }
+
+    const atCap = await mountStatusPanel('root-at-cap', {
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', 2000, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await atCap.status()
+      assert.equal(result.rootMemoryChars, 2000)
+      assert.deepEqual(result.warnings, [], 'exactly 2000 chars must not warn (strictly greater)')
+    } finally {
+      atCap.dispose()
+    }
+  })
+
+  await test('memory_status warns when TODOS.md outlives todoMaxAgeDays and falls back to mtime', async () => {
+    const now = Date.now()
+    const todoConfig = { todoMaxAgeDays: 3 }
+    const snapshot = (stampLine) =>
+      [
+        '# 当前待办',
+        '',
+        '- 会话：session-old',
+        ...(stampLine === null ? [] : [stampLine]),
+        '',
+        '- [ ] 待办条目',
+        '',
+      ].join('\n')
+
+    const staleStamp = await mountStatusPanel('todos-stale-stamp', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(`- 更新：${localStamp(now - 5.5 * DAY_MS)}`) },
+    })
+    try {
+      const result = await staleStamp.status()
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected only the TODOS warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /TODOS\.md/u)
+      assert.match(result.warnings[0], /过期/u)
+      const rendered = staleStamp.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+    } finally {
+      staleStamp.dispose()
+    }
+
+    const freshStamp = await mountStatusPanel('todos-fresh-stamp', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(`- 更新：${localStamp(now - 1.5 * DAY_MS)}`) },
+    })
+    try {
+      const result = await freshStamp.status()
+      assert.deepEqual(result.warnings, [], 'a snapshot newer than todoMaxAgeDays must not warn')
+    } finally {
+      freshStamp.dispose()
+    }
+
+    const staleMtime = await mountStatusPanel('todos-stale-mtime', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(null) },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 5.5 * DAY_MS) },
+    })
+    try {
+      const result = await staleMtime.status()
+      assert.equal(result.warnings.length, 1, 'an unstamped snapshot must fall back to its mtime')
+      assert.match(result.warnings[0], /TODOS\.md/u)
+      assert.match(result.warnings[0], /过期/u)
+    } finally {
+      staleMtime.dispose()
+    }
+
+    const freshMtime = await mountStatusPanel('todos-fresh-mtime', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(null) },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 1.5 * DAY_MS) },
+    })
+    try {
+      const result = await freshMtime.status()
+      assert.deepEqual(result.warnings, [], 'a fresh mtime fallback must not warn')
+    } finally {
+      freshMtime.dispose()
+    }
+
+    const empty = await mountStatusPanel('todos-empty', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': '' },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 5.5 * DAY_MS) },
+    })
+    try {
+      const result = await empty.status()
+      assert.deepEqual(result.warnings, [], 'an empty TODOS.md must not warn even with an old mtime')
+    } finally {
+      empty.dispose()
+    }
+  })
+
+  await test('memory_status reports duplicate titles in warnings and keeps the original render line', async () => {
+    const now = Date.now()
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [事实] 部署流程：旧的三步`,
+      `- ${localStamp(now - 1.1 * DAY_MS)} [事实] 部署流程：新的两步`,
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('duplicates', {
+      files: { '.dsh-memory/MEMORY.md': memoryText },
+    })
+    try {
+      const result = await panel.status()
+      assert.equal(result.notes.duplicateTitleCount, 1)
+      assert.deepEqual(result.notes.duplicateTitles, ['MEMORY.md：部署流程（2 条）'])
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected only the duplicate warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /同名键重复 1 个/u)
+      assert.match(result.warnings[0], /部署流程/u)
+      assert.match(
+        result.warnings[0],
+        /下次写该键只会覆盖一条，建议手工合并/u,
+        'the warning must reuse the existing duplicate-title wording',
+      )
+      const rendered = panel.render(result)
+      // 原有那行保留原文案
+      assert.match(
+        rendered,
+        /同名键重复 1 个（下次写该键只会覆盖一条，建议手工合并）：MEMORY\.md：部署流程（2 条）/u,
+      )
+      const lines = rendered.split('\n')
+      assert.equal(lines.at(-1), `⚠ 健康提示：${result.warnings[0]}`)
+      assert.equal((rendered.match(/⚠ 健康提示：/gu) ?? []).length, 1)
+    } finally {
+      panel.dispose()
+    }
+  })
+
+  await test('memory_status lastUpdateDays uses the last entry stamp, mtime fallback and -1 when missing', async () => {
+    const now = Date.now()
+    const rootText = '# 根记忆\n\n- 根条目\n'
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [事实] 最近写入：第一条`,
+      `- ${localStamp(now - 5.5 * DAY_MS)} [事实] 更旧：最后一条`,
+      '',
+    ].join('\n')
+    const progressText = '# 任务进度\n\n这条进度没有标准时间戳，只能退回文件 mtime。\n'
+    const panel = await mountStatusPanel('last-update', {
+      files: {
+        'MEMORY.md': rootText,
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+      },
+      mtimes: {
+        'MEMORY.md': new Date(now - 2.5 * DAY_MS),
+        '.dsh-memory/MEMORY.md': new Date(now - 0.5 * DAY_MS),
+        '.dsh-memory/PROGRESS.md': new Date(now - 4.5 * DAY_MS),
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.deepEqual(
+        result.lastUpdateDays,
+        { memory: 5, progress: 4, rootMemory: 2 },
+        'memory/progress use the last entry stamp (not mtime, not the first/newest entry); root uses mtime',
+      )
+      assert.equal(result.memoryChars, memoryText.length)
+      assert.equal(result.progressChars, progressText.length)
+      assert.equal(result.rootMemoryChars, rootText.length)
+      assert.deepEqual(result.warnings, [])
+    } finally {
+      panel.dispose()
+    }
+
+    const missing = await mountStatusPanel('last-update-missing', {
+      remove: ['.dsh-memory/MEMORY.md', '.dsh-memory/PROGRESS.md'],
+    })
+    try {
+      const result = await missing.status()
+      assert.deepEqual(
+        result.lastUpdateDays,
+        { memory: -1, progress: -1, rootMemory: -1 },
+        'missing files must report -1, never null (R11)',
+      )
+      for (const value of Object.values(result.lastUpdateDays)) {
+        assert.ok(Number.isInteger(value), 'lastUpdateDays must be integers (R11)')
+        assert.notEqual(value, null)
+      }
+      assert.equal(result.memoryChars, 0)
+      assert.equal(result.progressChars, 0)
+      assert.equal(result.rootMemoryChars, 0)
+      assert.equal(result.memoryBytes, 0)
+      assert.equal(result.progressBytes, 0)
+      assert.deepEqual(result.warnings, [])
+    } finally {
+      missing.dispose()
+    }
+  })
+
+  await test('memory_status output schema declares the health fields without union or null types', () => {
+    const registered = []
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          registered.push(definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    try {
+      const status = registered.find((definition) => definition.name === 'memory_status')
+      assert.ok(status, 'memory_status must be registered')
+      const schema = status.output.schema
+      assert.equal(schema.additionalProperties, false)
+      const existingFields = [
+        'dir',
+        'sessions',
+        'memoryBytes',
+        'progressBytes',
+        'digestChars',
+        'digest',
+        'tracked',
+        'capture',
+        'session',
+        'file',
+        'bufferHuman',
+        'eventCount',
+        'injectMode',
+        'query',
+        'origin',
+        'delegationDepth',
+        'notes',
+      ]
+      for (const field of existingFields) {
+        assert.ok(field in schema.properties, `${field} must stay in output.schema.properties`)
+        assert.ok(schema.required.includes(field), `${field} must stay in output.schema.required`)
+      }
+      const newFields = ['memoryChars', 'progressChars', 'rootMemoryChars', 'lastUpdateDays', 'warnings']
+      for (const field of newFields) {
+        assert.ok(field in schema.properties, `${field} must be declared in output.schema.properties`)
+        assert.ok(schema.required.includes(field), `${field} must be listed in output.schema.required`)
+      }
+      assert.deepEqual(schema.properties.memoryChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.progressChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.rootMemoryChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.lastUpdateDays, {
+        type: 'object',
+        additionalProperties: false,
+        required: ['memory', 'progress', 'rootMemory'],
+        properties: {
+          memory: { type: 'integer' },
+          progress: { type: 'integer' },
+          rootMemory: { type: 'integer' },
+        },
+      })
+      assert.deepEqual(schema.properties.warnings, { type: 'array', items: { type: 'string' } })
+
+      // R11：只用基础类型，不能出现 union type / anyOf / null（provider 校验会直接拒绝）
+      const walk = (node, path) => {
+        if (node === null || typeof node !== 'object') return
+        if (Array.isArray(node)) {
+          node.forEach((item, index) => walk(item, `${path}[${index}]`))
+          return
+        }
+        for (const key of ['anyOf', 'oneOf', 'allOf', 'not']) {
+          assert.ok(!(key in node), `${path} must not use ${key} (R11: base types only)`)
+        }
+        assert.ok(!('nullable' in node), `${path} must not use nullable (R11: base types only)`)
+        if ('type' in node) {
+          assert.equal(typeof node.type, 'string', `${path}.type must be a single base type, not a union`)
+          assert.ok(
+            ['object', 'array', 'string', 'integer', 'number', 'boolean'].includes(node.type),
+            `${path}.type ${node.type} must be a base JSON Schema type`,
+          )
+        }
+        for (const [key, value] of Object.entries(node)) walk(value, `${path}.${key}`)
+      }
+      walk(schema, 'output.schema')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_status health warnings keep the fixed order and render one joined line', async () => {
+    const now = Date.now()
+    const quotaConfig = { maxInjectChars: 4000, historyReserveRatio: 0.3, todoMaxAgeDays: 3 }
+    const plan = t.planBudget(4000, 0.3)
+    const memoryLimit = plan.sections.find((section) => section.key === 'memory').limit
+    const progressLimit = plan.sections.find((section) => section.key === 'progress').limit
+    const dupStamp = localStamp(now - 1.5 * DAY_MS)
+    const memoryPrefix = [
+      '# 长期记忆',
+      '',
+      `- ${dupStamp} [事实] 重复键：第一条`,
+      `- ${dupStamp} [事实] 重复键：第二条`,
+      '',
+    ].join('\n')
+    const memoryText = fitChars(memoryPrefix, memoryLimit + 60)
+    const progressText = fitChars('# 任务进度\n\n', progressLimit + 60)
+    const todosText = [
+      '# 当前待办',
+      '',
+      '- 会话：session-old',
+      `- 更新：${localStamp(now - 5.5 * DAY_MS)}`,
+      '',
+      '- [ ] 待办条目',
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('all-warnings', {
+      config: quotaConfig,
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', 2001, '乙'),
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+        '.dsh-memory/TODOS.md': todosText,
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.equal(result.notes.duplicateTitleCount, 1)
+      assert.equal(
+        result.warnings.length,
+        5,
+        `expected all five warnings, got ${JSON.stringify(result.warnings, null, 2)}`,
+      )
+      for (const warning of result.warnings) {
+        assert.equal(typeof warning, 'string')
+        assert.ok(warning.length > 0)
+      }
+      // 固定顺序：根 MEMORY.md → MEMORY.md → PROGRESS.md → TODOS.md → 同名键重复
+      assert.match(result.warnings[0], /根 MEMORY\.md/u)
+      assert.ok(hasNumber(result.warnings[0], 2000))
+      assert.match(result.warnings[1], /MEMORY\.md/u)
+      assert.doesNotMatch(result.warnings[1], /根 MEMORY\.md/u)
+      assert.ok(hasNumber(result.warnings[1], memoryLimit))
+      assert.match(result.warnings[2], /PROGRESS\.md/u)
+      assert.ok(hasNumber(result.warnings[2], progressLimit))
+      assert.match(result.warnings[3], /TODOS\.md/u)
+      assert.match(result.warnings[3], /过期/u)
+      assert.match(result.warnings[4], /同名键重复 1 个/u)
+      assert.match(result.warnings[4], /重复键/u)
+
+      const rendered = panel.render(result)
+      const lines = rendered.split('\n')
+      // 末尾只追加一行，前缀与分隔符固定
+      assert.equal(lines.at(-1), `⚠ 健康提示：${result.warnings.join('；')}`)
+      assert.equal((rendered.match(/⚠ 健康提示：/gu) ?? []).length, 1)
+      // 既有行与原文案仍在
+      assert.ok(rendered.includes(`MEMORY.md：${result.memoryBytes} 字节`))
+      assert.ok(rendered.includes(`PROGRESS.md：${result.progressBytes} 字节`))
+      assert.match(
+        rendered,
+        /同名键重复 1 个（下次写该键只会覆盖一条，建议手工合并）：MEMORY\.md：重复键（2 条）/u,
+      )
+      assert.match(rendered, /本会话归属：/u)
+    } finally {
+      panel.dispose()
+    }
+  })
+
   await test('T4b docs do not contradict the implementation', async () => {
     // 文档与实现漂移是本批问题的重灾区：CONFIG 里那两句（“任何情况下都不写”“取不到时
     // 退回 agent 树”）与实际判据正好相反，用户照着排查会被带偏。这类矛盾只能靠
