@@ -1718,6 +1718,69 @@ try {
     )
   })
 
+  await test('onDemand pickers filter by distinct hits, skip pinned entries and respect char limits', () => {
+    const memory = [
+      '- 2026-12-01 10:00:00 [事实] 登录限流：登录接口使用滑动窗口限流',
+      '- 2026-12-02 10:00:00 [事实] 登录样式：按钮颜色调整',
+      '- 2026-12-03 10:00:00 [偏好] ★ 核心偏好：始终用中文回答',
+    ].join('\n')
+    const picked = t.pickOnDemandEntries(memory, '登录 限流', { minHits: 2, charLimit: 500, pinnedTitles: [] })
+    assert.equal(picked.total, 1, 'only the entry matching both distinct terms passes minHits=2')
+    assert.equal(picked.shown, 1)
+    assert.match(picked.text, /滑动窗口限流/u)
+    assert.doesNotMatch(picked.text, /核心偏好/u, 'pinned entries are handled by the reserve, not matched entries')
+
+    const loose = t.pickOnDemandEntries(memory, '登录 限流', { minHits: 1, charLimit: 500, pinnedTitles: [] })
+    assert.equal(loose.total, 2, 'minHits=1 also admits the one-term login style entry')
+    assert.doesNotMatch(loose.text, /核心偏好/u)
+
+    const lines = [
+      '- 2026-12-01 old-session：数据库迁移连接池报错',
+      '- 2026-12-02 new-session：登录限流调整',
+    ].join('\n')
+    const linePick = t.pickOnDemandLines(lines, '数据库 连接池', { minHits: 2, charLimit: 500, unit: '个会话' })
+    assert.equal(linePick.total, 1)
+    assert.match(linePick.text, /old-session/u, 'a matching old index line is kept even when it is not at the tail')
+    assert.doesNotMatch(linePick.text, /new-session/u)
+    const tiny = t.pickOnDemandLines(lines, '数据库 连接池', { minHits: 1, charLimit: 20, unit: '个会话' })
+    assert.ok(tiny.text.length <= 20)
+
+    const root = [
+      '# 项目记忆',
+      '',
+      '## 部署',
+      '- 部署脚本在 scripts/deploy.sh',
+      '',
+      '## 部署流程',
+      '- 运行 npm run build 后部署',
+      '- 上传到服务器',
+    ].join('\n')
+    const sec = t.pickOnDemandSections(t.stripScaffoldHeader(root), '部署 脚本', { minHits: 2, charLimit: 500 })
+    assert.equal(sec.total, 1)
+    assert.match(sec.text, /^## 部署/mu)
+    assert.match(sec.text, /scripts\/deploy\.sh/u)
+    assert.doesNotMatch(sec.text, /npm run build/u)
+
+    const todoText = [
+      '# 当前待办',
+      '- 更新：2026-12-13 16:21:17',
+      '- [x] 已完成',
+      '- [~] 进行中项（进行中）',
+      '- [ ] 待办项',
+    ].join('\n')
+    const todoLine = t.formatOnDemandTodoLine(todoText, {
+      now: new Date('2026-12-25T00:00:00').getTime(),
+      maxAgeDays: 7,
+    })
+    assert.match(todoLine, /未完成 2 项，进行中 1 项/u)
+    assert.match(todoLine, /已过期/u)
+    const doneLine = t.formatOnDemandTodoLine('- 更新：2026-12-13 16:21:17\n- [x] 已完成\n- [x] 也完成', {
+      now: new Date('2026-12-13T17:00:00').getTime(),
+      maxAgeDays: 7,
+    })
+    assert.match(doneLine, /全部完成（2 项）/u)
+  })
+
   await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
     const entries = [
       `- 条目1 ${'内'.repeat(95)}`,

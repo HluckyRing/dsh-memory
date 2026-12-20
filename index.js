@@ -648,6 +648,160 @@ function pickEntries(
 }
 
 /**
+ * onDemand：只从条目里挑命中词数 >= minHits 的条目（钉住条目已由常驻小抄处理，这里排除）。
+ * 复用 pickEntries() 的裁剪/份额/省略标记逻辑，仅把候选集先收敛到命中条目。
+ */
+function pickOnDemandEntries(body, query, { minHits = 1, charLimit = 0, pinnedTitles = [] } = {}) {
+  const terms = queryTerms(query)
+  const limit = Number.isFinite(Number(charLimit)) ? Math.max(0, Math.trunc(Number(charLimit))) : 0
+  if (limit <= 0 || terms.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const entries = splitMemoryEntries(String(body ?? ''))
+  const scored = entries
+    .map((entry, index) => {
+      const hits = scoreTerms(entry, terms)
+      const normalized = hits === 0 ? 0 : hits / Math.log2(entry.length + 2)
+      return { entry, index, hits, normalized }
+    })
+    .filter((item) => item.hits >= minHits && !entryIsPinned(item.entry, pinnedTitles))
+    .sort((a, b) => b.normalized - a.normalized || a.index - b.index)
+  if (scored.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const picked = pickEntries(scored.map((item) => item.entry).join('\n'), query, {
+    charLimit: limit,
+    keepHead: 0,
+    keepTail: 0,
+    scoreLimit: scored.length,
+    pinnedTitles: [],
+  })
+  const omitted = Math.max(0, Math.min(scored.length, Number(picked.omitted) || 0))
+  const shown = Math.max(0, scored.length - omitted)
+  if (shown === 0) return { text: '', total: scored.length, shown: 0, nextScore: scored[0]?.normalized ?? 0 }
+  const nextScore = omitted > 0 ? scored[scored.length - omitted]?.normalized ?? 0 : 0
+  return { text: picked.text, total: scored.length, shown, nextScore }
+}
+
+/** onDemand：逐行打分，只保留命中词数 >= minHits 的行，整段不超过 charLimit。 */
+function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '条' } = {}) {
+  const terms = queryTerms(query)
+  const limit = Number.isFinite(Number(charLimit)) ? Math.max(0, Math.trunc(Number(charLimit))) : 0
+  if (limit <= 0 || terms.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const scored = String(text ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .map((line, index) => ({ line, index, hits: scoreTerms(line, terms) }))
+    .filter((item) => item.hits >= minHits)
+    .sort((a, b) => b.hits - a.hits || a.index - b.index)
+  if (scored.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const markerOf = (count) => `…（另有 ${count} ${unit}未展示，可用 memory_search 检索）…`
+  const out = []
+  let used = 0
+  for (let i = 0; i < scored.length; i += 1) {
+    const gap = out.length > 0 ? 1 : 0
+    const remainingAfter = scored.length - i - 1
+    const reserve = remainingAfter > 0 ? 1 + markerOf(remainingAfter).length : 0
+    const room = limit - used - gap - reserve
+    if (room <= 0) break
+    const line = scored[i].line.length <= room ? scored[i].line : clip(scored[i].line, Math.max(0, room - 1))
+    if (line === '') break
+    out.push(line)
+    used += gap + line.length
+  }
+  let omitted = scored.length - out.length
+  if (omitted > 0) {
+    let marker = markerOf(omitted)
+    while (out.length > 0 && used + 1 + marker.length > limit) {
+      const removed = out.pop()
+      used -= removed.length + (out.length > 0 ? 1 : 0)
+      omitted += 1
+      marker = markerOf(omitted)
+    }
+    if (out.length === 0 ? marker.length <= limit : used + 1 + marker.length <= limit) {
+      out.push(marker)
+    }
+  }
+  const shown = scored.length - omitted
+  if (shown === 0) return { text: '', total: scored.length, shown: 0, nextScore: scored[0]?.hits ?? 0 }
+  return { text: out.join('\n'), total: scored.length, shown, nextScore: scored[shown]?.hits ?? 0 }
+}
+
+/** onDemand：根 MEMORY.md 按 `##` 小节过滤；无 `##` 时整份算一个小节；节内只留命中行。 */
+function pickOnDemandSections(text, query, { minHits = 1, charLimit = 0 } = {}) {
+  const terms = queryTerms(query)
+  const limit = Number.isFinite(Number(charLimit)) ? Math.max(0, Math.trunc(Number(charLimit))) : 0
+  if (limit <= 0 || terms.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const source = String(text ?? '').replace(/\r\n?/gu, '\n')
+  const raw = []
+  let current = { heading: '', lines: [] }
+  for (const line of source.split('\n')) {
+    if (/^##\s+/u.test(line)) {
+      if (current.heading !== '' || current.lines.some((item) => item.trim() !== '')) raw.push(current)
+      current = { heading: line.trim(), lines: [] }
+    } else {
+      current.lines.push(line)
+    }
+  }
+  if (current.heading !== '' || current.lines.some((item) => item.trim() !== '')) raw.push(current)
+  const matched = []
+  raw.forEach((section, index) => {
+    const bodyLines = section.lines.filter((line) => line.trim() !== '')
+    const hits = scoreTerms([section.heading, ...bodyLines].join('\n'), terms)
+    if (hits < minHits) return
+    const hitLines = bodyLines.filter((line) => scoreTerms(line, terms) >= 1)
+    const kept = hitLines.length > 0 ? hitLines : bodyLines.slice(0, 1)
+    const block = section.heading === '' ? kept.join('\n') : `${section.heading}\n${kept.join('\n')}`
+    matched.push({ block, index, hits })
+  })
+  if (matched.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  matched.sort((a, b) => b.hits - a.hits || a.index - b.index)
+  const markerOf = (count) => `…（另有 ${count} 个小节未展示，可用 memory_search 检索）…`
+  const out = []
+  let used = 0
+  for (let i = 0; i < matched.length; i += 1) {
+    const gap = out.length > 0 ? 2 : 0
+    const remainingAfter = matched.length - i - 1
+    const reserve = remainingAfter > 0 ? 2 + markerOf(remainingAfter).length : 0
+    const room = limit - used - gap - reserve
+    if (room <= 0) break
+    const block = matched[i].block.length <= room ? matched[i].block : clip(matched[i].block, Math.max(0, room - 1))
+    if (block === '') break
+    out.push(block)
+    used += gap + block.length
+  }
+  let omitted = matched.length - out.length
+  if (omitted > 0) {
+    let marker = markerOf(omitted)
+    while (out.length > 0 && used + 2 + marker.length > limit) {
+      const removed = out.pop()
+      used -= removed.length + (out.length > 0 ? 2 : 0)
+      omitted += 1
+      marker = markerOf(omitted)
+    }
+    if (out.length === 0 ? marker.length <= limit : used + 2 + marker.length <= limit) {
+      out.push(marker)
+    }
+  }
+  const shown = matched.length - omitted
+  if (shown === 0) return { text: '', total: matched.length, shown: 0, nextScore: matched[0]?.hits ?? 0 }
+  return { text: out.join('\n\n'), total: matched.length, shown, nextScore: matched[shown]?.hits ?? 0 }
+}
+
+/** 待办快照的 onDemand 一行摘要：不注入整份清单。 */
+function formatOnDemandTodoLine(text, { now = Date.now(), maxAgeDays = 7 } = {}) {
+  const body = docBody(text)
+  if (body === '') return ''
+  const items = body.split(/\r?\n/u).filter((line) => /^- \[[ x~]\] /u.test(line))
+  if (items.length === 0) return `待办：${clip(collapse(body), 80)}`
+  const pending = items.filter((line) => !line.startsWith('- [x]'))
+  if (pending.length === 0) return `待办：全部完成（${items.length} 项）。`
+  const inProgress = items.filter((line) => line.startsWith('- [~]')).length
+  const updated = todosUpdatedAt(text)
+  const stale = updated !== null && maxAgeDays >= 0 && (now - updated) / 86400000 > maxAgeDays
+  const stampText = updated !== null ? `更新于 ${dayStamp(new Date(updated))}${stale ? '，已过期' : ''}` : ''
+  const detail = inProgress > 0 ? `未完成 ${pending.length} 项，进行中 ${inProgress} 项` : `未完成 ${pending.length} 项`
+  return `待办：${detail}${stampText === '' ? '' : `（${stampText}）`}。`
+}
+
+/**
  * 索引注入：保留表头 + 从**尾部**（最新会话）往前装，装不下的旧行折叠成一行提示。
  * 索引是按时间正序追加的，用 clipDoc 会先保最旧的行，与"发现最近历史"的目的相反。
  * 额度语义：表头与条目**共享** `limit`（`size` 从表头长度起算），但表头属于既有契约、
@@ -3963,6 +4117,10 @@ export const __test = {
   lastEntryTimestamp,
   todosUpdatedAt,
   pickEntries,
+  pickOnDemandEntries,
+  pickOnDemandLines,
+  pickOnDemandSections,
+  formatOnDemandTodoLine,
   clipIndexForDigest,
   snippetAround,
   escapeMemoryTags,
