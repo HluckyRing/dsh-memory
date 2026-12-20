@@ -840,12 +840,12 @@ function buildOnDemandReserve({
   const pinned = []
   for (const entry of [...memoryEntries, ...progressEntries]) {
     if (!entryIsPinned(entry, pinnedTitles)) continue
-    const line = `- ${collapse(String(entry).replace(/^- /u, ''))}`
+    const line = `- ${escapeMemoryTags(collapse(String(entry).replace(/^- /u, '')))}`
     if (line !== '- ' && !pinned.includes(line)) pinned.push(line)
   }
   const hint = `记忆提示：本工作区有 ${Math.max(0, Number(totalMemories) || 0)} 条记忆；需要时调 memory_search。`
   const baseLines = [hint]
-  if (todoLine !== '') baseLines.push(todoLine)
+  if (todoLine !== '') baseLines.push(escapeMemoryTags(todoLine))
   const frameCost = ondemandFrameHtml('').length
   const noMatchCost = ONDEMAND_NO_MATCH_HINT.length + 1
   const bodyLimit = Math.max(0, ONDEMAND_NO_MATCH_CAP - frameCost - noMatchCost)
@@ -890,7 +890,7 @@ function buildOnDemandReserve({
 
 /** 无命中时的装配：常驻小抄 + 可选兜底摘要；整块受 300 / 1000 上限约束。 */
 function buildOnDemandNoMatch({ reserveText = '', recapName = '', recapBody = '' } = {}) {
-  const reserve = String(reserveText ?? '')
+  const reserve = escapeMemoryTags(String(reserveText ?? ''))
   if (reserve === '') return { body: '', fallback: '', fallbackChars: 0 }
   const body = String(recapBody ?? '')
   if (body === '') return { body: reserve, fallback: '', fallbackChars: 0 }
@@ -898,7 +898,7 @@ function buildOnDemandNoMatch({ reserveText = '', recapName = '', recapBody = ''
   const room =
     ONDEMAND_FALLBACK_CAP - ondemandFrameHtml('').length - reserve.length - 2 - heading.length - 1
   if (room < MIN_SECTION_CHARS) return { body: reserve, fallback: '', fallbackChars: 0 }
-  const clipped = clipDoc(body, room)
+  const clipped = clipDoc(escapeMemoryTags(body), room)
   if (clipped === '') return { body: reserve, fallback: '', fallbackChars: 0 }
   const block = `${heading}\n${clipped}`
   return { body: `${reserve}\n\n${block}`, fallback: 'recap', fallbackChars: block.length }
