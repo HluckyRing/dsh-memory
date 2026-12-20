@@ -1416,7 +1416,7 @@ git commit -m "feat(memory): memory_status 输出 onDemand 注入诊断摘要"
 在「配置」示例的 `injectMode` 行注释改为：
 
 ```yaml
-    injectMode: onDemand       # relevance=按相关度挑历史（默认）；recent=固定最近会话；onDemand=全量按需检索
+    injectMode: relevance      # relevance=按相关度挑历史（默认）；recent=固定最近会话；onDemand=全量按需检索
 ```
 
 把「### 注入方式：recent 与 relevance」小节标题改为：
