@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-memory-selftest-'))
 const workspace = join(root, 'workspace-demo')
@@ -1390,7 +1390,7 @@ try {
     const dispose = mod.apply(fakeCtx, {})
     try {
       const names = registered.map((definition) => definition.name).sort()
-      assert.deepEqual(names, ['memory_note', 'memory_search', 'memory_status'])
+      assert.deepEqual(names, ['memory_compact', 'memory_note', 'memory_search', 'memory_status'])
       for (const definition of registered) {
         assert.equal(definition.parameters?.type, 'object', `${definition.name}: parameters must be wrapped`)
         assert.equal(typeof definition.parameters.properties, 'object', `${definition.name}: properties required`)
@@ -1421,6 +1421,123 @@ try {
       assert.deepEqual(note.parameters.required, ['text'])
       assert.equal(note.parameters.properties.text.type, 'string')
       assert.deepEqual(note.parameters.properties.kind.enum.includes('decision'), true)
+    } finally {
+      dispose()
+    }
+  })
+
+  /**
+   * 任务 8：工具 description 是给模型看的「判据」，这里锁死必须出现的语义关键词
+   * （title 冒号规范化 / 多词检索口径 / Triggers 保留），不锁整句措辞。
+   */
+  const captureTask8ToolDefinitions = () => {
+    const registered = new Map()
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          registered.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    return { registered, dispose }
+  }
+
+  await test('memory_note description documents the title colon rule and examples', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const note = registered.get('memory_note')
+      assert.ok(note !== undefined, 'memory_note must be registered')
+      // 原有语义一条都不能少：title 是键 / 同名覆盖 / text 是结论 / reason 是依据 / Triggers
+      assert.match(note.description, /keyed by that title/iu, 'title-as-key semantics must stay')
+      assert.match(note.description, /REPLACES the previous entry/iu, 'same-title-replaces semantics must stay')
+      assert.match(note.description, /conclusion/iu, 'text=conclusion semantics must stay')
+      assert.match(note.description, /evidence/iu, 'reason=evidence semantics must stay')
+      assert.match(note.description, /workspace memory/iu, 'memory_note trigger must stay')
+      assert.match(note.description, /remember this/iu, 'memory_note trigger must stay')
+      // title 不要含 `：` / `:`，写入时规范化为 `-`（避免撞键）
+      assert.match(note.description, /`?：`?\s*\/\s*`?:`?/u, 'must mention both full-width and ASCII colons')
+      assert.match(
+        note.description,
+        /(?:free of|do not (?:include|use)|don't (?:include|use)|must not (?:contain|include)|without|avoid|不要含|避免)[^.]{0,40}(?:：|:)/iu,
+        'must tell the model to keep colons out of title',
+      )
+      assert.match(note.description, /normali[sz]\w*[^.]{0,60}`?-`?/iu, 'must say colons are normalized to -')
+      assert.match(note.description, /collid\w*|collision|撞键/iu, 'must explain the key-collision risk')
+      // 两个例子
+      assert.match(note.description, /默认值翻转\s*→\s*decision/u, 'decision example must be present')
+      assert.match(note.description, /分支状态\s*\/\s*做到哪了\s*→\s*progress/u, 'progress example must be present')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_note title parameter description documents the colon rule', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const note = registered.get('memory_note')
+      const title = note?.parameters?.properties?.title
+      assert.ok(title !== undefined, 'memory_note must keep its title parameter')
+      assert.equal(title.type, 'string', 'title must stay a string parameter')
+      // 其余语义不改：title 是条目键、省略即只追加
+      assert.match(title.description, /entry key/iu, 'title-as-entry-key must stay')
+      assert.match(title.description, /Omit it for append-only notes/iu, 'append-only semantics must stay')
+      // 同步补冒号判据
+      assert.match(title.description, /`?：`?\s*\/\s*`?:`?/u, 'title parameter must mention both colons')
+      assert.match(title.description, /normali[sz]\w*/iu, 'title parameter must say colons are normalized')
+      assert.match(title.description, /collid\w*|collision|撞键/iu, 'title parameter must mention key collisions')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_search description documents multi-word scoring and drops literal keyword', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const search = registered.get('memory_search')
+      assert.ok(search !== undefined, 'memory_search must be registered')
+      // 用途说明与 Triggers 保留
+      assert.match(search.description, /cross-session text memory/iu, 'search purpose must stay')
+      assert.match(search.description, /<dsh_memory>/u, 'the injected-block escape hatch must stay')
+      assert.match(search.description, /earlier decision/iu, 'search use-case must stay')
+      assert.match(search.description, /recall from workspace memory/iu, 'memory_search trigger must stay')
+      // 与任务 2 实际行为一致的多词检索口径
+      assert.match(
+        search.description,
+        /multi-word|space-separated|multiple (?:words|terms)/iu,
+        'must describe multi-word queries',
+      )
+      assert.match(search.description, /terms?\b/iu, 'must describe query terms')
+      assert.match(search.description, /scor(?:e|ed|ing)/iu, 'must describe relevance scoring')
+      assert.match(search.description, /round[- ]?robin|rotat/iu, 'must describe round-robin merge across files')
+      assert.doesNotMatch(search.description, /literal keyword/iu, 'must no longer claim literal-keyword-only search')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_search query parameter description documents multi-word matching', () => {
+    const { registered, dispose } = captureTask8ToolDefinitions()
+    try {
+      const search = registered.get('memory_search')
+      const query = search?.parameters?.properties?.query
+      assert.ok(query !== undefined, 'memory_search must keep its query parameter')
+      assert.equal(query.type, 'string', 'query must stay a string parameter')
+      assert.doesNotMatch(query.description, /^Literal keyword/u, 'query description must not open with literal keyword')
+      assert.doesNotMatch(query.description, /Literal keyword or short phrase/iu, 'the old literal phrase must be gone')
+      assert.doesNotMatch(query.description, /literal keyword/iu, 'must no longer claim literal keyword')
+      assert.match(
+        query.description,
+        /multi-word|space-separated|multiple (?:words|terms)/iu,
+        'query description must describe multi-word queries',
+      )
+      assert.match(query.description, /terms?\b|words?\b/iu, 'query description must mention terms/words')
+      assert.match(query.description, /case-insensitive/iu, 'case-insensitive must stay documented')
+      assert.match(query.description, /scor|relevan/iu, 'query description must mention relevance scoring')
     } finally {
       dispose()
     }
@@ -1903,6 +2020,199 @@ try {
     }
   })
 
+  await test('normalizeTitle folds whitespace and replaces full-width and half-width colons with -', () => {
+    assert.equal(typeof t.normalizeTitle, 'function', 'normalizeTitle must be exported on __test')
+    // 全角冒号是撞键的根源：条目行解析器在第一个冒号处截断，标题里混进冒号就会被读成另一个键。
+    assert.equal(t.normalizeTitle('截图提问确认态：代码审查修复完成'), '截图提问确认态-代码审查修复完成')
+    // 全角、半角冒号统一成同一个 `-`，两种写法不会各写一条。
+    assert.equal(t.normalizeTitle('发布:检查：清单'), '发布-检查-清单')
+    // 先 collapse：连续空白与首尾空白在替换前折叠。
+    assert.equal(t.normalizeTitle('  多余   空白：标题  '), '多余 空白-标题')
+    assert.equal(t.normalizeTitle('无冒号标题'), '无冒号标题')
+    assert.equal(t.normalizeTitle(''), '')
+    assert.equal(t.normalizeTitle('   '), '')
+    assert.equal(t.normalizeTitle(undefined), '')
+    assert.equal(t.normalizeTitle(null), '')
+    assert.equal(t.normalizeTitle(42), '', 'non-string title input must normalize to empty string')
+  })
+
+  await test('memory_note normalizes colons in title keys and reports titleNormalized', async () => {
+    const tools = new Map()
+    const colonCwd = join(root, 'note-colon-workspace')
+    const agent = {
+      id: 'agent-colon-0001',
+      session: {
+        id: 'session-colon-0001',
+        header: { cwd: colonCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    const note = tools.get('memory_note')
+    assert.ok(note, 'memory_note must be registered')
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
+    const file = join(colonCwd, '.dsh-memory', 'MEMORY.md')
+    // 与 NOTE_TITLE 同一口径：标题 = `[标签] ` 之后到第一个全角冒号为止；规范化后标题里不该再有冒号。
+    const titleOf = (line) => (line.match(/^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u) ?? [])[1] ?? ''
+    const readEntries = async () =>
+      (await readFile(file, 'utf8')).split(/\r?\n/u).filter((line) => line.startsWith('- '))
+    const renderText = (value) => note.output.render({}, value).map((part) => part.text).join('\n')
+    try {
+      const schema = note.output.schema
+      assert.equal(schema.additionalProperties, false, 'memory_note output.schema must stay closed')
+      assert.equal(schema.properties.titleNormalized?.type, 'boolean', 'titleNormalized must be declared in output.schema')
+      assert.ok(schema.required.includes('titleNormalized'), 'titleNormalized must be listed as required output')
+
+      const first = await call({ title: '截图提问确认态：代码审查修复完成', text: '代码审查修复结论', kind: 'fact' })
+      assert.equal(first.action, 'created')
+      assert.equal(first.titleNormalized, true, 'a full-width colon in the title must be reported as normalized')
+      assert.deepEqual(
+        Object.keys(first).sort(),
+        Object.keys(schema.properties).sort(),
+        'execute must return exactly the fields declared in output.schema',
+      )
+      const firstEntries = await readEntries()
+      assert.equal(firstEntries.length, 1)
+      assert.equal(titleOf(firstEntries[0]), '截图提问确认态-代码审查修复完成', 'the stored title key must have colons replaced')
+      assert.match(renderText(first), /title 中的冒号已替换为 -/u, 'render must tell the caller the title was normalized')
+
+      // 手写老条目（含全角冒号标题）不改写、不迁移：新写入只追加。
+      const legacyLine = '- 2026-12-10 09:00:00 [事实] 旧条目：老冒号标题：老正文\n'
+      await appendFile(file, legacyLine, 'utf8')
+
+      const hyphen = await call({ title: '截图提问确认态-定向复审修复完成', text: '定向复审通过', kind: 'fact' })
+      assert.equal(hyphen.action, 'created')
+      assert.equal(hyphen.titleNormalized, false, 'a title without colons must report false')
+      assert.doesNotMatch(renderText(hyphen), /title 中的冒号/u, 'render must not mention normalization when nothing changed')
+
+      const scheme = await call({ title: '部署：旧方案', text: '保留旧方案', kind: 'decision' })
+      assert.equal(scheme.action, 'created')
+      assert.equal(scheme.titleNormalized, true)
+      // 旧实现里 `] 部署：` 会命中 `] 部署：旧方案：`，把冒号标题条目误覆盖掉。
+      const bare = await call({ title: '部署', text: '单独一条部署', kind: 'decision' })
+      assert.equal(bare.action, 'created', 'a bare title must not overwrite an entry whose old title contained a colon')
+      assert.equal(bare.titleNormalized, false)
+
+      const halfWidth = await call({ title: '发布:检查清单', text: '发布前检查', kind: 'fact' })
+      assert.equal(halfWidth.titleNormalized, true, 'a half-width colon must be normalized too')
+      const twin = await call({ title: '部署：新方案', text: '新增新方案', kind: 'decision' })
+      assert.equal(twin.action, 'created')
+      assert.equal(twin.titleNormalized, true)
+
+      const entries = await readEntries()
+      const titles = entries.map(titleOf)
+      assert.ok(titles.includes('截图提问确认态-代码审查修复完成'))
+      assert.ok(titles.includes('截图提问确认态-定向复审修复完成'), 'normalized and hyphenated keys must stay distinct')
+      assert.ok(titles.includes('发布-检查清单'))
+      assert.ok(titles.includes('部署-旧方案'))
+      assert.ok(titles.includes('部署-新方案'))
+      assert.ok(titles.includes('部署'), 'bare 部署 must remain its own key')
+      const writtenTitles = titles.filter((title) => title !== '旧条目')
+      assert.equal(new Set(writtenTitles).size, writtenTitles.length, 'every newly written title must be a distinct key')
+      const memoryText = await readFile(file, 'utf8')
+      assert.ok(memoryText.includes(legacyLine), 'pre-existing colon-titled entries must not be rewritten or migrated')
+      // noteHygiene 与写入同一口径：`部署-旧方案` / `部署-新方案` 不能被读成同一个 `部署`。
+      const hygiene = t.noteHygiene(memoryText, '')
+      assert.equal(hygiene.duplicateTitleCount, 0, 'normalized colon titles must not be misread as duplicate keys')
+      assert.equal(hygiene.titled, titles.length)
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_note reports titleNormalized false for plain and empty titles and keeps append semantics', async () => {
+    const tools = new Map()
+    const plainCwd = join(root, 'note-plain-workspace')
+    const agent = {
+      id: 'agent-plain-0001',
+      session: {
+        id: 'session-plain-0001',
+        header: { cwd: plainCwd, createdAt: Date.now() },
+        snapshotEvents: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+        systemPrompt: { context: () => () => {} },
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    const note = tools.get('memory_note')
+    assert.ok(note, 'memory_note must be registered')
+    const call = (args) => waitForTool(() => note.execute(args, { agent }))
+    const file = join(plainCwd, '.dsh-memory', 'MEMORY.md')
+    const renderText = (value) => note.output.render({}, value).map((part) => part.text).join('\n')
+    try {
+      const untitled = await call({ text: '无标题第一条', kind: 'fact' })
+      assert.equal(untitled.action, 'created')
+      assert.equal(untitled.titleNormalized, false, 'an omitted title must report false')
+      const again = await call({ text: '无标题第一条', kind: 'fact' })
+      assert.equal(again.action, 'duplicate')
+      assert.equal(again.duplicate, true)
+      assert.equal(again.titleNormalized, false)
+
+      const emptyTitle = await call({ title: '', text: '无标题第二条', kind: 'fact' })
+      assert.equal(emptyTitle.action, 'created', 'an empty title must keep append semantics')
+      assert.equal(emptyTitle.titleNormalized, false)
+      const blankTitle = await call({ title: '   ', text: '无标题第三条', kind: 'fact' })
+      assert.equal(blankTitle.action, 'created')
+      assert.equal(blankTitle.titleNormalized, false)
+      assert.doesNotMatch(renderText(emptyTitle), /title 中的冒号/u, 'render must not mention normalization for an empty title')
+
+      const plain = await call({ title: '注入预算', text: '先写一个值', kind: 'decision' })
+      assert.equal(plain.action, 'created')
+      assert.equal(plain.titleNormalized, false, 'a title without colons must report false')
+      const plainUpdated = await call({ title: '注入预算', text: '改成一个新值', kind: 'decision' })
+      assert.equal(plainUpdated.action, 'updated', 'plain titles must still upsert by the same key')
+      assert.equal(plainUpdated.titleNormalized, false)
+
+      const memoryText = await readFile(file, 'utf8')
+      assert.equal((memoryText.match(/无标题第一条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/无标题第二条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/无标题第三条/gu) ?? []).length, 1)
+      assert.equal((memoryText.match(/注入预算/gu) ?? []).length, 1)
+      assert.match(memoryText, /改成一个新值/u)
+      assert.doesNotMatch(memoryText, /先写一个值/u)
+    } finally {
+      dispose()
+    }
+  })
+
   await test('noteHygiene counts titled, untitled and duplicated keys per file', () => {
     const memory = [
       '# 长期记忆',
@@ -1943,6 +2253,342 @@ try {
       duplicateTitleCount: 0,
       duplicateTitles: [],
     })
+  })
+
+  // ───────────── 任务 7：子代理写入归属（noteFromSubagent） ─────────────
+  // 夹具只伪造 session.header 里的显式归属标记，判定口径与生产一致：走 resolveSessionOrigin()
+  // 得出 state.isRoot；绝不在测试里直接改 state，也不手搓装好的 state。
+  const mountNoteHarness = (cwd, rawConfig, { header = {}, rootsIncludeAgent = false, suffix = 'a' } = {}) => {
+    const tools = new Map()
+    const listeners = new Map()
+    const agent = {
+      id: `agent-note7-${suffix}`,
+      session: {
+        id: `session-note7-${suffix}`,
+        header: { cwd, createdAt: Date.now(), ...header },
+        snapshotEvents: () => [],
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: (name) => (name === 'systemPrompt' ? { context: () => () => {} } : undefined),
+      },
+    }
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      agents: { roots: () => (rootsIncludeAgent ? [agent] : []), currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(rawConfig))
+    // 显式把 install() 跑完再调用工具：block 用例要能在不重试的前提下断言精确抛错，
+    // 免得 waitForTool 把预期的拒绝当成「state 还没装好」反复重试。
+    const installAgent = async () => {
+      const onCreated = listeners.get('agent/created')
+      if (typeof onCreated === 'function') await onCreated({ agent })
+    }
+    return { agent, dispose, listeners, note: tools.get('memory_note'), installAgent }
+  }
+
+  await test('resolveConfig normalizes noteFromSubagent to tag or block', () => {
+    assert.equal(t.resolveConfig({}).noteFromSubagent, 'tag', 'noteFromSubagent must default to tag')
+    assert.equal(t.resolveConfig({ noteFromSubagent: 'tag' }).noteFromSubagent, 'tag')
+    assert.equal(t.resolveConfig({ noteFromSubagent: 'block' }).noteFromSubagent, 'block')
+    // 非法/缺省值一律回退 tag，不能把非字符串带进写入路径
+    for (const bogus of ['bogus', '', 'BLOCK', null, undefined, 42, true, {}]) {
+      assert.equal(
+        t.resolveConfig({ noteFromSubagent: bogus }).noteFromSubagent,
+        'tag',
+        `noteFromSubagent=${String(bogus)} must fall back to tag`,
+      )
+    }
+  })
+
+  await test('applySubagentTag appends the marker only for subagent bodies', () => {
+    assert.equal(typeof t.applySubagentTag, 'function', 'applySubagentTag must be exported on __test')
+    // root 写入逐字不变（默认配置下既有 memory_note 用例也依赖这一点）
+    assert.equal(t.applySubagentTag('注入预算：8000 字符', false), '注入预算：8000 字符')
+    assert.equal(t.applySubagentTag('注入预算：8000 字符（依据：实测）', false), '注入预算：8000 字符（依据：实测）')
+    // 子代理：标记追加在整段正文最末（依据之后），没有依据时直接跟在正文后
+    assert.equal(t.applySubagentTag('注入预算：8000 字符', true), '注入预算：8000 字符（subagent）')
+    assert.equal(
+      t.applySubagentTag('注入预算：8000 字符（依据：实测）', true),
+      '注入预算：8000 字符（依据：实测）（subagent）',
+    )
+    assert.equal(t.applySubagentTag('无标题正文', true), '无标题正文（subagent）')
+    const tagged = t.applySubagentTag('标题：正文（依据：实测）', true)
+    assert.equal(
+      tagged.indexOf('（subagent）'),
+      tagged.length - '（subagent）'.length,
+      'the marker must sit at the very end of the body',
+    )
+  })
+
+  await test('subagent memory_note entries end with （subagent） and keep the title key intact', async () => {
+    // 子代理（delegationDepth: 1）写带标题 + 带依据的条目
+    const cwd = join(root, 'note-subagent-depth-workspace')
+    const harness = mountNoteHarness(cwd, {}, {
+      header: { origin: 'subagent', delegationDepth: 1, parentSession: 'session-root-0001' },
+      suffix: 'depth',
+    })
+    try {
+      const note = harness.note
+      assert.ok(note, 'memory_note must be registered')
+      const schemaKeys = Object.keys(note.output.schema.properties).sort()
+      const call = (args) => waitForTool(() => note.execute(args, { agent: harness.agent }))
+      const memoryPath = join(cwd, '.dsh-memory', 'MEMORY.md')
+      // 与 NOTE_TITLE 同一口径：标题 = `] ` 之后到第一个全角冒号为止
+      const titleOf = (line) => (line.match(/^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u) ?? [])[1] ?? ''
+      const entryLines = async () =>
+        (await readFile(memoryPath, 'utf8')).split(/\r?\n/u).filter((line) => line.startsWith('- '))
+
+      const created = await call({
+        title: '部署：子代理方案',
+        text: '子代理写了这条记录',
+        kind: 'decision',
+        reason: '子代理会话实测',
+      })
+      assert.equal(created.action, 'created')
+      assert.equal(created.titleNormalized, true, 'title normalization must keep working for subagent writes')
+      assert.deepEqual(
+        Object.keys(created).sort(),
+        schemaKeys,
+        'subagent writes must return exactly the fields declared in output.schema',
+      )
+
+      const lines = await entryLines()
+      assert.equal(lines.length, 1)
+      const [line] = lines
+      // 时间戳之后逐字同格式：标题键 / 正文 / 依据 / 标记各就各位，标记在整行最末
+      assert.match(
+        line,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 部署-子代理方案：子代理写了这条记录（依据：子代理会话实测）（subagent）$/u,
+      )
+      assert.equal(titleOf(line), '部署-子代理方案', 'the title key must not absorb the subagent marker')
+      const hygiene = t.noteHygiene(await readFile(memoryPath, 'utf8'), '')
+      assert.equal(hygiene.entries, 1)
+      assert.equal(hygiene.titled, 1, 'a tagged entry must still parse as titled')
+      assert.equal(hygiene.untitled, 0)
+      assert.equal(hygiene.duplicateTitleCount, 0, 'the marker must not pollute the title key')
+
+      // 同一标题再写一次仍按标题覆盖：标记不能让键分裂成两条
+      const updated = await call({ title: '部署：子代理方案', text: '覆盖后的正文', kind: 'decision' })
+      assert.equal(updated.action, 'updated')
+      const after = await entryLines()
+      assert.equal(after.length, 1, 're-writing the same title must replace the tagged entry')
+      assert.equal((after[0].match(/（subagent）/gu) ?? []).length, 1, 'the replaced entry must carry exactly one marker')
+      assert.match(after[0], /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 部署-子代理方案：覆盖后的正文（subagent）$/u)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  await test('subagent tagging follows state.isRoot === false, not delegationDepth alone', async () => {
+    // ① 只有 origin: 'subagent' 且 delegationDepth === 0：isRoot 仍是 false，必须打标；
+    //    显式 noteFromSubagent: 'tag' 与默认行为一致。
+    const originCwd = join(root, 'note-subagent-origin-workspace')
+    const originHarness = mountNoteHarness(originCwd, { noteFromSubagent: 'tag' }, {
+      header: { origin: 'subagent', delegationDepth: 0 },
+      suffix: 'origin',
+    })
+    try {
+      const note = originHarness.note
+      assert.ok(note, 'memory_note must be registered')
+      const memoryPath = join(originCwd, '.dsh-memory', 'MEMORY.md')
+      const progressPath = join(originCwd, '.dsh-memory', 'PROGRESS.md')
+      // 无 reason 的带标题条目
+      const titled = await waitForTool(() =>
+        note.execute({ title: '无依据标题', text: '标题正文', kind: 'fact' }, { agent: originHarness.agent }),
+      )
+      assert.equal(titled.action, 'created')
+      // 无 title、无 reason 的条目（落 PROGRESS.md）
+      const untitled = await waitForTool(() =>
+        note.execute({ text: '无标题无依据', kind: 'progress' }, { agent: originHarness.agent }),
+      )
+      assert.equal(untitled.action, 'created')
+      const memoryText = await readFile(memoryPath, 'utf8')
+      const progressText = await readFile(progressPath, 'utf8')
+      assert.match(
+        memoryText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] 无依据标题：标题正文（subagent）$/mu,
+        'origin-only subagent (depth 0) must be tagged and the title key must stay intact',
+      )
+      assert.match(
+        progressText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[进度\] 无标题无依据（subagent）$/mu,
+        'an untitled subagent entry without reason gets the marker right after the body',
+      )
+      // 标题键与 untitled 判定都不受标记影响
+      const hygiene = t.noteHygiene(memoryText, progressText)
+      assert.deepEqual(
+        {
+          entries: hygiene.entries,
+          titled: hygiene.titled,
+          untitled: hygiene.untitled,
+          duplicateTitleCount: hygiene.duplicateTitleCount,
+        },
+        { entries: 2, titled: 1, untitled: 1, duplicateTitleCount: 0 },
+      )
+    } finally {
+      originHarness.dispose()
+    }
+
+    // ② 只有 parentSession 非空（无 origin、delegationDepth 0）：同一 isRoot === false 判据；
+    //    同时覆盖「无标题 + 有 reason」的标记位置。
+    const parentCwd = join(root, 'note-subagent-parent-workspace')
+    const parentHarness = mountNoteHarness(parentCwd, {}, {
+      header: { parentSession: 'session-root-0001', delegationDepth: 0 },
+      suffix: 'parent',
+    })
+    try {
+      const note = parentHarness.note
+      assert.ok(note, 'memory_note must be registered')
+      const memoryPath = join(parentCwd, '.dsh-memory', 'MEMORY.md')
+      const noTitle = await waitForTool(() =>
+        note.execute({ text: '无标题有依据', kind: 'fact', reason: '实测' }, { agent: parentHarness.agent }),
+      )
+      assert.equal(noTitle.action, 'created')
+      assert.match(
+        await readFile(memoryPath, 'utf8'),
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] 无标题有依据（依据：实测）（subagent）$/mu,
+        'a parentSession-only subagent must be tagged after the reason',
+      )
+    } finally {
+      parentHarness.dispose()
+    }
+  })
+
+  await test('root memory_note entries never carry the （subagent） marker', async () => {
+    const variants = [
+      // 真实 root 形状：只有 cwd/createdAt + depth 0，且 roots() 正向确认
+      ['confirmed-root', { delegationDepth: 0 }, true],
+      // 拿不到任何归属标记且 roots() 为空：按 root（未知不以子代理论处）
+      ['unknown-fallback-root', {}, false],
+      // 显式 origin: 'root'
+      ['explicit-root', { origin: 'root', delegationDepth: 0 }, false],
+    ]
+    for (const [suffix, header, rootsIncludeAgent] of variants) {
+      const cwd = join(root, `note-root-${suffix}`)
+      const harness = mountNoteHarness(cwd, {}, { header, rootsIncludeAgent, suffix })
+      try {
+        const note = harness.note
+        assert.ok(note, 'memory_note must be registered')
+        const titled = await waitForTool(() =>
+          note.execute(
+            { title: '注入预算', text: 'root 写入', kind: 'decision', reason: '根会话实测' },
+            { agent: harness.agent },
+          ),
+        )
+        assert.equal(titled.action, 'created')
+        const untitled = await waitForTool(() =>
+          note.execute({ text: 'root 无标题', kind: 'fact' }, { agent: harness.agent }),
+        )
+        assert.equal(untitled.action, 'created')
+        const memoryText = await readFile(join(cwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+        assert.doesNotMatch(memoryText, /（subagent）/u, `${suffix}: root entries must never be tagged`)
+        assert.match(
+          memoryText,
+          /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 注入预算：root 写入（依据：根会话实测）$/mu,
+        )
+        assert.match(memoryText, /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[事实\] root 无标题$/mu)
+      } finally {
+        harness.dispose()
+      }
+    }
+  })
+
+  await test('noteFromSubagent=block rejects subagent memory_note before writing while root still writes', async () => {
+    // ① 既有内容一律不动
+    const blockCwd = join(root, 'note-block-workspace')
+    const blockDir = await t.ensureRoot({ cwd: blockCwd, dir: '' }, t.resolveConfig({}))
+    const sentinelMemory = '# 长期记忆\n\n- 2026-12-01 10:00:00 [事实] 既有条目：必须保留\n'
+    const sentinelProgress = '# 任务进度\n\n- 2026-12-01 10:00:00 [进度] 既有进度：必须保留\n'
+    await writeFile(join(blockDir, 'MEMORY.md'), sentinelMemory, 'utf8')
+    await writeFile(join(blockDir, 'PROGRESS.md'), sentinelProgress, 'utf8')
+    const sub = mountNoteHarness(blockCwd, { noteFromSubagent: 'block' }, {
+      header: { origin: 'subagent', delegationDepth: 1, parentSession: 'session-root-0001' },
+      suffix: 'block',
+    })
+    try {
+      assert.ok(sub.note, 'memory_note must be registered')
+      await sub.installAgent()
+      await assert.rejects(
+        () =>
+          sub.note.execute(
+            { title: '子代理尝试', text: '子代理在 block 配置下不该写盘', kind: 'fact' },
+            { agent: sub.agent },
+          ),
+        { message: 'memory_note from subagent is blocked by noteFromSubagent=block' },
+      )
+      assert.equal(
+        await readFile(join(blockDir, 'MEMORY.md'), 'utf8'),
+        sentinelMemory,
+        'a blocked subagent note must not modify MEMORY.md',
+      )
+      assert.equal(
+        await readFile(join(blockDir, 'PROGRESS.md'), 'utf8'),
+        sentinelProgress,
+        'a blocked subagent note must not modify PROGRESS.md',
+      )
+    } finally {
+      sub.dispose()
+    }
+
+    // ② 全新工作区：block 判定在任何文件读写之前，目标文件不该被这条 note 创建
+    const freshCwd = join(root, 'note-block-fresh-workspace')
+    const freshDir = await t.ensureRoot({ cwd: freshCwd, dir: '' }, t.resolveConfig({ scaffoldDocs: false }))
+    const freshSub = mountNoteHarness(freshCwd, { noteFromSubagent: 'block', scaffoldDocs: false }, {
+      header: { origin: 'subagent', delegationDepth: 1 },
+      suffix: 'block-fresh',
+    })
+    try {
+      assert.ok(freshSub.note, 'memory_note must be registered')
+      await freshSub.installAgent()
+      await assert.rejects(
+        () => freshSub.note.execute({ text: '不该落盘的一条', kind: 'fact' }, { agent: freshSub.agent }),
+        { message: 'memory_note from subagent is blocked by noteFromSubagent=block' },
+      )
+      assert.equal(await exists(join(freshDir, 'MEMORY.md')), false, 'a blocked subagent note must not create MEMORY.md')
+      assert.equal(await exists(join(freshDir, 'PROGRESS.md')), false, 'a blocked subagent note must not create PROGRESS.md')
+    } finally {
+      freshSub.dispose()
+    }
+
+    // ③ root 在 block 配置下照常写入，且不带标记
+    const rootCwd = join(root, 'note-block-root-workspace')
+    const rootHarness = mountNoteHarness(rootCwd, { noteFromSubagent: 'block' }, {
+      header: { delegationDepth: 0 },
+      suffix: 'block-root',
+    })
+    try {
+      assert.ok(rootHarness.note, 'memory_note must be registered')
+      await rootHarness.installAgent()
+      const created = await rootHarness.note.execute(
+        { title: '根写入', text: 'block 配置下 root 照常写', kind: 'decision', reason: 'root 不受影响' },
+        { agent: rootHarness.agent },
+      )
+      assert.equal(created.action, 'created')
+      const memoryText = await readFile(join(rootCwd, '.dsh-memory', 'MEMORY.md'), 'utf8')
+      assert.match(
+        memoryText,
+        /^- \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[决定\] 根写入：block 配置下 root 照常写（依据：root 不受影响）$/mu,
+      )
+      assert.doesNotMatch(memoryText, /（subagent）/u)
+    } finally {
+      rootHarness.dispose()
+    }
   })
 
   await test('search snippets always contain the matched keyword', async () => {
@@ -2021,14 +2667,22 @@ try {
     // 只造「30 个文件各 1 条命中」是不够的——那种形状下旧实现同样返回 10 个不同文件，
     // 这条用例就只是把 totalMatches 测了一遍，轮转本身没有守卫。
     const greedy = Array.from({ length: 9 }, (_, i) => `- 2026-11-01 [事实] ROTATEKEY 密集命中第 ${i + 1} 条`)
-    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    // 打分带文件 mtime 衰减：不钉时间的话，写 MEMORY.md 与写会话文件之间的磁盘耗时（> ~1.25 秒时）
+    // 会让 MEMORY.md 的 fileKey 落后于每个会话文件，被排到 21 个会话文件之后，limit:10 的 round 0
+    // 就只取会话文件。把两边 mtime 钉成同一时刻，这条用例只验证轮转本身，不依赖写入速度。
+    const pinned = new Date('2026-11-01T00:00:00Z')
+    const memoryFile = join(dir, 'MEMORY.md')
+    await writeFile(memoryFile, `# 长期记忆\n\n${greedy.join('\n')}\n`, 'utf8')
+    await utimes(memoryFile, pinned, pinned)
     const sessionsDir = join(dir, 'sessions')
     for (let i = 1; i <= 21; i += 1) {
+      const sessionFile = join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`)
       await writeFile(
-        join(sessionsDir, `2026-11-${String(i).padStart(2, '0')}_rot${String(i).padStart(5, '0')}.md`),
+        sessionFile,
         `# 会话记录\n\n- 会话：session-rot-${i}\n\n## 第 1 轮 · 2026-11-01 10:00:00\n- 用户：ROTATEKEY 出现在第 ${i} 个会话\n`,
         'utf8',
       )
+      await utimes(sessionFile, pinned, pinned)
     }
     const tools = new Map()
     const agent = {
@@ -2080,6 +2734,267 @@ try {
       assert.equal(exact.truncated, false)
     } finally {
       dispose()
+    }
+  })
+
+  /**
+   * memory_search 用例的夹具：独立工作区 + 独立插件实例 + 预置文件。
+   * 先打一次探针查询等异步 install 把 state 装好，返回的 setMtime 供用例钉死文件 mtime——
+   * 打分带时间衰减，不钉时间的话，夹具写入先后的毫秒差就会变成跨文件排序的依据。
+   */
+  const searchHarness = async (name, fixtures, configOverrides = {}) => {
+    const cwd = join(root, name)
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    for (const [rel, content] of Object.entries(fixtures)) {
+      const path = join(dir, rel)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    const tools = new Map()
+    const agent = {
+      id: `agent-${name}`,
+      session: { id: `session-${name}`, header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(configOverrides))
+    const search = (args) => tools.get('memory_search').execute(args, { agent })
+    // apply() 对已存在的 root agent 是异步 install：探针查询成功即说明 state 已装好。
+    await waitForTool(() => search({ query: 'warmup-probe' }))
+    return {
+      cwd,
+      dir,
+      search,
+      setMtime: async (rel, when) => {
+        const path = join(dir, rel)
+        await utimes(path, when, when)
+      },
+      dispose,
+    }
+  }
+
+  await test('search matches partial multi-term queries and ranks fuller hits first', async () => {
+    const run = await searchHarness('search-multiterm-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- 2026-11-01 [事实] 单进程配额上限 100，只命中一个词',
+        '- 2026-11-01 [事实] 图片端点限流口径：每会话 60 次',
+        '- 2026-11-01 [事实] 图片端点限流按会话计费，配额与限流一起生效',
+        '- 2026-11-01 [事实] 截图 冒烟 通过：首屏渲染正常',
+        '',
+      ].join('\n'),
+    })
+    try {
+      // 多词查询：只含其中一个词的条目也要命中，两个词都中的排最前
+      const both = await run.search({ query: '限流 配额' })
+      assert.equal(both.matches.length, 3, 'partial multi-term hits must be returned')
+      assert.equal(both.totalMatches, 3)
+      assert.equal(both.truncated, false)
+      // line 5 是唯一同时含「限流」与「配额」的行：必须排第一，且 line 仍是原始 1-based 行号。
+      // line 3 / line 4 各只含一个词，line 3 的首个命中位置更靠前（21 < 22 且 21/36 < 22/35），只能排其后。
+      assert.deepEqual(
+        both.matches.map((match) => match.line),
+        [5, 3, 4],
+        'full hits first, then the earlier single-term hit',
+      )
+      assert.match(both.matches[0].text, /限流/u)
+      assert.match(both.matches[0].text, /配额/u)
+      const texts = both.matches.map((match) => match.text)
+      assert.ok(texts.some((text) => text.includes('图片端点限流口径')), 'the acceptance entry must be found')
+      assert.ok(texts.some((text) => text.includes('单进程配额上限')), 'single-term match must be found')
+      assert.ok(texts.every((text) => !text.includes('截图')), 'lines without any query term must not match')
+      // files 计数必须与 totalMatches 自洽
+      assert.equal(both.files.length, 1)
+      assert.ok(both.files[0].file.endsWith('MEMORY.md'))
+      assert.equal(both.files[0].hits, 3)
+      assert.equal(both.files.reduce((sum, item) => sum + item.hits, 0), both.totalMatches)
+
+      // 只中一词也能命中：单词查询「配额」命中 line 3 与 line 5
+      const single = await run.search({ query: '配额' })
+      assert.equal(single.matches.length, 2)
+
+      // 另一组中文多词查询「截图 冒烟」命中
+      const shot = await run.search({ query: '截图 冒烟' })
+      assert.equal(shot.matches.length, 1)
+      assert.equal(shot.matches[0].line, 6)
+      assert.match(shot.matches[0].text, /截图/u)
+      assert.match(shot.matches[0].text, /冒烟/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search sorts matches within a file by score then original line number', async () => {
+    const run = await searchHarness('search-samefile-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- flow 单命中甲同分长行',
+        '- rate 单命中乙同分长行',
+        '- flow rate 两个词都中',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'flow rate' })
+      assert.equal(result.matches.length, 3)
+      assert.equal(result.totalMatches, 3)
+      // line 5 双词命中排最前；line 3 / line 4 等长、命中词起点相同 → 同分，按原始行号升序（3 在 4 前）
+      assert.deepEqual(
+        result.matches.map((match) => match.line),
+        [5, 3, 4],
+        'score desc, then original line number asc',
+      )
+      assert.match(result.matches[0].text, /flow rate/u)
+      assert.match(result.matches[1].text, /flow/u)
+      assert.match(result.matches[2].text, /rate/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search prefers an earlier hit when score components tie', async () => {
+    // 两行都命中两个词、命中数完全一样，唯一差别是首个命中词的位置（300 之后 vs 行首）
+    const run = await searchHarness('search-position-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        `${'填'.repeat(300)} alpha beta 命中靠后`,
+        `- alpha beta ${'填'.repeat(300)} 命中靠前`,
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'alpha beta' })
+      assert.equal(result.matches.length, 2)
+      assert.deepEqual(
+        result.matches.map((match) => match.line),
+        [4, 3],
+        'the earlier first hit must rank higher when hit counts tie',
+      )
+      // 片段围绕命中词定位：命中落在 300 字符之后也要能在片段里看见
+      assert.match(result.matches[0].text, /alpha beta/u)
+      assert.match(result.matches[1].text, /alpha beta/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search decays line scores by file mtime half-life', async () => {
+    const line = '- TIMEKEY 同样的命中行'
+    const day = 86400000
+    const fixtures = {
+      'MEMORY.md': ['# 长期记忆', '', line, ''].join('\n'),
+      'PROGRESS.md': ['# 任务进度', '', line, ''].join('\n'),
+    }
+    // 两份文件内容与命中位置完全相同，唯一差别是 mtime：默认半衰期 30 天，旧 60 天 → 权重 0.25
+    const decayed = await searchHarness('search-decay-workspace', fixtures)
+    try {
+      const now = Date.now()
+      await decayed.setMtime('MEMORY.md', new Date(now - 60 * day))
+      await decayed.setMtime('PROGRESS.md', new Date(now))
+      const result = await decayed.search({ query: 'TIMEKEY' })
+      assert.equal(result.matches.length, 2)
+      assert.equal(result.totalMatches, 2)
+      assert.ok(result.matches[0].file.endsWith('PROGRESS.md'), 'the fresher file must rank first')
+      assert.deepEqual(
+        result.files.map((item) => (item.file.endsWith('PROGRESS.md') ? 'PROGRESS.md' : 'MEMORY.md')),
+        ['PROGRESS.md', 'MEMORY.md'],
+      )
+    } finally {
+      decayed.dispose()
+    }
+    // halfLife<=0 关闭衰减：同样的 mtime 差不再改变原文件列表顺序（MEMORY.md 在前）
+    const flat = await searchHarness('search-decay-off-workspace', fixtures, { relevanceHalfLifeDays: 0 })
+    try {
+      const now = Date.now()
+      await flat.setMtime('MEMORY.md', new Date(now - 60 * day))
+      await flat.setMtime('PROGRESS.md', new Date(now))
+      const result = await flat.search({ query: 'TIMEKEY' })
+      assert.equal(result.matches.length, 2)
+      assert.ok(result.matches[0].file.endsWith('MEMORY.md'), 'halfLife=0 must disable decay')
+    } finally {
+      flat.dispose()
+    }
+  })
+
+  await test('search ranks files by best score while still rotating across them', async () => {
+    const run = await searchHarness(
+      'search-rank-workspace',
+      {
+        'MEMORY.md': [
+          '# 长期记忆',
+          '',
+          '- flow 单词命中甲',
+          '- flow 单词命中乙',
+          '- flow 单词命中丙',
+          '',
+        ].join('\n'),
+        'PROGRESS.md': ['# 任务进度', '', '- rate 单词命中丁', ''].join('\n'),
+        'recaps/both.md': ['# 会话摘要', '', '- flow rate 双词命中', '- flow 单词命中戊', ''].join('\n'),
+      },
+      // 关掉时间衰减：三份夹具的分数只由内容决定（同分文件必须保持原文件列表顺序）
+      { relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const all = await run.search({ query: 'flow rate' })
+      assert.equal(all.totalMatches, 6)
+      assert.equal(all.matches.length, 6)
+      assert.equal(all.truncated, false)
+      // 文件顺序按最高分行降序：recaps/both.md（双词命中）> MEMORY.md = PROGRESS.md（同分保持原序）
+      assert.deepEqual(
+        all.files.map((item) => (item.file.includes('recaps') ? 'recaps' : item.file.includes('PROGRESS') ? 'PROGRESS' : 'MEMORY')),
+        ['recaps', 'MEMORY', 'PROGRESS'],
+      )
+      assert.deepEqual(all.files.map((item) => item.hits), [2, 3, 1])
+      assert.equal(all.files.reduce((sum, item) => sum + item.hits, 0), all.totalMatches)
+      // 文件内也按分数降序：recaps/both.md 的双词命中行先于单词命中行
+      assert.match(all.matches[0].text, /flow rate/u)
+
+      // 截断：limit=3 时每个文件各取一条 → 3 个不同文件各 1 条，贪心的 MEMORY.md 不能吃满
+      const cut = await run.search({ query: 'flow rate', limit: 3 })
+      assert.equal(cut.matches.length, 3)
+      assert.equal(new Set(cut.matches.map((match) => match.file)).size, 3, 'round-robin must not starve later files')
+      assert.equal(cut.matches.filter((match) => match.file.endsWith('MEMORY.md')).length, 1)
+      assert.equal(cut.truncated, true)
+      assert.equal(cut.totalMatches, 6)
+      // 输出顺序跟随文件分数顺序：recaps/both.md 最优先
+      assert.match(cut.matches[0].file, /recaps\/both\.md$/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search falls back to the collapsed query when queryTerms is empty', async () => {
+    // 'the' / 'and' 都在停用词表里，queryTerms 返回空；此时必须退回折叠后的整条 query 作为唯一 term，
+    // 而不是 0 命中（空 terms）或全命中（跳过过滤）。query 里塞连续空白，旧实现的字面量判定会 0 命中。
+    assert.deepEqual(t.queryTerms('the   and'), [])
+    const run = await searchHarness('search-stopword-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- 2026-11-01 [事实] the deployment window is Friday',
+        '- 2026-11-01 [事实] the and only 连续停用词',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'the   and' })
+      assert.equal(result.matches.length, 1, 'empty queryTerms must fall back to the collapsed query, not 0 or all hits')
+      assert.equal(result.totalMatches, 1)
+      assert.equal(result.matches[0].line, 4)
+      assert.match(result.matches[0].text, /the and/u)
+    } finally {
+      run.dispose()
     }
   })
 
@@ -5115,6 +6030,656 @@ try {
     }
   })
 
+  /**
+   * 任务 3（`memory_status` 健康面板）夹具：走真实 apply() 注册工具，先等异步 install 把
+   * state 装好，再写夹具文件。顺序很重要：`ensureRoot()` 会给缺失的 MEMORY.md / PROGRESS.md
+   * 建骨架，所以「文件缺失 → -1」只能在 install 之后显式 rm 掉骨架造出来；mtime 也必须
+   * 写在安装期任何可能的写入之后才有意义。
+   */
+  const mountStatusPanel = async (name, { config: override = {}, files = {}, remove = [], mtimes = {} } = {}) => {
+    const cwd = join(root, `status-${name}`)
+    const dir = join(cwd, '.dsh-memory')
+    const tools = new Map()
+    const agent = {
+      id: `agent-status-${name}`,
+      session: {
+        id: `session-status-${name}`,
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(override))
+    let settled = false
+    for (let i = 0; i < 200 && !settled; i += 1) {
+      try {
+        settled = (await tools.get('memory_status').execute({}, { agent })).dir === dir
+      } catch {
+        /* 工具还没装好 state：稍等重试 */
+      }
+      if (!settled) await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    if (!settled) {
+      dispose()
+      throw new Error(`memory_status install did not settle for ${name}`)
+    }
+    for (const [rel, content] of Object.entries(files)) {
+      const path = join(cwd, rel)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    for (const rel of remove) await rm(join(cwd, rel), { force: true })
+    for (const [rel, when] of Object.entries(mtimes)) {
+      const at = when instanceof Date ? when : new Date(when)
+      await utimes(join(cwd, rel), at, at)
+    }
+    const status = () => tools.get('memory_status').execute({}, { agent })
+    const render = (result) =>
+      tools
+        .get('memory_status')
+        .output.render({}, result)
+        .map((part) => part.text)
+        .join('\n')
+    return { cwd, dir, tools, status, render, dispose }
+  }
+
+  const DAY_MS = 86400000
+  const pad2 = (n) => String(n).padStart(2, '0')
+  // 与 todoSnapshotForDigest() 同口径的本地时间戳：`- YYYY-MM-DD HH:mm:ss `
+  const localStamp = (ms) => {
+    const d = new Date(ms)
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+  }
+  // 精确造出 target 个字符的夹具文本（字符数 = string.length，不是 UTF-8 字节数）。
+  const fitChars = (prefix, target, filler = '甲') => prefix + filler.repeat(target - prefix.length)
+  // 数字断言要按“独立数字”匹配：`'12000'.includes('2000')` 这种子串假阳性不能算命中。
+  const hasNumber = (text, value) => new RegExp(`(?:^|\\D)${value}(?:\\D|$)`, 'u').test(text)
+  const ageLinesOf = (rendered) => rendered.split('\n').filter((line) => line.includes('天前'))
+
+  await test('memory_status health panel reports chars and update age, and stays quiet when healthy', async () => {
+    const now = Date.now()
+    const rootText = '# 根记忆（既有约定）\n\n- 工作区约定：根条目\n'
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 2.5 * DAY_MS)} [事实] 健康夹具：中文条目的字节数大于字符数`,
+      '',
+    ].join('\n')
+    const progressText = [
+      '# 任务进度',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [进度] 健康夹具：进度条目`,
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('healthy', {
+      files: {
+        'MEMORY.md': rootText,
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+      },
+      mtimes: {
+        'MEMORY.md': new Date(now - 3.5 * DAY_MS),
+        '.dsh-memory/MEMORY.md': new Date(now - 0.1 * DAY_MS),
+        '.dsh-memory/PROGRESS.md': new Date(now - 0.1 * DAY_MS),
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.deepEqual(result.warnings, [], 'a healthy workspace must report no warnings')
+      assert.equal(result.memoryChars, memoryText.length)
+      assert.equal(result.progressChars, progressText.length)
+      assert.equal(result.rootMemoryChars, rootText.length)
+      assert.equal(result.memoryBytes, Buffer.byteLength(memoryText, 'utf8'))
+      assert.equal(result.progressBytes, Buffer.byteLength(progressText, 'utf8'))
+      assert.ok(result.memoryChars < result.memoryBytes, 'chars must be string.length, distinct from UTF-8 bytes')
+      assert.deepEqual(result.lastUpdateDays, { memory: 2, progress: 1, rootMemory: 3 })
+      for (const days of Object.values(result.lastUpdateDays)) {
+        assert.ok(Number.isInteger(days), 'lastUpdateDays values must be integers (R11)')
+      }
+
+      const rendered = panel.render(result)
+      assert.doesNotMatch(rendered, /⚠ 健康提示/u, 'no warnings means no health line')
+      // 既有行与原文案全部保留
+      assert.ok(rendered.includes(`记忆目录：${result.dir}`))
+      assert.ok(rendered.includes(`MEMORY.md：${result.memoryBytes} 字节`))
+      assert.ok(rendered.includes(`PROGRESS.md：${result.progressBytes} 字节`))
+      assert.match(rendered, /注入方式：/u)
+      assert.ok(rendered.includes(`注入上下文：${result.digestChars} 字符`))
+      assert.match(rendered, /本会话：/u)
+      assert.match(rendered, /本会话归属：/u)
+      assert.ok(rendered.includes('—— 注入内容 ——'))
+      // 新增信息：三个字符数与三个最近更新天数都要露出来
+      const charLines = rendered.split('\n').filter((line) => line.includes('字符'))
+      for (const [label, count] of [
+        ['memoryChars', result.memoryChars],
+        ['progressChars', result.progressChars],
+        ['rootMemoryChars', result.rootMemoryChars],
+      ]) {
+        assert.ok(
+          charLines.some((line) => hasNumber(line, count)),
+          `render must show ${label} (${count}) on a line mentioning 字符`,
+        )
+      }
+      const ageLines = ageLinesOf(rendered)
+      assert.ok(ageLines.length >= 1, 'render must show lastUpdateDays')
+      for (const days of [2, 1, 3]) {
+        assert.ok(
+          ageLines.some((line) => new RegExp(`(?:^|\\D)${days} 天前`, 'u').test(line)),
+          `render must report ${days} 天前`,
+        )
+      }
+    } finally {
+      panel.dispose()
+    }
+  })
+
+  await test('memory_status warns only above the planBudget-derived memory and progress quotas', async () => {
+    const quotaConfig = { maxInjectChars: 4000, historyReserveRatio: 0.3 }
+    const plan = t.planBudget(4000, 0.3)
+    const memoryLimit = plan.sections.find((section) => section.key === 'memory').limit
+    const progressLimit = plan.sections.find((section) => section.key === 'progress').limit
+    // 锁住这是「当前 config 缩放后的配额」，不是默认 8000/0.3 的 1680 / 896
+    assert.ok(memoryLimit < 1680 && progressLimit < 896, 'fixture must use a smaller-than-default scaled quota')
+
+    const atLimit = await mountStatusPanel('quota-at-limit', {
+      config: quotaConfig,
+      files: {
+        '.dsh-memory/MEMORY.md': fitChars('# 长期记忆\n\n', memoryLimit),
+        '.dsh-memory/PROGRESS.md': fitChars('# 任务进度\n\n', progressLimit),
+      },
+    })
+    try {
+      const result = await atLimit.status()
+      assert.equal(result.memoryChars, memoryLimit)
+      assert.equal(result.progressChars, progressLimit)
+      assert.deepEqual(result.warnings, [], 'exactly at the quota must not warn (strictly greater)')
+    } finally {
+      atLimit.dispose()
+    }
+
+    const overLimit = await mountStatusPanel('quota-over-limit', {
+      config: quotaConfig,
+      files: {
+        '.dsh-memory/MEMORY.md': fitChars('# 长期记忆\n\n', memoryLimit + 1),
+        '.dsh-memory/PROGRESS.md': fitChars('# 任务进度\n\n', progressLimit + 1),
+      },
+    })
+    try {
+      const result = await overLimit.status()
+      assert.equal(result.memoryChars, memoryLimit + 1)
+      assert.equal(result.progressChars, progressLimit + 1)
+      assert.equal(
+        result.warnings.length,
+        2,
+        `expected memory + progress warnings, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /MEMORY\.md/u)
+      assert.doesNotMatch(result.warnings[0], /根 MEMORY\.md/u, 'memory quota warning must not be the root warning')
+      assert.ok(
+        hasNumber(result.warnings[0], memoryLimit),
+        `the memory warning must name the scaled quota ${memoryLimit}: ${result.warnings[0]}`,
+      )
+      assert.match(result.warnings[1], /PROGRESS\.md/u)
+      assert.ok(
+        hasNumber(result.warnings[1], progressLimit),
+        `the progress warning must name the scaled quota ${progressLimit}: ${result.warnings[1]}`,
+      )
+      const rendered = overLimit.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+      assert.ok(rendered.includes(result.warnings[1]))
+    } finally {
+      overLimit.dispose()
+    }
+  })
+
+  await test('memory_status warns when the workspace root MEMORY.md exceeds its scaled quota', async () => {
+    // R12：根 MEMORY.md 与 memory / progress 同一套配额——planBudget() 缩放后的 rootMemory 段 limit，
+    // 不是名义配额 2000（默认 8000/0.3 下缩放到 1120；实际注入还会扣 <dsh_memory> 边框开销）。
+    const defaultConfig = t.resolveConfig({})
+    const plan = t.planBudget(defaultConfig.maxInjectChars, defaultConfig.historyReserveRatio)
+    const rootLimit = plan.sections.find((section) => section.key === 'rootMemory').limit
+    assert.ok(rootLimit < 2000, 'fixture must use the scaled quota, not the nominal 2000')
+
+    const over = await mountStatusPanel('root-over', {
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await over.status()
+      assert.equal(result.rootMemoryChars, rootLimit + 1)
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected exactly the root warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /根 MEMORY\.md/u)
+      assert.ok(
+        hasNumber(result.warnings[0], rootLimit),
+        `root warning must name the scaled quota ${rootLimit}: ${result.warnings[0]}`,
+      )
+      const rendered = over.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+    } finally {
+      over.dispose()
+    }
+
+    const atCap = await mountStatusPanel('root-at-cap', {
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await atCap.status()
+      assert.equal(result.rootMemoryChars, rootLimit)
+      assert.deepEqual(result.warnings, [], 'exactly at the scaled quota must not warn (strictly greater)')
+    } finally {
+      atCap.dispose()
+    }
+
+    // 根 MEMORY.md 不进注入（includeWorkspaceMemoryDoc: false）时按配额告警就是空告警：不产生根告警，
+    // 但两个字段（字符数 / 最近更新天数）照常返回。
+    const notInjected = await mountStatusPanel('root-not-injected', {
+      config: { includeWorkspaceMemoryDoc: false },
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
+        '.dsh-memory/MEMORY.md': '# 长期记忆\n\n- 小条目\n',
+      },
+    })
+    try {
+      const result = await notInjected.status()
+      assert.equal(result.rootMemoryChars, rootLimit + 1)
+      assert.ok(Number.isInteger(result.lastUpdateDays.rootMemory), 'rootMemory age must still be reported')
+      assert.equal(
+        result.warnings.some((warning) => /根 MEMORY\.md/u.test(warning)),
+        false,
+        `includeWorkspaceMemoryDoc: false must not warn about the root file: ${JSON.stringify(result.warnings)}`,
+      )
+      assert.deepEqual(result.warnings, [], 'nothing else exceeds its quota in this fixture')
+      assert.doesNotMatch(notInjected.render(result), /⚠ 健康提示/u)
+    } finally {
+      notInjected.dispose()
+    }
+  })
+
+  await test('memory_status warns when TODOS.md outlives todoMaxAgeDays and falls back to mtime', async () => {
+    const now = Date.now()
+    const todoConfig = { todoMaxAgeDays: 3 }
+    const snapshot = (stampLine) =>
+      [
+        '# 当前待办',
+        '',
+        '- 会话：session-old',
+        ...(stampLine === null ? [] : [stampLine]),
+        '',
+        '- [ ] 待办条目',
+        '',
+      ].join('\n')
+
+    const staleStamp = await mountStatusPanel('todos-stale-stamp', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(`- 更新：${localStamp(now - 5.5 * DAY_MS)}`) },
+    })
+    try {
+      const result = await staleStamp.status()
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected only the TODOS warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /TODOS\.md/u)
+      assert.match(result.warnings[0], /过期/u)
+      const rendered = staleStamp.render(result)
+      assert.match(rendered, /⚠ 健康提示：/u)
+      assert.ok(rendered.includes(result.warnings[0]))
+    } finally {
+      staleStamp.dispose()
+    }
+
+    const freshStamp = await mountStatusPanel('todos-fresh-stamp', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(`- 更新：${localStamp(now - 1.5 * DAY_MS)}`) },
+    })
+    try {
+      const result = await freshStamp.status()
+      assert.deepEqual(result.warnings, [], 'a snapshot newer than todoMaxAgeDays must not warn')
+    } finally {
+      freshStamp.dispose()
+    }
+
+    const staleMtime = await mountStatusPanel('todos-stale-mtime', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(null) },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 5.5 * DAY_MS) },
+    })
+    try {
+      const result = await staleMtime.status()
+      assert.equal(result.warnings.length, 1, 'an unstamped snapshot must fall back to its mtime')
+      assert.match(result.warnings[0], /TODOS\.md/u)
+      assert.match(result.warnings[0], /过期/u)
+    } finally {
+      staleMtime.dispose()
+    }
+
+    const freshMtime = await mountStatusPanel('todos-fresh-mtime', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': snapshot(null) },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 1.5 * DAY_MS) },
+    })
+    try {
+      const result = await freshMtime.status()
+      assert.deepEqual(result.warnings, [], 'a fresh mtime fallback must not warn')
+    } finally {
+      freshMtime.dispose()
+    }
+
+    const empty = await mountStatusPanel('todos-empty', {
+      config: todoConfig,
+      files: { '.dsh-memory/TODOS.md': '' },
+      mtimes: { '.dsh-memory/TODOS.md': new Date(now - 5.5 * DAY_MS) },
+    })
+    try {
+      const result = await empty.status()
+      assert.deepEqual(result.warnings, [], 'an empty TODOS.md must not warn even with an old mtime')
+    } finally {
+      empty.dispose()
+    }
+  })
+
+  await test('memory_status reports duplicate titles in warnings and keeps the original render line', async () => {
+    const now = Date.now()
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [事实] 部署流程：旧的三步`,
+      `- ${localStamp(now - 1.1 * DAY_MS)} [事实] 部署流程：新的两步`,
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('duplicates', {
+      files: { '.dsh-memory/MEMORY.md': memoryText },
+    })
+    try {
+      const result = await panel.status()
+      assert.equal(result.notes.duplicateTitleCount, 1)
+      assert.deepEqual(result.notes.duplicateTitles, ['MEMORY.md：部署流程（2 条）'])
+      assert.equal(
+        result.warnings.length,
+        1,
+        `expected only the duplicate warning, got ${JSON.stringify(result.warnings)}`,
+      )
+      assert.match(result.warnings[0], /同名键重复 1 个/u)
+      assert.match(result.warnings[0], /部署流程/u)
+      assert.match(
+        result.warnings[0],
+        /下次写该键只会覆盖一条，建议手工合并/u,
+        'the warning must reuse the existing duplicate-title wording',
+      )
+      const rendered = panel.render(result)
+      // 原有那行保留原文案
+      assert.match(
+        rendered,
+        /同名键重复 1 个（下次写该键只会覆盖一条，建议手工合并）：MEMORY\.md：部署流程（2 条）/u,
+      )
+      const lines = rendered.split('\n')
+      assert.equal(lines.at(-1), `⚠ 健康提示：${result.warnings[0]}`)
+      assert.equal((rendered.match(/⚠ 健康提示：/gu) ?? []).length, 1)
+    } finally {
+      panel.dispose()
+    }
+  })
+
+  await test('memory_status lastUpdateDays uses the last entry stamp, mtime fallback and -1 when missing', async () => {
+    const now = Date.now()
+    const rootText = '# 根记忆\n\n- 根条目\n'
+    const memoryText = [
+      '# 长期记忆',
+      '',
+      `- ${localStamp(now - 1.5 * DAY_MS)} [事实] 最近写入：第一条`,
+      `- ${localStamp(now - 5.5 * DAY_MS)} [事实] 更旧：最后一条`,
+      '',
+    ].join('\n')
+    const progressText = '# 任务进度\n\n这条进度没有标准时间戳，只能退回文件 mtime。\n'
+    const panel = await mountStatusPanel('last-update', {
+      files: {
+        'MEMORY.md': rootText,
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+      },
+      mtimes: {
+        'MEMORY.md': new Date(now - 2.5 * DAY_MS),
+        '.dsh-memory/MEMORY.md': new Date(now - 0.5 * DAY_MS),
+        '.dsh-memory/PROGRESS.md': new Date(now - 4.5 * DAY_MS),
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.deepEqual(
+        result.lastUpdateDays,
+        { memory: 5, progress: 4, rootMemory: 2 },
+        'memory/progress use the last entry stamp (not mtime, not the first/newest entry); root uses mtime',
+      )
+      assert.equal(result.memoryChars, memoryText.length)
+      assert.equal(result.progressChars, progressText.length)
+      assert.equal(result.rootMemoryChars, rootText.length)
+      assert.deepEqual(result.warnings, [])
+    } finally {
+      panel.dispose()
+    }
+
+    const missing = await mountStatusPanel('last-update-missing', {
+      remove: ['.dsh-memory/MEMORY.md', '.dsh-memory/PROGRESS.md'],
+    })
+    try {
+      const result = await missing.status()
+      assert.deepEqual(
+        result.lastUpdateDays,
+        { memory: -1, progress: -1, rootMemory: -1 },
+        'missing files must report -1, never null (R11)',
+      )
+      for (const value of Object.values(result.lastUpdateDays)) {
+        assert.ok(Number.isInteger(value), 'lastUpdateDays must be integers (R11)')
+        assert.notEqual(value, null)
+      }
+      assert.equal(result.memoryChars, 0)
+      assert.equal(result.progressChars, 0)
+      assert.equal(result.rootMemoryChars, 0)
+      assert.equal(result.memoryBytes, 0)
+      assert.equal(result.progressBytes, 0)
+      assert.deepEqual(result.warnings, [])
+    } finally {
+      missing.dispose()
+    }
+  })
+
+  await test('memory_status output schema declares the health fields without union or null types', () => {
+    const registered = []
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          registered.push(definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, {})
+    try {
+      const status = registered.find((definition) => definition.name === 'memory_status')
+      assert.ok(status, 'memory_status must be registered')
+      const schema = status.output.schema
+      assert.equal(schema.additionalProperties, false)
+      const existingFields = [
+        'dir',
+        'sessions',
+        'memoryBytes',
+        'progressBytes',
+        'digestChars',
+        'digest',
+        'tracked',
+        'capture',
+        'session',
+        'file',
+        'bufferHuman',
+        'eventCount',
+        'injectMode',
+        'query',
+        'origin',
+        'delegationDepth',
+        'notes',
+      ]
+      for (const field of existingFields) {
+        assert.ok(field in schema.properties, `${field} must stay in output.schema.properties`)
+        assert.ok(schema.required.includes(field), `${field} must stay in output.schema.required`)
+      }
+      const newFields = ['memoryChars', 'progressChars', 'rootMemoryChars', 'lastUpdateDays', 'warnings']
+      for (const field of newFields) {
+        assert.ok(field in schema.properties, `${field} must be declared in output.schema.properties`)
+        assert.ok(schema.required.includes(field), `${field} must be listed in output.schema.required`)
+      }
+      assert.deepEqual(schema.properties.memoryChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.progressChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.rootMemoryChars, { type: 'integer' })
+      assert.deepEqual(schema.properties.lastUpdateDays, {
+        type: 'object',
+        additionalProperties: false,
+        required: ['memory', 'progress', 'rootMemory'],
+        properties: {
+          memory: { type: 'integer' },
+          progress: { type: 'integer' },
+          rootMemory: { type: 'integer' },
+        },
+      })
+      assert.deepEqual(schema.properties.warnings, { type: 'array', items: { type: 'string' } })
+
+      // R11：只用基础类型，不能出现 union type / anyOf / null（provider 校验会直接拒绝）
+      const walk = (node, path) => {
+        if (node === null || typeof node !== 'object') return
+        if (Array.isArray(node)) {
+          node.forEach((item, index) => walk(item, `${path}[${index}]`))
+          return
+        }
+        for (const key of ['anyOf', 'oneOf', 'allOf', 'not']) {
+          assert.ok(!(key in node), `${path} must not use ${key} (R11: base types only)`)
+        }
+        assert.ok(!('nullable' in node), `${path} must not use nullable (R11: base types only)`)
+        if ('type' in node) {
+          assert.equal(typeof node.type, 'string', `${path}.type must be a single base type, not a union`)
+          assert.ok(
+            ['object', 'array', 'string', 'integer', 'number', 'boolean'].includes(node.type),
+            `${path}.type ${node.type} must be a base JSON Schema type`,
+          )
+        }
+        for (const [key, value] of Object.entries(node)) walk(value, `${path}.${key}`)
+      }
+      walk(schema, 'output.schema')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('memory_status health warnings keep the fixed order and render one joined line', async () => {
+    const now = Date.now()
+    const quotaConfig = { maxInjectChars: 4000, historyReserveRatio: 0.3, todoMaxAgeDays: 3 }
+    const plan = t.planBudget(4000, 0.3)
+    const rootLimit = plan.sections.find((section) => section.key === 'rootMemory').limit
+    const memoryLimit = plan.sections.find((section) => section.key === 'memory').limit
+    const progressLimit = plan.sections.find((section) => section.key === 'progress').limit
+    assert.ok(rootLimit < 2000, 'fixture must use the scaled root quota, not the nominal 2000')
+    const dupStamp = localStamp(now - 1.5 * DAY_MS)
+    const memoryPrefix = [
+      '# 长期记忆',
+      '',
+      `- ${dupStamp} [事实] 重复键：第一条`,
+      `- ${dupStamp} [事实] 重复键：第二条`,
+      '',
+    ].join('\n')
+    const memoryText = fitChars(memoryPrefix, memoryLimit + 60)
+    const progressText = fitChars('# 任务进度\n\n', progressLimit + 60)
+    const todosText = [
+      '# 当前待办',
+      '',
+      '- 会话：session-old',
+      `- 更新：${localStamp(now - 5.5 * DAY_MS)}`,
+      '',
+      '- [ ] 待办条目',
+      '',
+    ].join('\n')
+    const panel = await mountStatusPanel('all-warnings', {
+      config: quotaConfig,
+      files: {
+        'MEMORY.md': fitChars('# 根记忆\n\n', rootLimit + 1, '乙'),
+        '.dsh-memory/MEMORY.md': memoryText,
+        '.dsh-memory/PROGRESS.md': progressText,
+        '.dsh-memory/TODOS.md': todosText,
+      },
+    })
+    try {
+      const result = await panel.status()
+      assert.equal(result.notes.duplicateTitleCount, 1)
+      assert.equal(
+        result.warnings.length,
+        5,
+        `expected all five warnings, got ${JSON.stringify(result.warnings, null, 2)}`,
+      )
+      for (const warning of result.warnings) {
+        assert.equal(typeof warning, 'string')
+        assert.ok(warning.length > 0)
+      }
+      // 固定顺序：根 MEMORY.md → MEMORY.md → PROGRESS.md → TODOS.md → 同名键重复
+      assert.match(result.warnings[0], /根 MEMORY\.md/u)
+      assert.ok(hasNumber(result.warnings[0], rootLimit))
+      assert.match(result.warnings[1], /MEMORY\.md/u)
+      assert.doesNotMatch(result.warnings[1], /根 MEMORY\.md/u)
+      assert.ok(hasNumber(result.warnings[1], memoryLimit))
+      assert.match(result.warnings[2], /PROGRESS\.md/u)
+      assert.ok(hasNumber(result.warnings[2], progressLimit))
+      assert.match(result.warnings[3], /TODOS\.md/u)
+      assert.match(result.warnings[3], /过期/u)
+      assert.match(result.warnings[4], /同名键重复 1 个/u)
+      assert.match(result.warnings[4], /重复键/u)
+
+      const rendered = panel.render(result)
+      const lines = rendered.split('\n')
+      // 末尾只追加一行，前缀与分隔符固定
+      assert.equal(lines.at(-1), `⚠ 健康提示：${result.warnings.join('；')}`)
+      assert.equal((rendered.match(/⚠ 健康提示：/gu) ?? []).length, 1)
+      // 既有行与原文案仍在
+      assert.ok(rendered.includes(`MEMORY.md：${result.memoryBytes} 字节`))
+      assert.ok(rendered.includes(`PROGRESS.md：${result.progressBytes} 字节`))
+      assert.match(
+        rendered,
+        /同名键重复 1 个（下次写该键只会覆盖一条，建议手工合并）：MEMORY\.md：重复键（2 条）/u,
+      )
+      assert.match(rendered, /本会话归属：/u)
+    } finally {
+      panel.dispose()
+    }
+  })
+
   await test('T4b docs do not contradict the implementation', async () => {
     // 文档与实现漂移是本批问题的重灾区：CONFIG 里那两句（“任何情况下都不写”“取不到时
     // 退回 agent 树”）与实际判据正好相反，用户照着排查会被带偏。这类矛盾只能靠
@@ -5270,10 +6835,11 @@ try {
       }
     }
     assert.deepEqual(problems, [], 'the ledger must stay machine-checkable')
-    // ④ 开放存量：这个数字**只允许单调下降**；确实需要上调时（例如当轮新记入一条 M/L 级发现），
-    //    改这里的常量并在提交信息里说明理由即可——所以这里**只**断言计数，不再叠一条「必须为空」的
-    //    硬断言：那会让「上调这个数字」变成永远无效的死路（死逃生口本身就是 bug）。
-    const expectedOpenItems = 0
+    // ④ 开放**既有存量**：这个数字只允许单调下降（本轮 0 → 2 为新记入的 KI-14/KI-15，既有存量仍为 0）；
+    //    确实需要上调时（例如当轮新记入一条 M/L 级发现），改这里的常量并在提交信息里说明理由即可——
+    //    所以这里**只**断言计数，不再叠一条「必须为空」的硬断言：那会让「上调这个数字」变成永远无效的死路
+    //    （死逃生口本身就是 bug）。
+    const expectedOpenItems = 2
     assert.equal(
       open.length,
       expectedOpenItems,
@@ -6092,6 +7658,1379 @@ try {
     const digest = await t.buildDigest(emptyState, config)
     assert.match(digest, /暂无历史记忆/)
     assert.match(digest, /memory_search/)
+  })
+
+  /**
+   * 任务 5（`memory_compact`）夹具：真实 `mod.apply()` + 独立工作区。
+   * 先用无副作用的 `memory_search` 探针等异步 install 把 state 装好，再写夹具文件——
+   * `ensureRoot()` 会给缺失的 `MEMORY.md` / `PROGRESS.md` 建骨架，先装好再覆盖才能得到精确夹具。
+   * 默认把所有压缩阈值设成 0（关闭），需要哪一项就在 configOverrides 里显式打开。
+   */
+  const mountCompactPlugin = async (name, configOverrides = {}) => {
+    const cwd = join(root, `compact-${name}`)
+    const dir = join(cwd, '.dsh-memory')
+    const tools = new Map()
+    const listeners = new Map()
+    const makeAgent = (suffix, header = {}) => ({
+      id: `agent-compact-${name}${suffix}`,
+      session: {
+        id: `session-compact-${name}${suffix}`,
+        header: { cwd, createdAt: Date.now(), ...header },
+        deriveMessages: () => [],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    })
+    const agent = makeAgent('')
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(
+      fakeCtx,
+      t.resolveConfig({
+        compactThresholdChars: 0,
+        compactThresholdEntries: 0,
+        sessionMaxAgeDays: 0,
+        ...configOverrides,
+      }),
+    )
+    await waitForTool(() => tools.get('memory_search').execute({ query: 'compact-warmup-probe' }, { agent }))
+    const compact = (target = agent) => tools.get('memory_compact').execute({}, { agent: target })
+    // 显式跑完 install()：子代理用例要在不重试的前提下断言精确抛错，且必须走真实 apply()/install() 路径。
+    const installAgent = async (target) => {
+      const onCreated = listeners.get('agent/created')
+      if (typeof onCreated === 'function') await onCreated({ agent: target })
+    }
+    const render = (result) =>
+      tools
+        .get('memory_compact')
+        .output.render({}, result)
+        .map((part) => part.text)
+        .join('\n')
+    return { cwd, dir, tools, agent, makeAgent, installAgent, compact, render, dispose }
+  }
+
+  await test('compact thresholds default and clamp to their ranges', () => {
+    const defaults = t.resolveConfig({})
+    assert.equal(defaults.compactThresholdChars, 12000)
+    assert.equal(defaults.compactThresholdEntries, 40)
+    assert.equal(defaults.sessionMaxAgeDays, 30)
+    // 0 是显式关闭开关，不是缺省值：必须原样保留
+    assert.equal(t.resolveConfig({ compactThresholdChars: 0 }).compactThresholdChars, 0)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: 0 }).compactThresholdEntries, 0)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: 0 }).sessionMaxAgeDays, 0)
+    assert.equal(t.resolveConfig({ compactThresholdChars: 1000001 }).compactThresholdChars, 1000000)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: 10001 }).compactThresholdEntries, 10000)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: 3651 }).sessionMaxAgeDays, 3650)
+    assert.equal(t.resolveConfig({ compactThresholdChars: -1 }).compactThresholdChars, 0)
+    assert.equal(t.resolveConfig({ compactThresholdEntries: -1 }).compactThresholdEntries, 0)
+    assert.equal(t.resolveConfig({ sessionMaxAgeDays: -1 }).sessionMaxAgeDays, 0)
+    assert.equal(t.resolveConfig({ compactThresholdChars: 'bogus' }).compactThresholdChars, 12000)
+  })
+
+  await test('extractEntryMonth parses production timestamps and rejects untimestamped lines', () => {
+    assert.equal(t.extractEntryMonth('- 2026-11-05 10:20:30 [事实] 标题：正文'), '2026-11')
+    assert.equal(t.extractEntryMonth('- 2026-11-05 10:20:30 [事实] 标题：正文\n  续行'), '2026-11')
+    assert.equal(t.extractEntryMonth('- 没有时间戳的手工条目'), '')
+    assert.equal(t.extractEntryMonth('## 章节标题'), '')
+  })
+
+  await test('archivePlanFor keeps live entries and hands old entries to month buckets', () => {
+    const now = new Date(2026, 11, 20, 12, 0, 0).getTime()
+    const text = [
+      '# 长期记忆',
+      '',
+      '> 由 dsh-memory 维护：跨会话的长期事实。',
+      '',
+      '## 固定段落',
+      '',
+      '- 2026-10-05 10:00:00 [事实] 十月旧条目：应归档',
+      '  十月续行：必须跟着条目一起走',
+      '- 2026-11-02 09:30:00 [决定] 十一月旧条目：也归档',
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '- 2027-01-01 08:00:00 [事实] 未来条目：保留',
+      '- 手工条目：没有时间戳要保留',
+      '- 2026-10-06 10:00:00 [事实] 当前状态：部署进行中',
+      '- 2026-10-07 10:00:00 [事实] 部署计划：当前状态是灰度中',
+      '- 2026-10-08 10:00:00 [偏好] 旧偏好条目：保留',
+      '- 2026-10-09 10:00:00 [事实] ★ 核心约束：保留',
+      '- 2026-10-10 10:00:00 [事实] 普通说明 ★ 非标题开头：归档',
+      '',
+    ].join('\n')
+    const plan = t.archivePlanFor(text, { now })
+    assert.deepEqual(
+      plan.archived.map((item) => item.month),
+      ['2026-10', '2026-11', '2026-10'],
+      'archived entries must carry their month bucket in source order',
+    )
+    assert.equal(
+      plan.archived[0].block,
+      '- 2026-10-05 10:00:00 [事实] 十月旧条目：应归档\n  十月续行：必须跟着条目一起走',
+      'an archived entry must keep its title line and manual continuation verbatim',
+    )
+    for (const kept of [
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '- 2027-01-01 08:00:00 [事实] 未来条目：保留',
+      '- 手工条目：没有时间戳要保留',
+      '- 2026-10-06 10:00:00 [事实] 当前状态：部署进行中',
+      '- 2026-10-07 10:00:00 [事实] 部署计划：当前状态是灰度中',
+      '- 2026-10-08 10:00:00 [偏好] 旧偏好条目：保留',
+      '- 2026-10-09 10:00:00 [事实] ★ 核心约束：保留',
+    ]) {
+      assert.ok(plan.text.includes(kept), `live entry must stay active: ${kept}`)
+    }
+    for (const moved of ['十月旧条目', '十月续行', '十一月旧条目', '普通说明 ★ 非标题开头']) {
+      assert.ok(!plan.text.includes(moved), `archived entry must leave the active file: ${moved}`)
+    }
+    assert.ok(plan.text.includes('# 长期记忆'), 'skeleton header must survive')
+    assert.ok(plan.text.includes('## 固定段落'), 'non-entry section heading must survive')
+    assert.ok(plan.text.endsWith('\n') && !plan.text.endsWith('\n\n'), 'active file must end with exactly one newline')
+  })
+
+  await test('memory_compact output schema is closed and reports a readable no-op', async () => {
+    const run = await mountCompactPlugin('schema-noop')
+    try {
+      const tool = run.tools.get('memory_compact')
+      assert.ok(tool, 'memory_compact must be registered')
+      assert.deepEqual(tool.parameters, { type: 'object', additionalProperties: false, properties: {} })
+      assert.equal(typeof tool.output?.render, 'function')
+      assert.deepEqual(tool.output.schema, {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'archivedEntries', 'archivedFiles', 'sessionsArchived', 'sessionsKept'],
+        properties: {
+          ok: { type: 'boolean' },
+          archivedEntries: { type: 'integer' },
+          archivedFiles: { type: 'array', items: { type: 'string' } },
+          sessionsArchived: { type: 'integer' },
+          sessionsKept: { type: 'integer' },
+        },
+      })
+      const result = await run.compact()
+      assert.deepEqual(result, {
+        ok: true,
+        archivedEntries: 0,
+        archivedFiles: [],
+        sessionsArchived: 0,
+        sessionsKept: 0,
+      })
+      const rendered = run.render(result)
+      assert.equal(typeof rendered, 'string')
+      assert.ok(rendered.trim().length > 0, 'no-op render must still be readable text')
+      assert.doesNotMatch(rendered, /undefined|NaN/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact archives old entries into monthly files and keeps live entries', async () => {
+    const run = await mountCompactPlugin('archive-by-month', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const nowDate = new Date()
+      const oldYear = nowDate.getFullYear() - 1
+      const currentStamp = localStamp(nowDate.getTime())
+      const futureStamp = `${nowDate.getFullYear() + 2}-01-01 08:00:00`
+      const octStamp = `${oldYear}-10-05 10:00:00`
+      const novStamp = `${oldYear}-11-02 09:30:00`
+      const memoryText = [
+        '# 长期记忆',
+        '',
+        '> 由 dsh-memory 维护：跨会话的长期事实、决定、偏好。纯文本，可自由编辑。',
+        `> 工作区：${run.cwd}`,
+        '',
+        '## 固定段落',
+        '',
+        `- ${octStamp} [事实] 十月旧条目：应移入归档`,
+        '  旧条目续行：手工补充不能丢',
+        `- ${novStamp} [决定] 十一月旧条目：也归档`,
+        `- ${currentStamp} [事实] 当前月条目：保留`,
+        `- ${futureStamp} [事实] 未来条目：保留`,
+        '- 手工条目无时间戳：保留',
+        `- ${octStamp} [事实] 当前状态：部署进行中`,
+        `- ${octStamp} [事实] 部署计划：当前状态是灰度中`,
+        `- ${octStamp} [偏好] 旧偏好条目：保留`,
+        `- ${octStamp} [事实] ★ 核心约束：保留`,
+        `- ${octStamp} [事实] 普通说明 ★ 非标题开头：归档`,
+        '',
+      ].join('\n')
+      const progressText = [
+        '# 任务进度',
+        '',
+        '> 由 dsh-memory 维护：任务进度、错误、待办。纯文本，可自由编辑。',
+        `> 工作区：${run.cwd}`,
+        '',
+        `- ${octStamp} [进度] 十月旧进度：归档`,
+        `- ${currentStamp} [进度] 当前进度：保留`,
+        `- ${novStamp} [错误] 十一月旧错误：归档`,
+        '',
+      ].join('\n')
+      await writeFile(join(run.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(run.dir, 'PROGRESS.md'), progressText, 'utf8')
+
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.archivedEntries, 5, '3 MEMORY + 2 PROGRESS entries must be archived')
+      assert.deepEqual(result.archivedFiles, [
+        `.dsh-memory/archive/memory-${oldYear}-10.md`,
+        `.dsh-memory/archive/memory-${oldYear}-11.md`,
+        `.dsh-memory/archive/progress-${oldYear}-10.md`,
+        `.dsh-memory/archive/progress-${oldYear}-11.md`,
+      ])
+      assert.equal(result.sessionsArchived, 0)
+      assert.equal(result.sessionsKept, 0)
+
+      const memoryAfter = await readFile(join(run.dir, 'MEMORY.md'), 'utf8')
+      for (const kept of [
+        `- ${currentStamp} [事实] 当前月条目：保留`,
+        `- ${futureStamp} [事实] 未来条目：保留`,
+        '- 手工条目无时间戳：保留',
+        `- ${octStamp} [事实] 当前状态：部署进行中`,
+        `- ${octStamp} [事实] 部署计划：当前状态是灰度中`,
+        `- ${octStamp} [偏好] 旧偏好条目：保留`,
+        `- ${octStamp} [事实] ★ 核心约束：保留`,
+      ]) {
+        assert.ok(memoryAfter.includes(kept), `live entry must stay in MEMORY.md: ${kept}`)
+      }
+      for (const moved of ['十月旧条目', '旧条目续行', '十一月旧条目', '普通说明 ★ 非标题开头']) {
+        assert.ok(!memoryAfter.includes(moved), `archived entry must leave MEMORY.md: ${moved}`)
+      }
+      assert.ok(memoryAfter.includes('# 长期记忆') && memoryAfter.includes('## 固定段落'))
+      assert.ok(memoryAfter.endsWith('\n') && !memoryAfter.endsWith('\n\n'), 'MEMORY.md must end with one newline')
+
+      const progressAfter = await readFile(join(run.dir, 'PROGRESS.md'), 'utf8')
+      assert.ok(progressAfter.includes(`- ${currentStamp} [进度] 当前进度：保留`))
+      assert.ok(!progressAfter.includes('十月旧进度') && !progressAfter.includes('十一月旧错误'))
+      assert.ok(progressAfter.includes('# 任务进度'))
+
+      const octMemory = await readFile(join(run.dir, 'archive', `memory-${oldYear}-10.md`), 'utf8')
+      assert.ok(
+        octMemory.startsWith(`# 记忆归档 · MEMORY · ${oldYear}-10\n\n`),
+        'monthly archive must start with its header + blank line',
+      )
+      assert.ok(
+        octMemory.includes(`- ${octStamp} [事实] 十月旧条目：应移入归档\n  旧条目续行：手工补充不能丢`),
+        'archived block must preserve the entry line and its continuation verbatim',
+      )
+      assert.ok(octMemory.includes(`- ${octStamp} [事实] 普通说明 ★ 非标题开头：归档`))
+      assert.ok(!octMemory.includes('当前月条目') && !octMemory.includes('★ 核心约束'))
+      assert.ok(octMemory.endsWith('\n') && !octMemory.endsWith('\n\n'), 'monthly archive must end with one newline')
+      assert.ok(!octMemory.includes('\n\n\n'), 'monthly archive must not pile up blank lines')
+
+      const novMemory = await readFile(join(run.dir, 'archive', `memory-${oldYear}-11.md`), 'utf8')
+      assert.ok(novMemory.startsWith(`# 记忆归档 · MEMORY · ${oldYear}-11\n\n`))
+      assert.ok(novMemory.includes(`- ${novStamp} [决定] 十一月旧条目：也归档`))
+
+      const octProgress = await readFile(join(run.dir, 'archive', `progress-${oldYear}-10.md`), 'utf8')
+      assert.ok(octProgress.startsWith(`# 记忆归档 · PROGRESS · ${oldYear}-10\n\n`))
+      assert.ok(octProgress.includes(`- ${octStamp} [进度] 十月旧进度：归档`))
+      assert.ok(!octProgress.includes('当前进度'))
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact appends to an existing monthly archive without rewriting its header', async () => {
+    const run = await mountCompactPlugin('archive-append', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const now = new Date()
+      const oldYear = now.getFullYear() - 1
+      const stamp = `${oldYear}-10-05 10:00:00`
+      const archiveDir = join(run.dir, 'archive')
+      await mkdir(archiveDir, { recursive: true })
+      const archivePath = join(archiveDir, `memory-${oldYear}-10.md`)
+      await writeFile(
+        archivePath,
+        `# 记忆归档 · MEMORY · ${oldYear}-10\n\n- ${oldYear}-10-01 09:00:00 [事实] 既有归档条目：必须保留\n`,
+        'utf8',
+      )
+      await writeFile(
+        join(run.dir, 'MEMORY.md'),
+        [
+          '# 长期记忆',
+          '',
+          `- ${stamp} [事实] 追加归档条目一：新增`,
+          `- ${stamp} [事实] 追加归档条目二：新增`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const result = await run.compact()
+      assert.equal(result.archivedEntries, 2)
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-10.md`])
+      const text = await readFile(archivePath, 'utf8')
+      assert.equal(
+        (text.match(/# 记忆归档 · MEMORY/gu) ?? []).length,
+        1,
+        'existing archive header must not be duplicated',
+      )
+      assert.ok(text.includes('既有归档条目：必须保留'), 'existing archived entry must survive')
+      assert.ok(text.includes('追加归档条目一') && text.includes('追加归档条目二'))
+      assert.ok(
+        text.indexOf('既有归档条目') < text.indexOf('追加归档条目一'),
+        'new entries must be appended after existing archive content',
+      )
+      assert.ok(text.endsWith('\n') && !text.endsWith('\n\n'))
+      assert.ok(!text.includes('\n\n\n'))
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact triggers only above the char and entry thresholds', async () => {
+    const now = new Date()
+    const oldYear = now.getFullYear() - 1
+    const oldStamp = `${oldYear}-03-04 05:06:07`
+    const limit = 300
+    const memoryPrefix = `# 长期记忆\n\n- ${oldStamp} [事实] 字符阈值旧条目：归档\n\n`
+    const progressPrefix = `# 任务进度\n\n- ${oldStamp} [进度] 字符阈值旧进度：归档\n\n`
+    assert.ok(memoryPrefix.length < limit && progressPrefix.length < limit, 'threshold fixture prefixes must fit')
+
+    // ① 恰好等于字符阈值：不触发
+    const atChar = await mountCompactPlugin('threshold-chars-at', {
+      compactThresholdChars: limit,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = fitChars(memoryPrefix, limit, '甲')
+      const progressText = fitChars(progressPrefix, limit - 1, '乙')
+      await writeFile(join(atChar.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(atChar.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await atChar.compact()
+      assert.equal(result.archivedEntries, 0, 'fileChars === threshold must not trigger')
+      assert.deepEqual(result.archivedFiles, [])
+      assert.equal(await readFile(join(atChar.dir, 'MEMORY.md'), 'utf8'), memoryText)
+      assert.equal(await readFile(join(atChar.dir, 'PROGRESS.md'), 'utf8'), progressText)
+    } finally {
+      atChar.dispose()
+    }
+
+    // ② 超过字符阈值 1：只触发 MEMORY（PROGRESS 低于同一阈值 → 两文件各自判断）
+    const overChar = await mountCompactPlugin('threshold-chars-over', {
+      compactThresholdChars: limit,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = fitChars(memoryPrefix, limit + 1, '甲')
+      const progressText = fitChars(progressPrefix, limit - 1, '乙')
+      await writeFile(join(overChar.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(overChar.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await overChar.compact()
+      assert.equal(result.archivedEntries, 1, 'fileChars === threshold + 1 must trigger')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-03.md`])
+      assert.ok(!(await readFile(join(overChar.dir, 'MEMORY.md'), 'utf8')).includes('字符阈值旧条目'))
+      assert.equal(
+        await readFile(join(overChar.dir, 'PROGRESS.md'), 'utf8'),
+        progressText,
+        'PROGRESS.md under the same threshold must stay untouched',
+      )
+      assert.equal(await exists(join(overChar.dir, 'archive', `progress-${oldYear}-03.md`)), false)
+    } finally {
+      overChar.dispose()
+    }
+
+    const makeEntries = (marker, count) =>
+      [
+        '# 长期记忆',
+        '',
+        ...Array.from({ length: count }, (_, i) => `- ${oldStamp} [事实] ${marker}${i + 1}：正文`),
+        '',
+      ].join('\n')
+
+    // ③ 恰好等于条数阈值：不触发
+    const atEntries = await mountCompactPlugin('threshold-entries-at', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 2,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = makeEntries('条数阈值条目', 2)
+      await writeFile(join(atEntries.dir, 'MEMORY.md'), memoryText, 'utf8')
+      const result = await atEntries.compact()
+      assert.equal(result.archivedEntries, 0, 'entryCount === threshold must not trigger')
+      assert.equal(await readFile(join(atEntries.dir, 'MEMORY.md'), 'utf8'), memoryText)
+    } finally {
+      atEntries.dispose()
+    }
+
+    // ④ 超过条数阈值 1：只触发 MEMORY（PROGRESS 恰好等于阈值不触发）
+    const overEntries = await mountCompactPlugin('threshold-entries-over', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 2,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const memoryText = makeEntries('条数阈值条目', 3)
+      const progressText = [
+        '# 任务进度',
+        '',
+        `- ${oldStamp} [进度] 条数阈值进度1：正文`,
+        `- ${oldStamp} [进度] 条数阈值进度2：正文`,
+        '',
+      ].join('\n')
+      await writeFile(join(overEntries.dir, 'MEMORY.md'), memoryText, 'utf8')
+      await writeFile(join(overEntries.dir, 'PROGRESS.md'), progressText, 'utf8')
+      const result = await overEntries.compact()
+      assert.equal(result.archivedEntries, 3, 'entryCount === threshold + 1 must trigger')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-03.md`])
+      assert.equal(await readFile(join(overEntries.dir, 'PROGRESS.md'), 'utf8'), progressText)
+    } finally {
+      overEntries.dispose()
+    }
+  })
+
+  await test('memory_compact turns old sessions into recaps and deletes the originals', async () => {
+    const run = await mountCompactPlugin('sessions-recap', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      await mkdir(sessionsDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const freshAt = new Date()
+      const sessionA = [
+        '# 会话记录 · 2026-01-15',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0001',
+        '- 开始：2026-01-15 10:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
+        '',
+        '## 第 1 轮 · 2026-01-15 10:00:05',
+        '- 用户：旧会话第一问',
+        '- 助手：旧会话第一答',
+        '- 状态：完成',
+        '',
+        '## 第 2 轮 · 2026-01-15 10:05:00',
+        '- 用户：旧会话最后问',
+        '- 助手：旧会话最终结论',
+        '- 状态：完成',
+        '',
+      ].join('\n')
+      const sessionB = [
+        '# 会话记录 · 2026-01-16',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0002',
+        '- 开始：2026-01-16 09:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-16 09:00:05',
+        '- 用户：只有一问没有助手',
+        '- 状态：完成',
+        '',
+      ].join('\n')
+      const sessionC = [
+        '# 会话记录 · 2026-01-17',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0003',
+        '- 开始：2026-01-17 09:00:00',
+        '- 说明：dsh-memory 每轮自动记录关键信息（纯文本，可编辑/删除）。',
+        '',
+      ].join('\n')
+      const sessionD = [
+        '# 会话记录 · 2026-01-18',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-fresh-0004',
+        '- 开始：2026-01-18 09:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-18 09:00:05',
+        '- 用户：新鲜会话问题',
+        '- 助手：新鲜回答',
+        '',
+      ].join('\n')
+      const fixtures = [
+        ['2026-01-15_sessold001.md', sessionA, oldAt],
+        ['2026-01-16_sessold002.md', sessionB, oldAt],
+        ['2026-01-17_sessold003.md', sessionC, oldAt],
+        ['2026-01-18_fresh001.md', sessionD, freshAt],
+      ]
+      for (const [fileName, content, when] of fixtures) {
+        const path = join(sessionsDir, fileName)
+        await writeFile(path, content, 'utf8')
+        await utimes(path, when, when)
+      }
+
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.sessionsArchived, 2, 'two old sessions with user turns must be archived')
+      assert.equal(result.sessionsKept, 1, 'the old session without user lines must be kept')
+      assert.equal(result.archivedEntries, 0)
+      assert.deepEqual(result.archivedFiles, [])
+
+      // 生成 recap 的两份原日志被删；无用户行的那份与新鲜会话原样保留
+      assert.equal(await exists(join(sessionsDir, '2026-01-15_sessold001.md')), false)
+      assert.equal(await exists(join(sessionsDir, '2026-01-16_sessold002.md')), false)
+      assert.equal(await readFile(join(sessionsDir, '2026-01-17_sessold003.md'), 'utf8'), sessionC)
+      assert.equal(await readFile(join(sessionsDir, '2026-01-18_fresh001.md'), 'utf8'), sessionD)
+
+      // recaps/ 原本不存在，必须被创建；无用户行的旧日志与新鲜会话都不该有 recap
+      const recapDir = join(run.dir, 'recaps')
+      const recapNames = (await readdir(recapDir)).sort()
+      assert.deepEqual(recapNames, ['2026-01-15_sessold001.md', '2026-01-16_sessold002.md'])
+
+      const recapA = await readFile(join(recapDir, '2026-01-15_sessold001.md'), 'utf8')
+      assert.match(recapA, /^# 会话摘要 · 2026-01-15$/mu)
+      assert.match(recapA, /^- 会话：session-old-0001$/mu)
+      assert.match(recapA, /^- 轮数：2；状态：已归档（memory_compact）$/mu)
+      assert.match(recapA, /^- 首问：旧会话第一问$/mu)
+      assert.match(recapA, /^- 末问：旧会话最后问$/mu)
+      assert.match(recapA, /^- 最后结论：旧会话最终结论$/mu)
+      assert.match(recapA, /^- 来源：sessions\/2026-01-15_sessold001\.md$/mu)
+      assert.ok(recapA.endsWith('\n') && !recapA.endsWith('\n\n'))
+      assert.doesNotMatch(recapA, /undefined|NaN/u)
+
+      const recapB = await readFile(join(recapDir, '2026-01-16_sessold002.md'), 'utf8')
+      assert.match(recapB, /^# 会话摘要 · 2026-01-16$/mu)
+      assert.match(recapB, /^- 会话：session-old-0002$/mu)
+      assert.match(recapB, /^- 轮数：1；状态：已归档（memory_compact）$/mu)
+      assert.match(recapB, /^- 首问：只有一问没有助手$/mu)
+      assert.match(recapB, /^- 末问：只有一问没有助手$/mu)
+      assert.match(recapB, /^- 来源：sessions\/2026-01-16_sessold002\.md$/mu)
+      assert.doesNotMatch(recapB, /^- 最后结论：/mu, 'recap must omit 最后结论 when the log has no assistant line')
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact never overwrites existing recaps and keeps unrelated recaps', async () => {
+    const run = await mountCompactPlugin('sessions-existing-recap', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const sessionName = '2026-02-01_sessold005.md'
+      await writeFile(
+        join(sessionsDir, sessionName),
+        [
+          '# 会话记录 · 2026-02-01',
+          '',
+          '- 会话：session-old-0005',
+          '- 开始：2026-02-01 10:00:00',
+          '',
+          '## 第 1 轮 · 2026-02-01 10:00:05',
+          '- 用户：旧会话问题',
+          '- 助手：旧会话回答',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      await utimes(join(sessionsDir, sessionName), oldAt, oldAt)
+      const existingRecap = '# 已有摘要\n\n- 手工摘要：不可覆盖\n'
+      await writeFile(join(recapDir, sessionName), existingRecap, 'utf8')
+      const unrelated = '# 别人的摘要\n\n- 保留我\n'
+      await writeFile(join(recapDir, '2026-01-01_manual.md'), unrelated, 'utf8')
+
+      const result = await run.compact()
+      assert.equal(result.sessionsArchived, 1, 'a session with an existing recap still gets its stale log deleted')
+      assert.equal(result.sessionsKept, 0)
+      assert.equal(await exists(join(sessionsDir, sessionName)), false)
+      assert.equal(await readFile(join(recapDir, sessionName), 'utf8'), existingRecap)
+      assert.equal(await readFile(join(recapDir, '2026-01-01_manual.md'), 'utf8'), unrelated)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact leaves sessions untouched when sessionMaxAgeDays is 0', async () => {
+    const run = await mountCompactPlugin('sessions-disabled', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 0,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      await mkdir(sessionsDir, { recursive: true })
+      const sessionName = '2026-03-01_sessold009.md'
+      const content = [
+        '# 会话记录 · 2026-03-01',
+        '',
+        '- 会话：session-old-0009',
+        '- 开始：2026-03-01 10:00:00',
+        '',
+        '## 第 1 轮 · 2026-03-01 10:00:05',
+        '- 用户：超龄但配置关闭清理',
+        '- 助手：也不该写摘要',
+        '',
+      ].join('\n')
+      const path = join(sessionsDir, sessionName)
+      await writeFile(path, content, 'utf8')
+      const oldAt = new Date(Date.now() - 365 * DAY_MS)
+      await utimes(path, oldAt, oldAt)
+
+      const result = await run.compact()
+      assert.deepEqual(result, {
+        ok: true,
+        archivedEntries: 0,
+        archivedFiles: [],
+        sessionsArchived: 0,
+        sessionsKept: 0,
+      })
+      assert.equal(await readFile(path, 'utf8'), content)
+      assert.deepEqual(await readdir(join(run.dir, 'recaps')).catch(() => []), [])
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact is root-only: subagent calls throw while root still compacts the same fixture', async () => {
+    const run = await mountCompactPlugin('root-only', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+      const oldAt = new Date(Date.now() - 60 * DAY_MS)
+      const sessionName = '2026-01-15_old00001.md'
+      const sessionPath = join(sessionsDir, sessionName)
+      const sessionContent = [
+        '# 会话记录 · 2026-01-15',
+        '',
+        `- 工作区：${run.cwd}`,
+        '- 会话：session-old-0001',
+        '- 开始：2026-01-15 10:00:00',
+        '',
+        '## 第 1 轮 · 2026-01-15 10:00:05',
+        '- 用户：子代理不得归档这条旧会话',
+        '- 助手：旧会话回答',
+        '',
+      ].join('\n')
+      await writeFile(sessionPath, sessionContent, 'utf8')
+      await utimes(sessionPath, oldAt, oldAt)
+      const existingRecapPath = join(recapDir, '2026-01-01_manual.md')
+      const existingRecap = '# 已有摘要\n\n- 手工摘要：必须保留\n'
+      await writeFile(existingRecapPath, existingRecap, 'utf8')
+
+      // 子代理走真实 apply()/install()：会话头带显式子代理标记。
+      const subAgent = run.makeAgent('-sub', { origin: 'subagent', delegationDepth: 1 })
+      await run.installAgent(subAgent)
+      await assert.rejects(
+        () => run.compact(subAgent),
+        { message: 'memory_compact is root-only: subagent sessions must not modify workspace-level artifacts' },
+      )
+      assert.equal(
+        await readFile(sessionPath, 'utf8'),
+        sessionContent,
+        'a subagent call must leave the stale session log untouched',
+      )
+      assert.equal(await exists(join(recapDir, sessionName)), false, 'a subagent call must not create a recap')
+      assert.equal(
+        await readFile(existingRecapPath, 'utf8'),
+        existingRecap,
+        'a subagent call must not touch existing recaps',
+      )
+      assert.deepEqual((await readdir(recapDir)).sort(), ['2026-01-01_manual.md'])
+
+      // 同一夹具里 root 调用照常成功。
+      const rootResult = await run.compact()
+      assert.equal(rootResult.ok, true)
+      assert.equal(rootResult.sessionsArchived, 1)
+      assert.equal(await exists(sessionPath), false)
+      assert.equal(await exists(join(recapDir, sessionName)), true)
+      assert.equal(await readFile(existingRecapPath, 'utf8'), existingRecap)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_compact aligns a generated recap mtime with its source log so latestRecap stays correct', async () => {
+    const run = await mountCompactPlugin('recap-mtime', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 0,
+      sessionMaxAgeDays: 30,
+    })
+    try {
+      const sessionsDir = join(run.dir, 'sessions')
+      const recapDir = join(run.dir, 'recaps')
+      await mkdir(sessionsDir, { recursive: true })
+      await mkdir(recapDir, { recursive: true })
+
+      // 真实最近的会话摘要是 newer；待压缩的是 60 天前的老会话。
+      const now = Date.now()
+      const newerAt = new Date(now - 1 * DAY_MS)
+      const oldAt = new Date(now - 60 * DAY_MS)
+      const newerRecapName = '2026-12-19_newer.md'
+      const newerRecapContent = '# 会话摘要 · 2026-12-19\n\n- 首问：NEWER-RECAP-MARKER 最近一次真实会话\n'
+      const newerRecapPath = join(recapDir, newerRecapName)
+      await writeFile(newerRecapPath, newerRecapContent, 'utf8')
+      await utimes(newerRecapPath, newerAt, newerAt)
+
+      const sessionName = '2026-01-15_old00001.md'
+      const sessionPath = join(sessionsDir, sessionName)
+      await writeFile(
+        sessionPath,
+        [
+          '# 会话记录 · 2026-01-15',
+          '',
+          `- 工作区：${run.cwd}`,
+          '- 会话：session-old-0001',
+          '- 开始：2026-01-15 10:00:00',
+          '',
+          '## 第 1 轮 · 2026-01-15 10:00:05',
+          '- 用户：OLD-SESSION-MARKER 旧会话问题',
+          '- 助手：旧会话回答',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      await utimes(sessionPath, oldAt, oldAt)
+
+      const result = await run.compact()
+      assert.equal(result.sessionsArchived, 1)
+      assert.equal(await exists(sessionPath), false, 'the stale session log must be deleted after its recap is written')
+      const recapPath = join(recapDir, sessionName)
+      assert.equal(await exists(recapPath), true, 'a same-name recap must be created')
+      assert.equal(await readFile(newerRecapPath, 'utf8'), newerRecapContent, 'unrelated recaps must stay untouched')
+
+      const recapInfo = await stat(recapPath)
+      assert.ok(
+        Math.abs(recapInfo.mtimeMs - oldAt.getTime()) <= 2000,
+        `the generated recap mtime must match its source log (${recapInfo.mtimeMs} vs ${oldAt.getTime()})`,
+      )
+
+      // 新 root 会话的 digest 仍把真实最近的摘要当「上次会话摘要」；修复前旧 recap 的 mtime=now 会抢到第一位。
+      const freshRoot = {
+        cwd: run.cwd,
+        dir: run.dir,
+        sessionId: 'session-fresh-root-0001',
+        slug: t.sessionSlug('session-fresh-root-0001'),
+        startedAt: Date.now(),
+        isRoot: true,
+      }
+      const digest = await t.buildDigest(
+        freshRoot,
+        t.resolveConfig({ sessionMaxAgeDays: 30, compactThresholdChars: 0, compactThresholdEntries: 0 }),
+      )
+      assert.match(digest, /上次会话摘要（2026-12-19_newer）/u, 'latestRecap must still pick the genuinely newest recap')
+      assert.match(digest, /NEWER-RECAP-MARKER/u)
+      assert.doesNotMatch(
+        digest,
+        /OLD-SESSION-MARKER/u,
+        'the archived old session must not become the last-session summary',
+      )
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search scans the internal archive directory even without archiveDirs', async () => {
+    const run = await searchHarness('search-internal-archive-workspace', {
+      'archive/memory-2020-01.md': [
+        '# 记忆归档 · MEMORY · 2020-01',
+        '',
+        '- 2020-01-05 10:00:00 [事实] 内部归档条目：ARCHIVEINTERNALKEY',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'ARCHIVEINTERNALKEY' })
+      assert.equal(result.matches.length, 1, 'internal archive must be scanned even with archiveDirs empty')
+      assert.equal(result.matches[0].file, '.dsh-memory/archive/memory-2020-01.md')
+      assert.equal(result.files[0].file, '.dsh-memory/archive/memory-2020-01.md')
+      assert.equal(result.totalMatches, 1)
+      assert.equal(result.truncated, false)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search puts refinement files before sessions even when a session scores higher', async () => {
+    const run = await searchHarness(
+      'search-layers-workspace',
+      {
+        'MEMORY.md': ['# 长期记忆', '', '- 2026-01-01 [事实] LAYERKEY 但只命中一个词', ''].join('\n'),
+        'PROGRESS.md': ['# 任务进度', '', '- 2026-01-01 [进度] LAYERKEY 另一个单词命中', ''].join('\n'),
+        'archive/memory-2020-01.md': [
+          '# 记忆归档 · MEMORY · 2020-01',
+          '',
+          '- 2020-01-01 10:00:00 [事实] LAYERKEY SESSKEY 归档双词命中一',
+          '- 2020-01-02 10:00:00 [事实] LAYERKEY SESSKEY 归档双词命中二',
+          '',
+        ].join('\n'),
+        'recaps/2026-01-01_r.md': ['# 会话摘要 · 2026-01-01', '', '- LAYERKEY 摘要单词命中', ''].join('\n'),
+        'sessions/2026-01-01_high.md': [
+          '# 会话记录 · 2026-01-01',
+          '',
+          '- 会话：session-high-0001',
+          '',
+          '## 第 1 轮 · 2026-01-01 10:00:00',
+          '- 用户：LAYERKEY SESSKEY BONUSKEY 会话三词命中一',
+          '',
+          '## 第 2 轮 · 2026-01-01 10:05:00',
+          '- 用户：LAYERKEY SESSKEY BONUSKEY 会话三词命中二',
+          '',
+        ].join('\n'),
+        'sessions/2026-01-02_low.md': [
+          '# 会话记录 · 2026-01-02',
+          '',
+          '- 会话：session-low-0002',
+          '',
+          '## 第 1 轮 · 2026-01-02 10:00:00',
+          '- 用户：SESSKEY 会话单词命中',
+          '',
+        ].join('\n'),
+      },
+      { relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const expectedFiles = [
+        '.dsh-memory/archive/memory-2020-01.md',
+        '.dsh-memory/MEMORY.md',
+        '.dsh-memory/PROGRESS.md',
+        '.dsh-memory/recaps/2026-01-01_r.md',
+        '.dsh-memory/sessions/2026-01-01_high.md',
+        '.dsh-memory/sessions/2026-01-02_low.md',
+      ]
+      const result = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY' })
+      assert.equal(result.totalMatches, 8)
+      assert.equal(result.matches.length, 8)
+      assert.equal(result.truncated, false)
+      assert.deepEqual(
+        result.files.map((item) => item.file),
+        expectedFiles,
+        'refinement layer (sorted by score) must come before sessions (sorted by score)',
+      )
+      assert.deepEqual(result.files.map((item) => item.hits), [2, 1, 1, 1, 2, 1])
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+
+      // round-robin：limit=6 时每个文件各取一条，高分会话文件不能抢跑；limit=8 时双命中文件补上第二条
+      const cut = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY', limit: 6 })
+      assert.equal(cut.matches.length, 6)
+      assert.equal(cut.truncated, true)
+      assert.deepEqual(cut.matches.map((match) => match.file), expectedFiles)
+      assert.equal(cut.matches.filter((match) => match.file.endsWith('high.md')).length, 1)
+
+      const full = await run.search({ query: 'LAYERKEY SESSKEY BONUSKEY', limit: 8 })
+      assert.equal(full.matches.length, 8)
+      assert.equal(full.truncated, false)
+      assert.equal(full.matches.filter((match) => match.file.endsWith('high.md')).length, 2)
+      assert.equal(full.matches.filter((match) => match.file.endsWith('memory-2020-01.md')).length, 2)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search dedupes overlapping file sources and sorts internal archive reads deterministically', async () => {
+    const run = await searchHarness(
+      'search-dedupe-archive-workspace',
+      {
+        'archive/memory-2020-01.md': [
+          '# 记忆归档 · MEMORY · 2020-01',
+          '',
+          '- 2020-01-05 10:00:00 [事实] 去重命中甲：DEDUPEKEY',
+          '',
+        ].join('\n'),
+        'archive/memory-2020-02.md': [
+          '# 记忆归档 · MEMORY · 2020-02',
+          '',
+          '- 2020-01-06 10:00:00 [事实] 去重命中乙：DEDUPEKEY',
+          '',
+        ].join('\n'),
+      },
+      // archiveDirs 直接指向内部归档目录：同一批文件会被内部扫描与外部归档扫描各收集一次
+      { archiveDirs: ['.dsh-memory/archive'], relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const result = await run.search({ query: 'DEDUPEKEY', limit: 10 })
+      const locations = result.matches.map((match) => `${match.file}:${match.line}`)
+      assert.equal(new Set(locations).size, locations.length, 'the same file:line must appear at most once')
+      assert.equal(result.totalMatches, 2, 'two archive files with one hit each must total exactly 2')
+      assert.equal(result.matches.length, 2)
+      assert.deepEqual(
+        result.files,
+        [
+          { file: '.dsh-memory/archive/memory-2020-01.md', hits: 1 },
+          { file: '.dsh-memory/archive/memory-2020-02.md', hits: 1 },
+        ],
+        'equal-score archive files must keep the deterministic filename order',
+      )
+      assert.equal(new Set(result.files.map((item) => item.file)).size, result.files.length, 'files must be unique by path')
+      assert.equal(result.files.reduce((sum, item) => sum + item.hits, 0), result.totalMatches)
+      assert.deepEqual(result.matches.map((match) => match.file), [
+        '.dsh-memory/archive/memory-2020-01.md',
+        '.dsh-memory/archive/memory-2020-02.md',
+      ])
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('memory_search tie epsilon treats a 1-second mtime gap as a tie and pure scoring helpers keep their contract', async () => {
+    const now = Date.now()
+    assert.equal(t.searchFileKey(1, 1, now, now, 0), 3)
+    assert.equal(t.searchFileKey(2, 2, now, now, 0), 5)
+    assert.equal(t.searchFileKey(1, 2, now, now, 0), 2)
+    assert.equal(t.searchFileKey(0, 1, now, now, 0), 0)
+    assert.equal(t.scoreSearchLine('foo bar', ['foo', 'bar']), 5.5)
+    assert.equal(t.scoreSearchLine('bar', ['foo', 'bar']), 2.5)
+    assert.equal(t.scoreSearchLine('x', []), 0)
+
+    const run = await searchHarness(
+      'search-tie-epsilon-workspace',
+      {
+        'archive/memory-2026-01.md': [
+          '# 记忆归档 · MEMORY · 2026-01',
+          '',
+          '- 2026-01-05 10:00:00 [事实] TIEKEY 同分同内容甲',
+          '',
+        ].join('\n'),
+        'archive/memory-2026-02.md': [
+          '# 记忆归档 · MEMORY · 2026-02',
+          '',
+          '- 2026-01-06 10:00:00 [事实] TIEKEY 同分同内容乙',
+          '',
+        ].join('\n'),
+      },
+      { relevanceHalfLifeDays: 30 },
+    )
+    try {
+      // 旧文件在发现顺序前（文件名排序 01 < 02），mtime 相差正好 1 秒：新文件 key 略高但差值 ≈ 8e-7 < 1e-6。
+      const base = Date.now()
+      const oldAt = new Date(base - 10000)
+      const newAt = new Date(base - 9000)
+      await run.setMtime('archive/memory-2026-01.md', oldAt)
+      await run.setMtime('archive/memory-2026-02.md', newAt)
+
+      const probeNow = Date.now()
+      const delta =
+        t.searchFileKey(1, 1, newAt.getTime(), probeNow, 30) -
+        t.searchFileKey(1, 1, oldAt.getTime(), probeNow, 30)
+      assert.ok(delta > 0, 'the newer file must have the higher raw key for SEARCH_FILE_TIE_EPSILON to matter')
+      assert.ok(delta < 1e-6, `the 1-second key gap must stay inside the tie epsilon, got ${delta}`)
+
+      const result = await run.search({ query: 'TIEKEY', limit: 10 })
+      const expected = ['.dsh-memory/archive/memory-2026-01.md', '.dsh-memory/archive/memory-2026-02.md']
+      assert.deepEqual(
+        result.files.map((item) => item.file),
+        expected,
+        'a sub-epsilon mtime gap must not override discovery order',
+      )
+      assert.deepEqual(
+        result.matches.map((match) => match.file),
+        expected,
+        'round-robin must follow the tie-preserving file order',
+      )
+      assert.equal(result.totalMatches, 2)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  // ── 任务 6：注入排序去长度偏差 + 钉住 ──────────────────────────────
+
+  await test('pickEntries prefers the shorter entry when both hit the same query term', () => {
+    // 旧口径只数命中词数：两条都只命中 1 个词（scoreTerms 都是 1），同分按 index 降序选，
+    // 尾部的长条目胜出；长度归一后短条目分数更高——这条用例在旧实现上必红。
+    const short = '- 2026-11-01 [事实] 迁移：短条目'
+    const long = `- 2026-11-01 [事实] 迁移：长条目 ${'长'.repeat(700)}`
+    const body = [short, long].join('\n')
+    for (const charLimit of [90, 200]) {
+      assert.ok(body.length > charLimit, 'fixture must exceed charLimit so pickEntries actually selects')
+      const picked = t.pickEntries(body, '迁移', { charLimit, keepHead: 0, keepTail: 0, scoreLimit: 1 })
+      assert.ok(picked.text.length <= charLimit, `pickEntries ${charLimit} returned ${picked.text.length}`)
+      assert.match(
+        picked.text,
+        /短条目/u,
+        `the shorter hit must win under length normalization (charLimit=${charLimit})`,
+      )
+      assert.doesNotMatch(picked.text, /长条目/u, 'the longer entry with the same hit count must lose')
+      assert.equal(picked.omitted, 1)
+    }
+    // 等长同分时按 index 升序；旧实现是 `b.index - a.index`（降序），同样是可断言的 RED 点。
+    const a = `- 2026-11-01 [事实] 迁移：等长甲 ${'甲'.repeat(60)}`
+    const b = `- 2026-11-01 [事实] 迁移：等长乙 ${'乙'.repeat(60)}`
+    assert.equal(a.length, b.length, 'tie fixture entries must have identical length')
+    const tieLimit = a.length + 45
+    const tieBody = [a, b].join('\n')
+    assert.ok(tieBody.length > tieLimit, 'tie fixture must exceed charLimit')
+    const tie = t.pickEntries(tieBody, '迁移', { charLimit: tieLimit, keepHead: 0, keepTail: 0, scoreLimit: 1 })
+    assert.match(tie.text, /等长甲/u, 'equal normalized scores must fall back to the earlier index')
+    assert.doesNotMatch(tie.text, /等长乙/u)
+    assert.equal(tie.omitted, 1)
+    // 场景 C：长度归一本身必须能被单独变异验证——长条目放在 index 0、短条目放在 index 2，
+    // 两条同命中 1 个词。去掉 `/ Math.log2(entry.length + 2)` 后同分按 index 升序会选 index 0
+    // 的长条目；保留归一化时短条目（index 2）分数更高而翻盘。
+    const longFirst = `- 2026-11-01 [事实] 迁移：长条目 ${'长'.repeat(950)}`
+    const neutral = `- 2026-11-01 [事实] 填充条目：${'中'.repeat(100)}`
+    const shortLast = '- 2026-11-01 [事实] 迁移：短条目'
+    const orderBody = [longFirst, neutral, shortLast].join('\n')
+    const orderLimit = 200
+    assert.ok(orderBody.length > orderLimit, 'ordered fixture must exceed charLimit')
+    const flipped = t.pickEntries(orderBody, '迁移', {
+      charLimit: orderLimit,
+      keepHead: 0,
+      keepTail: 0,
+      scoreLimit: 1,
+    })
+    assert.ok(flipped.text.length <= orderLimit, `flipped pick ${flipped.text.length} must stay within ${orderLimit}`)
+    assert.match(
+      flipped.text,
+      /短条目/u,
+      'length normalization must beat the earlier index when the earlier entry is much longer',
+    )
+    assert.doesNotMatch(flipped.text, /长条目/u, 'without normalization the earlier long entry would win on tie-break')
+    assert.equal(flipped.omitted, 2)
+  })
+
+  await test('pickEntries pins star titles, preference entries, and configured titles without keyword hits', () => {
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${'甲'.repeat(20)}`,
+      `- 2026-11-01 [事实] 头锚点二：${'甲'.repeat(20)}`,
+      '- 2026-11-01 [事实] ★ 星标钉住：正文',
+      '- 2026-11-01 [偏好] 偏好钉住：正文',
+      '- 2026-11-01 [事实] 配置钉住：正文',
+      `- 2026-11-01 [事实] 未钉住中间条目：${'乙'.repeat(500)}`,
+      '- 2026-11-01 [事实] 尾锚点一：正文',
+      '- 2026-11-01 [事实] 尾锚点二：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 400
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit so middle entries need pinning to survive')
+    const picked = t.pickEntries(body, 'ZZZQQQ', {
+      charLimit,
+      keepHead: 2,
+      keepTail: 2,
+      scoreLimit: 3,
+      pinnedTitles: ['配置钉住'],
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /★ 星标钉住/u, 'a ★ title must be pinned even with no keyword hit')
+    assert.match(picked.text, /偏好钉住/u, 'a [偏好] entry must be pinned even with no keyword hit')
+    assert.match(picked.text, /配置钉住/u, 'a pinnedTitles match must be pinned even with no keyword hit')
+    assert.doesNotMatch(picked.text, /未钉住中间条目/u, 'an unpinned middle entry must stay omitted')
+    assert.equal(picked.omitted, 1)
+  })
+
+  await test('pickEntries gives pinned entries an independent slot and keeps the scored quota', () => {
+    const entries = [
+      '- 2026-11-01 [事实] ★ 钉住且命中 NEEDLE：正文',
+      '- 2026-11-01 [事实] 打分子命中 NEEDLE：正文',
+      `- 2026-11-01 [事实] 填充二：${'丙'.repeat(120)}`,
+      `- 2026-11-01 [事实] 填充三：${'丙'.repeat(120)}`,
+      '- 2026-11-01 [事实] 尾锚点：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 250
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit')
+    const picked = t.pickEntries(body, 'NEEDLE', {
+      charLimit,
+      keepHead: 0,
+      keepTail: 1,
+      scoreLimit: 1,
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /钉住且命中/u, 'the pinned entry must be chosen even though it also hits the query')
+    assert.match(
+      picked.text,
+      /打分子命中/u,
+      'the pinned entry must not consume scoreLimit: one scored entry must still be chosen',
+    )
+    assert.doesNotMatch(picked.text, /填充二/u)
+    assert.equal(picked.omitted, 2)
+  })
+
+  await test('pickEntries never pulls an unrelated .pdf entry into the injected entries', () => {
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${'甲'.repeat(20)}`,
+      `- 2026-11-01 [事实] 头锚点二：${'甲'.repeat(20)}`,
+      '- 2026-11-01 [事实] ★ 星标钉住：正文',
+      '- 2026-11-01 [事实] 无关填充三：正文',
+      `- 2026-11-01 [事实] 附件说明：参考 workflow.pdf 文档 ${'乙'.repeat(400)}`,
+      '- 2026-11-01 [事实] 无关填充五：正文',
+      '- 2026-11-01 [事实] 尾锚点一：正文',
+      '- 2026-11-01 [事实] 尾锚点二：正文',
+    ]
+    const body = entries.join('\n')
+    const charLimit = 400
+    assert.ok(body.length > charLimit, 'fixture must exceed charLimit')
+    const picked = t.pickEntries(body, 'ZZZQQQ', {
+      charLimit,
+      keepHead: 2,
+      keepTail: 2,
+      scoreLimit: 3,
+      pinnedTitles: ['另一个无关标题'],
+    })
+    assert.ok(picked.text.length <= charLimit, `picked ${picked.text.length} must stay within ${charLimit}`)
+    assert.match(picked.text, /★ 星标钉住/u, 'the pinned entry must be injected')
+    assert.doesNotMatch(picked.text, /\.pdf/u, 'an unrelated .pdf entry must not ride along')
+    assert.equal(picked.omitted, 3)
+  })
+
+  await test('resolveConfig normalizes pinnedTitles', () => {
+    assert.deepEqual(t.resolveConfig({}).pinnedTitles, [], 'pinnedTitles defaults to an empty array')
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: '核心约束' }).pinnedTitles, [], 'a non-array must normalize to []')
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: 42 }).pinnedTitles, [])
+    assert.deepEqual(t.resolveConfig({ pinnedTitles: { 0: 'x' } }).pinnedTitles, [])
+    assert.deepEqual(
+      t.resolveConfig({
+        pinnedTitles: ['  核心  约束  ', '核心 约束', '', '   ', 42, null, undefined, { title: 'x' }, '部署 方案'],
+      }).pinnedTitles,
+      ['核心 约束', '部署 方案'],
+      'collapse whitespace, drop empty/non-string items, and dedupe preserving first occurrence',
+    )
+    const many = Array.from({ length: 60 }, (_, i) => `标题 ${i + 1}`)
+    const capped = t.resolveConfig({ pinnedTitles: many }).pinnedTitles
+    assert.equal(capped.length, 50, 'pinnedTitles is capped at 50 items')
+    assert.deepEqual(capped, many.slice(0, 50))
+  })
+
+  await test('entryIsPinned recognizes star titles, preference labels, and exact configured titles', () => {
+    assert.equal(typeof t.entryIsPinned, 'function', 'entryIsPinned must be exported via __test')
+    const star = '- 2026-11-01 10:00:00 [事实] ★ 核心约束：正文'
+    const pref = '- 2026-11-01 10:00:00 [偏好] 沟通风格：正文'
+    const configured = '- 2026-11-01 10:00:00 [事实] 部署方案：正文'
+    const plain = '- 2026-11-01 10:00:00 [事实] 普通事实：正文'
+    assert.equal(t.entryIsPinned(star, []), true, '★ at the start of the title pins the entry')
+    assert.equal(t.entryIsPinned(pref, []), true, '[偏好] pins the entry')
+    assert.equal(t.entryIsPinned(configured, ['部署方案']), true, 'exact title match pins the entry')
+    assert.equal(t.entryIsPinned(plain, []), false)
+    assert.equal(t.entryIsPinned(plain, ['部署方案']), false)
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 普通事实：正文提到 ★ 但不是标题开头', []),
+      false,
+      '★ must lead the title, not merely appear in the body',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 部署方案补充：正文', ['部署方案']),
+      false,
+      'pinnedTitles must match the whole title, not a prefix',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 部署方案 ：正文', ['部署方案']),
+      true,
+      'the parsed title is trimmed before comparison',
+    )
+    assert.equal(
+      t.entryIsPinned('- 2026-11-01 10:00:00 [事实] 普通事实：正文\n  续行 ★ 不在标题', []),
+      false,
+      'pinning must inspect the first line only',
+    )
+    assert.equal(t.entryIsPinned('', ['部署方案']), false)
+  })
+
+  await test('archivePlanFor keeps old entries whose title is pinned via pinnedTitles', () => {
+    const now = new Date(2026, 11, 20, 12, 0, 0).getTime()
+    const text = [
+      '# 长期记忆',
+      '',
+      '- 2026-10-05 10:00:00 [事实] 核心约束：旧月份钉住条目',
+      '  续行：钉住条目续行',
+      '- 2026-10-06 10:00:00 [事实] 核心约束补充：只认标题精确命中',
+      '- 2026-10-07 10:00:00 [事实] 普通旧条目：应归档',
+      '- 2026-12-01 08:00:00 [事实] 当前月条目：保留',
+      '',
+    ].join('\n')
+    const base = t.archivePlanFor(text, { now })
+    const empty = t.archivePlanFor(text, { now, pinnedTitles: [] })
+    assert.deepEqual(empty, base, 'an empty/omitted pinnedTitles must keep the old archive behavior')
+    assert.equal(base.archived.length, 3, 'without pinnedTitles every old entry is archived')
+    assert.ok(!base.text.includes('核心约束：旧月份钉住条目'), 'without pinnedTitles the entry leaves the active file')
+
+    const pinned = t.archivePlanFor(text, { now, pinnedTitles: ['核心约束'] })
+    assert.equal(pinned.archived.length, 2, 'the exact-title pinned entry must not be archived')
+    assert.deepEqual(pinned.archived.map((item) => item.month), ['2026-10', '2026-10'])
+    assert.ok(
+      pinned.text.includes(
+        '- 2026-10-05 10:00:00 [事实] 核心约束：旧月份钉住条目\n  续行：钉住条目续行',
+      ),
+      'the pinned entry must stay active with its continuation intact',
+    )
+    assert.ok(!pinned.text.includes('核心约束补充'), 'pinnedTitles must match the title exactly, not as a prefix')
+    assert.ok(!pinned.text.includes('普通旧条目'), 'unpinned old entries must still be archived')
+    assert.ok(pinned.text.includes('当前月条目'), 'current-month entries must still be kept')
+  })
+
+  await test('memory_compact keeps old pinned-title entries when pinnedTitles is configured', async () => {
+    const run = await mountCompactPlugin('pinned-keep', {
+      compactThresholdChars: 0,
+      compactThresholdEntries: 1,
+      sessionMaxAgeDays: 0,
+      pinnedTitles: ['核心约束'],
+    })
+    try {
+      const nowDate = new Date()
+      const oldYear = nowDate.getFullYear() - 1
+      const oldStamp = `${oldYear}-10-05 10:00:00`
+      const currentStamp = localStamp(nowDate.getTime())
+      await writeFile(
+        join(run.dir, 'MEMORY.md'),
+        [
+          '# 长期记忆',
+          '',
+          `- ${oldStamp} [事实] 核心约束：旧月份钉住条目`,
+          `- ${oldStamp} [事实] 普通旧条目：应归档`,
+          `- ${currentStamp} [事实] 当前月条目：保留`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const result = await run.compact()
+      assert.equal(result.ok, true)
+      assert.equal(result.archivedEntries, 1, 'only the unpinned old entry may be archived')
+      assert.deepEqual(result.archivedFiles, [`.dsh-memory/archive/memory-${oldYear}-10.md`])
+      assert.equal(result.sessionsArchived, 0)
+      assert.equal(result.sessionsKept, 0)
+
+      const memoryAfter = await readFile(join(run.dir, 'MEMORY.md'), 'utf8')
+      assert.ok(
+        memoryAfter.includes(`- ${oldStamp} [事实] 核心约束：旧月份钉住条目`),
+        'a pinned-title old entry must stay in MEMORY.md',
+      )
+      assert.ok(memoryAfter.includes(`- ${currentStamp} [事实] 当前月条目：保留`))
+      assert.ok(!memoryAfter.includes('普通旧条目'), 'an unpinned old entry must still be archived')
+      const archive = await readFile(join(run.dir, 'archive', `memory-${oldYear}-10.md`), 'utf8')
+      assert.ok(archive.includes('普通旧条目'), 'the unpinned old entry must land in the monthly archive')
+      assert.ok(!archive.includes('核心约束'), 'the pinned entry must not be archived')
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('buildDigest injects pinned entries from both MEMORY and PROGRESS without keyword hits', async () => {
+    const cwd = join(root, 'pinned-digest-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    const memoryEntries = []
+    for (let i = 0; i < 18; i += 1) {
+      let label = '事实'
+      let title = `MEMORY 填充 ${i + 1}`
+      let extra = ''
+      if (i === 0) title = 'MEMORY 头锚点一'
+      if (i === 1) title = 'MEMORY 头锚点二'
+      if (i === 2) title = '★ 星标钉住条目'
+      if (i === 3) {
+        label = '偏好'
+        title = '偏好钉住条目'
+      }
+      if (i === 4) title = '配置钉住条目'
+      if (i === 5) {
+        title = '附件说明'
+        extra = '参考 workflow.pdf 文档 '
+      }
+      if (i === 8) title = 'MEMORY 未钉住中间条目'
+      memoryEntries.push(`- 2026-11-01 [${label}] ${title}：${extra}${'甲'.repeat(240)}`)
+    }
+    const progressEntries = []
+    for (let i = 0; i < 12; i += 1) {
+      let label = '进度'
+      let title = `PROGRESS 填充 ${i + 1}`
+      if (i === 2) title = '配置进度钉住'
+      if (i === 3) title = '★ 进度星标钉住'
+      if (i === 4) {
+        label = '偏好'
+        title = '进度偏好钉住'
+      }
+      if (i === 7) title = 'PROGRESS 未钉住中间条目'
+      progressEntries.push(`- 2026-11-02 [${label}] ${title}：${'乙'.repeat(240)}`)
+    }
+    await writeFile(join(dir, 'MEMORY.md'), `# 长期记忆\n\n${memoryEntries.join('\n')}\n`, 'utf8')
+    await writeFile(join(dir, 'PROGRESS.md'), `# 任务进度\n\n${progressEntries.join('\n')}\n`, 'utf8')
+
+    const pinnedConfig = t.resolveConfig({
+      maxInjectChars: 8000,
+      includeWorkspaceMemoryDoc: false,
+      recentSessions: 0,
+      pinnedTitles: ['配置钉住条目', '配置进度钉住'],
+    })
+    const digest = await t.buildDigest(
+      { ...state, cwd, dir, sessionId: 'session-pinned-digest-0001', slug: t.sessionSlug('session-pinned-digest-0001') },
+      pinnedConfig,
+    )
+    assert.ok(digest.length <= pinnedConfig.maxInjectChars, `digest ${digest.length} must fit the budget`)
+    const [memorySection, progressSection] = digest.split('## 任务进度')
+    assert.ok(progressSection !== undefined, 'digest must contain the PROGRESS section')
+    assert.match(memorySection, /★ 星标钉住条目/u, '★ pinned entry must reach the MEMORY section without keyword hits')
+    assert.match(memorySection, /偏好钉住条目/u, '[偏好] pinned entry must reach the MEMORY section')
+    assert.match(memorySection, /配置钉住条目/u, 'config pinnedTitles entry must reach the MEMORY section')
+    assert.match(memorySection, /MEMORY 头锚点一/u, 'MEMORY head anchor must still be injected')
+    assert.doesNotMatch(memorySection, /\.pdf/u, 'an unrelated .pdf entry must not be injected')
+    assert.doesNotMatch(memorySection, /MEMORY 未钉住中间条目/u, 'unpinned middle MEMORY entries must stay omitted')
+    assert.match(memorySection, /另有 \d+ 条记忆未注入/u, 'MEMORY must announce omitted entries')
+    assert.match(progressSection, /配置进度钉住/u, 'pinnedTitles must also apply to PROGRESS')
+    assert.match(progressSection, /★ 进度星标钉住/u, '★ pin must also apply to PROGRESS')
+    assert.match(progressSection, /进度偏好钉住/u, '[偏好] pin must also apply to PROGRESS')
+    assert.doesNotMatch(progressSection, /PROGRESS 未钉住中间条目/u, 'unpinned middle PROGRESS entries must stay omitted')
+    assert.match(progressSection, /另有 \d+ 条记忆未注入/u, 'PROGRESS must announce omitted entries')
+  })
+
+  await test('pickEntries drops unpinned entries before pinned ones under a tight budget', () => {
+    // 9 条：2 头锚点 + 3 钉住 + 2 打分子 + 2 尾锚点，全部进入 chosen（9 条）。
+    // 每条都 > 240 字符，渲染份额下限 MIN_ENTRY_FRAGMENT=80，预算不足时按顺序逐条整条剔除：
+    // 打分子（normalized 低的先走）→ 尾锚点（index 升序）→ 头锚点（index 降序）→ 钉住（index 降序）。
+    const pad = '丙'.repeat(260)
+    const entries = [
+      `- 2026-11-01 [事实] 头锚点一：${pad}`,
+      `- 2026-11-01 [事实] 头锚点二：${pad}`,
+      `- 2026-11-01 [事实] ★ 钉住星标：${pad}`,
+      `- 2026-11-01 [偏好] 钉住偏好：${pad}`,
+      `- 2026-11-01 [事实] 钉住配置：${pad}`,
+      `- 2026-11-01 [事实] 打分子低：命中一个词 aaa ${'丁'.repeat(700)}`,
+      `- 2026-11-01 [事实] 打分子高：命中两个词 aaa bbb ${'戊'.repeat(220)}`,
+      `- 2026-11-01 [事实] 尾锚点一：${pad}`,
+      `- 2026-11-01 [事实] 尾锚点二：${pad}`,
+    ]
+    const body = entries.join('\n')
+    const options = { keepHead: 2, keepTail: 2, scoreLimit: 2, pinnedTitles: ['钉住配置'] }
+
+    // 预算 350：份额下限 80 装不下 4 条（两个省略标记各 35 字符），于是继续整条剔除；
+    // 非钉住条目全部丢完、只剩 3 条钉住（3*80 + 4 换行 + 70 标记 = 314 ≤ 350）时停止裁剪。
+    const wide = t.pickEntries(body, 'aaa bbb', { ...options, charLimit: 350 })
+    assert.ok(wide.text.length <= 350, `wide pick ${wide.text.length} must stay within 350`)
+    for (const pinned of ['钉住星标', '钉住偏好', '钉住配置']) {
+      assert.match(wide.text, new RegExp(pinned, 'u'), `${pinned} must survive after all unpinned entries are dropped`)
+    }
+    for (const dropped of ['头锚点一', '头锚点二', '尾锚点一', '尾锚点二', '打分子低', '打分子高']) {
+      assert.doesNotMatch(wide.text, new RegExp(dropped, 'u'), `${dropped} must be dropped before any pinned entry`)
+    }
+    assert.equal(wide.omitted, 6)
+
+    // 预算 200：3 条钉住也装不下（3*80 + 4 + 70 = 314 > 200 → 份额会跌破 80），
+    // 于是按 index 降序丢钉住条目（先丢靠后的钉住偏好 / 钉住配置），最靠前的钉住星标留到最后。
+    const tight = t.pickEntries(body, 'aaa bbb', { ...options, charLimit: 200 })
+    assert.ok(tight.text.length <= 200, `tight pick ${tight.text.length} must stay within 200`)
+    assert.match(tight.text, /钉住星标/u, 'the earliest pinned entry must be the last one standing')
+    assert.doesNotMatch(tight.text, /钉住偏好/u, 'later pinned entries must be dropped first')
+    assert.doesNotMatch(tight.text, /钉住配置/u, 'later pinned entries must be dropped first')
+    assert.doesNotMatch(tight.text, /头锚点一/u)
+    assert.equal(tight.omitted, 8)
   })
 
   console.log(failures === 0 ? '\nALL SELFTESTS PASSED' : `\n${failures} SELFTEST(S) FAILED`)

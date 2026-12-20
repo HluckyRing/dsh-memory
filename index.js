@@ -17,7 +17,7 @@
  * 只写文本，不引入任何第三方依赖，也不修改会话日志。
  */
 
-import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, readdir, rename, rm, stat, unlink, utimes, writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
@@ -48,12 +48,16 @@ const DEFAULTS = {
   captureSubagents: false,
   /** 是否也向子代理会话注入记忆上下文（默认否，省 token） */
   injectSubagents: false,
+  /** 子代理调用 memory_note 时的处理：tag=行末追加（subagent）标记（默认）；block=直接拒绝写入 */
+  noteFromSubagent: 'tag',
   /** 是否把记忆注入会话上下文 */
   inject: true,
   /** 是否自动创建空的 MEMORY.md / PROGRESS.md 骨架 */
   scaffoldDocs: true,
   /** 是否读取工作区根目录既有的 MEMORY.md 一并注入 */
   includeWorkspaceMemoryDoc: true,
+  /** 额外钉住的条目标题（精确匹配，最多 50 项）；★ 标题与 [偏好] 无需配置 */
+  pinnedTitles: [],
   /** 注入内容总上限（字符） */
   maxInjectChars: 8000,
   /** 注入预算里给"相关历史轮次"留的保底比例；0 = 退回旧行为（历史段可能为 0） */
@@ -90,6 +94,12 @@ const DEFAULTS = {
   archiveRecent: 3,
   /** 待办快照超过这么多天就不原文注入，只留一行提示 */
   todoMaxAgeDays: 7,
+  /** memory_compact：MEMORY/PROGRESS 字符数超过该值才归档旧条目；0 = 不按字符触发 */
+  compactThresholdChars: 12000,
+  /** memory_compact：MEMORY/PROGRESS 条目数超过该值才归档旧条目；0 = 不按条数触发 */
+  compactThresholdEntries: 40,
+  /** memory_compact：sessions/ 日志超过这么多天才清理；0 = 不清理 sessions */
+  sessionMaxAgeDays: 30,
   /** 工作区不可写时的备用存放目录（留空则用 ~/.dsh/dsh-memory） */
   fallbackDir: '',
 }
@@ -162,6 +172,23 @@ function normalizeArchiveDirs(raw) {
   return dirs
 }
 
+/**
+ * `pinnedTitles` 归一化：只接受数组里的字符串，逐项 `collapse()` 后去重、丢弃空串，最多 50 项。
+ * 非数组一律按 `[]` 处理——配置项写错不能让插件起不来，也不能把非字符串带进标题比较。
+ */
+function normalizePinnedTitles(raw) {
+  if (!Array.isArray(raw)) return []
+  const titles = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const value = collapse(item)
+    if (value === '' || titles.includes(value)) continue
+    titles.push(value)
+    if (titles.length >= 50) break
+  }
+  return titles
+}
+
 function resolveConfig(raw) {
   const c = raw && typeof raw === 'object' ? raw : {}
   return {
@@ -169,9 +196,11 @@ function resolveConfig(raw) {
     capture: c.capture !== false,
     captureSubagents: c.captureSubagents === true,
     injectSubagents: c.injectSubagents === true,
+    noteFromSubagent: c.noteFromSubagent === 'block' ? 'block' : 'tag',
     inject: c.inject !== false,
     scaffoldDocs: c.scaffoldDocs !== false,
     includeWorkspaceMemoryDoc: c.includeWorkspaceMemoryDoc !== false,
+    pinnedTitles: normalizePinnedTitles(c.pinnedTitles),
     maxInjectChars: clampInt(c.maxInjectChars, DEFAULTS.maxInjectChars, 1000, 60000),
     historyReserveRatio: clampFloat(c.historyReserveRatio, DEFAULTS.historyReserveRatio, 0, 0.8),
     recentSessions: clampInt(c.recentSessions, DEFAULTS.recentSessions, 0, 10),
@@ -190,11 +219,37 @@ function resolveConfig(raw) {
     archiveDirs: normalizeArchiveDirs(c.archiveDirs),
     todoMaxAgeDays: clampInt(c.todoMaxAgeDays, DEFAULTS.todoMaxAgeDays, 0, 365),
     archiveRecent: clampInt(c.archiveRecent, DEFAULTS.archiveRecent, 1, 10),
+    compactThresholdChars: clampInt(c.compactThresholdChars, DEFAULTS.compactThresholdChars, 0, 1000000),
+    compactThresholdEntries: clampInt(c.compactThresholdEntries, DEFAULTS.compactThresholdEntries, 0, 10000),
+    sessionMaxAgeDays: clampInt(c.sessionMaxAgeDays, DEFAULTS.sessionMaxAgeDays, 0, 3650),
     fallbackDir: str(c.fallbackDir),
   }
 }
 
 const collapse = (text) => String(text ?? '').replace(/\s+/gu, ' ').trim()
+
+/**
+ * `memory_note` 的 title 是条目主键；全角 `：` / 半角 `:` 会提前截断条目行解析出的标题
+ * （见 `NOTE_TITLE`），让 `部署：旧方案` 与 `部署` 这类键互相误伤。写入前统一折叠空白并把
+ * 冒号换成 `-`；非字符串与空串返回 ''，保持「无 title = 只追加」的语义。
+ */
+function normalizeTitle(raw) {
+  if (typeof raw !== 'string') return ''
+  return collapse(raw).replace(/[：:]/gu, '-')
+}
+
+/** 子代理写入的条目行正文标记：追加在整段正文最末（`（依据：…）` 之后），不影响标题键解析。 */
+const SUBAGENT_NOTE_TAG = '（subagent）'
+
+/**
+ * 给 `memory_note` 的条目正文按归属打标：`isSubagent` 为假原样返回（root 写入逐字不变）；
+ * 为真在正文最末追加 `（subagent）`。调用方传 `state.isRoot === false`（缺失标记按 root）。
+ * 标记不含冒号，`NOTE_TITLE` / `noteHygiene` 解析出的标题与未打标时一致。
+ */
+function applySubagentTag(body, isSubagent) {
+  const text = String(body ?? '')
+  return isSubagent ? `${text}${SUBAGENT_NOTE_TAG}` : text
+}
 
 function clip(text, max) {
   const value = String(text ?? '')
@@ -301,6 +356,7 @@ function upsertNoteEntry(current, { line, signature, title }) {
   const body = text.endsWith('\n') ? text.slice(0, -1) : text
   const lines = body === '' ? [] : body.split(/\r?\n/u)
   // 键标记带冒号后缀，标题互为前缀时不会误伤（`] 部署：` 不匹配 `] 部署流程：`）。
+  // 新写入的 title 已经 normalizeTitle() 去掉冒号，否则 `] 部署：` 会命中 `] 部署：旧方案：`。
   const needle = title === '' ? null : `] ${title}：`
   const start = needle === null ? -1 : lines.findIndex((item) => item.startsWith('- ') && item.includes(needle))
   if (start < 0) {
@@ -317,6 +373,119 @@ function upsertNoteEntry(current, { line, signature, title }) {
   if (previous.includes(signature)) return { text, action: 'duplicate' }
   const rest = [...lines.slice(0, start), ...lines.slice(end)]
   return { text: `${[...rest, line].join('\n')}\n`, action: 'updated' }
+}
+
+/** `memory_compact` 的内部月度归档目录（相对记忆根 `.dsh-memory/`）。 */
+const ARCHIVE_DIR = 'archive'
+
+/**
+ * 条目首行时间戳：生产格式 `- YYYY-MM-DD HH:mm:ss `，同时容忍只有日期的 `- YYYY-MM-DD `。
+ * 返回 `YYYY-MM` 月份桶；解析不到（无时间戳 / 非法月份）返回 `''`，调用方按「无时间戳条目」保留。
+ */
+const ENTRY_MONTH = /^- (\d{4})-(\d{2})-(\d{2})(?: \d{2}:\d{2}:\d{2})? /u
+function extractEntryMonth(text) {
+  const first = String(text ?? '').split(/\r?\n/u, 1)[0]
+  const match = ENTRY_MONTH.exec(first)
+  if (match === null) return ''
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return ''
+  return `${match[1]}-${match[2]}`
+}
+
+/**
+ * 从条目首行取 kind 标签与标题。标题口径与 `NOTE_TITLE` 同语义：`] ` 之后到第一个 `：` 之间；
+ * 不按 token 数切分（只有日期的夹具也能正确取到标签与标题）。
+ */
+function entryLabelAndTitle(firstLine) {
+  const line = String(firstLine ?? '')
+  const labelMatch = /^-\s+\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?\s+\[([^\]]+)\]/u.exec(line)
+  const label = labelMatch === null ? '' : labelMatch[1].trim()
+  let title = ''
+  const close = line.indexOf('] ')
+  if (close >= 0) {
+    const rest = line.slice(close + 2)
+    const colon = rest.indexOf('：')
+    if (colon >= 0) title = rest.slice(0, colon).trim()
+  }
+  return { label, title }
+}
+
+/**
+ * 一条条目是否被「钉住」（注入时占独立槽、归档时保留）：
+ *   - 标题以 `★` 开头；或
+ *   - kind 标签为 `[偏好]`（`KIND_LABELS.preference`）；或
+ *   - 标题非空且精确等于 `pinnedTitles` 中某一项（配置项已 collapse，标题 trim 后比较）。
+ * 只看条目首行；标题口径与 `entryLabelAndTitle()` 一致（`] ` 之后到第一个 `：` 之间）。
+ */
+function entryIsPinned(entry, pinnedTitles = []) {
+  const firstLine = String(entry ?? '').split(/\r?\n/u, 1)[0]
+  const { label, title } = entryLabelAndTitle(firstLine)
+  if (label === KIND_LABELS.preference) return true
+  if (title.startsWith('★')) return true
+  if (title === '') return false
+  const titles = Array.isArray(pinnedTitles) ? pinnedTitles : []
+  return titles.includes(title.trim())
+}
+
+/**
+ * 一条旧条目是否必须留在活动文件里（返回 true = 保留，false = 可以归档）。
+ * 保留判据（满足任一即留）：当前月 / 未来月份 / 无时间戳 / 内容含 `当前状态` /
+ * 钉住条目（kind 标签 `[偏好]`、标题以 `★` 开头、或标题精确命中 `pinnedTitles`）。
+ * 其余早于当前月的条目才归档。
+ */
+function shouldKeepEntry(block, month, currentMonth, pinnedTitles = []) {
+  if (month === '') return true
+  if (month === currentMonth || month > currentMonth) return true
+  if (block.includes('当前状态')) return true
+  if (entryIsPinned(block, pinnedTitles)) return true
+  return false
+}
+
+/**
+ * `memory_compact` 的条目归档计划（纯函数：整份文本进 → 活动文件新文本 + 待归档块）。
+ *
+ * 条目 = `- ` 开头的行 + 其后所有「非空且不以 `- ` 开头」的续行（与 `splitMemoryEntries()` /
+ * `upsertNoteEntry()` 同一块边界）。骨架、表头、章节标题、空行等非条目行原样保留；
+ * 被归档条目连同续行整块移出，活动文件结尾规范成恰好一个换行。
+ *
+ * @param {string} text 活动文件全文
+ * @param {{ now?: number | Date, pinnedTitles?: string[] }} [options] 当前时刻（毫秒数或 Date；
+ *   决定「当前月」）与额外钉住的标题列表（默认 `[]`，行为与旧调用一致）
+ * @returns {{ text: string, archived: Array<{ month: string, block: string }> }}
+ */
+function archivePlanFor(text, options) {
+  const opts = options ?? {}
+  const pinnedTitles = Array.isArray(opts.pinnedTitles) ? opts.pinnedTitles : []
+  const rawNow = opts.now instanceof Date ? opts.now.getTime() : Number(opts.now)
+  const nowDate = new Date(Number.isFinite(rawNow) ? rawNow : Date.now())
+  const currentMonth = `${nowDate.getFullYear()}-${pad2(nowDate.getMonth() + 1)}`
+  const source = String(text ?? '')
+  if (source === '') return { text: '', archived: [] }
+  const lines = source.replace(/\r\n?/gu, '\n').split('\n')
+  const kept = []
+  const archived = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (!line.startsWith('- ')) {
+      kept.push(line)
+      i += 1
+      continue
+    }
+    let end = i + 1
+    while (end < lines.length && lines[end].trim() !== '' && !lines[end].startsWith('- ')) end += 1
+    const block = lines.slice(i, end).join('\n')
+    const month = extractEntryMonth(block)
+    if (shouldKeepEntry(block, month, currentMonth, pinnedTitles)) {
+      for (let k = i; k < end; k += 1) kept.push(lines[k])
+    } else {
+      archived.push({ month, block })
+    }
+    i = end
+  }
+  const trimmed = kept.join('\n').replace(/\n+$/u, '')
+  return { text: trimmed === '' ? '' : `${trimmed}\n`, archived }
 }
 
 /** 条目被按份额裁剪时，片段短于这个长度就没有信息量：宁可整条丢掉，把额度让给别的条目。 */
@@ -350,16 +519,26 @@ function clipEntry(entry, cap, terms) {
 }
 
 /**
- * 条目级挑选：头部锚点 + 尾部锚点（保证“最新条目一定可见”）+ 按本轮问题打分最高的几条。
+ * 条目级挑选：头部锚点 + 尾部锚点（保证“最新条目一定可见”）+ 钉住条目 + 按本轮问题打分最高的几条。
  * 取代“整份文档按字符头尾剪”——后者会把中间那些真正相关的条目和章节一起剪掉。
+ *
+ * 打分做长度归一（`scoreTerms(entry, terms) / Math.log2(entry.length + 2)`），否则长条目仅凭
+ * 命中词数相同就天然占优、把短而精确的条目挤掉。`scoreTerms()` 本身的契约不变，只在条目级归一。
+ * 钉住条目（★ 标题 / `[偏好]` / `pinnedTitles` 精确标题）先进入 chosen 独立槽：不占
+ * `keepHead` / `keepTail` / `scoreLimit`，也不进入 `ranked` 与 `scoreTerms` 竞争。
  *
  * `charLimit` 是**输出**上限，`…（另有 N 条…）…` 标记的长度也算在里面。旧实现只累计条目
  * 长度，于是调用方拿到 1749 字符去填 1633 的额度，再由 `clipDoc` 二次硬裁：命中条目被
  * 整条剔掉、条目被从中间切断、两套省略标记同段并存。
  * 装不下时先按“份额”裁每一条（保住可见条数）；份额短到没有信息量（< MIN_ENTRY_FRAGMENT）
- * 才按“打分条目 → 尾锚点 → 头锚点”的顺序整条剔除——锚点也必须可剔，否则连硬上限都保不住。
+ * 才按“打分条目 → 非钉住尾锚点 → 非钉住头锚点 → 钉住条目”的顺序整条剔除——锚点与钉住
+ * 条目也必须可剔，否则连硬上限都保不住。
  */
-function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3 } = {}) {
+function pickEntries(
+  body,
+  query,
+  { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3, pinnedTitles = [] } = {},
+) {
   const text = String(body ?? '')
   const limit = Number.isFinite(charLimit) ? Math.max(0, Math.trunc(charLimit)) : 0
   const entries = splitMemoryEntries(text)
@@ -367,28 +546,45 @@ function pickEntries(body, query, { charLimit = 3000, keepHead = 2, keepTail = 3
   if (limit <= 0) return { text: '', omitted: entries.length }
 
   const terms = queryTerms(query)
-  const scored = entries.map((entry, index) => ({
-    index,
-    score: terms.length === 0 ? 0 : scoreTerms(entry, terms),
-  }))
+  const pinnedIndices = new Set()
+  for (let i = 0; i < entries.length; i += 1) {
+    if (entryIsPinned(entries[i], pinnedTitles)) pinnedIndices.add(i)
+  }
+  const scored = entries.map((entry, index) => {
+    // 钉住条目占独立槽，不参与打分竞争（连命中数都不算，避免挤占 scoreLimit）。
+    const hits = terms.length === 0 || pinnedIndices.has(index) ? 0 : scoreTerms(entry, terms)
+    return {
+      index,
+      score: hits,
+      // 除以 log2(长度 + 2) 抵消长度偏差：同样命中 1 个词时短条目得分更高；
+      // +2 保证空条目/极短条目的分母仍 >= 1（条目以 `- ` 开头，实际长度恒 >= 2）。
+      normalized: hits === 0 ? 0 : hits / Math.log2(entry.length + 2),
+    }
+  })
   const headPins = new Set()
   for (let i = 0; i < Math.min(keepHead, entries.length); i += 1) headPins.add(i)
   const tailPins = new Set()
   for (let i = Math.max(0, entries.length - keepTail); i < entries.length; i += 1) tailPins.add(i)
-  const chosen = new Set([...headPins, ...tailPins])
+  const chosen = new Set([...headPins, ...tailPins, ...pinnedIndices])
   const ranked = scored
-    .filter((item) => item.score > 0 && !chosen.has(item.index))
-    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .filter((item) => item.normalized > 0 && !chosen.has(item.index))
+    .sort((a, b) => b.normalized - a.normalized || a.index - b.index)
   for (const item of ranked.slice(0, scoreLimit)) chosen.add(item.index)
 
-  // 剔除顺序：打分条目（分数低的先走）→ 尾锚点（越旧越先走，最新的一定留到最后）
-  // → 头锚点（越靠后越先走，开头的约定留到最后）。
+  // 剔除顺序：打分条目（归一化分数低的先走，同分 index 升序）→ 非钉住尾锚点（越旧越先走，
+  // 最新的一定留到最后）→ 非钉住头锚点（越靠后越先走，开头的约定留到最后）→ 钉住条目
+  // （index 降序，越靠前的钉住条目留到最后）。钉住条目即使与锚点重合也只按钉住处理。
   const dropOrder = [
     ...[...chosen]
-      .filter((index) => !headPins.has(index) && !tailPins.has(index))
-      .sort((a, b) => scored[a].score - scored[b].score || a - b),
-    ...[...chosen].filter((index) => tailPins.has(index)).sort((a, b) => a - b),
-    ...[...chosen].filter((index) => headPins.has(index)).sort((a, b) => b - a),
+      .filter((index) => !headPins.has(index) && !tailPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => scored[a].normalized - scored[b].normalized || a - b),
+    ...[...chosen]
+      .filter((index) => tailPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => a - b),
+    ...[...chosen]
+      .filter((index) => headPins.has(index) && !pinnedIndices.has(index))
+      .sort((a, b) => b - a),
+    ...[...chosen].filter((index) => pinnedIndices.has(index)).sort((a, b) => b - a),
   ]
   const maxLength = entries.reduce((max, entry) => Math.max(max, entry.length), 0)
 
@@ -688,6 +884,23 @@ async function readIfExists(path) {
   } catch (error) {
     if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return ''
     throw error
+  }
+}
+
+/**
+ * 读健康面板需要的文件元信息：全文 + mtime + 是否存在。
+ * 缺失（ENOENT/ENOTDIR）或不可读都按「没有数据」处理：`lastUpdateDays` 用 -1
+ * （output.schema 只用基础 JSON Schema 类型，不能出现 null），字符数按 0。
+ */
+async function readHealthFile(path) {
+  try {
+    const [text, info] = await Promise.all([readFile(path, 'utf8'), stat(path)])
+    return { text, mtime: info.mtimeMs, exists: true }
+  } catch (error) {
+    if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) {
+      warn(`读取记忆文件失败（${path}）：${error instanceof Error ? error.message : error}`)
+    }
+    return { text: '', mtime: null, exists: false }
   }
 }
 
@@ -1403,6 +1616,171 @@ async function finalizeRecap(recap) {
   })
 }
 
+/**
+ * 把一个月的归档条目块追加进月度归档文本：新建时带 `# 记忆归档 · <KIND> · YYYY-MM` + 空行；
+ * 已存在则只追加（不重写头），并保证条目前后换行整洁、结尾单个换行。
+ */
+function appendArchiveText(existing, kindLabel, month, blocks) {
+  const body = blocks.join('\n')
+  const current = String(existing ?? '').replace(/\r\n?/gu, '\n')
+  if (current.trim() === '') return `# 记忆归档 · ${kindLabel} · ${month}\n\n${body}\n`
+  const trimmed = current.replace(/\n+$/u, '')
+  // 人工预置的归档文件可能以「表头 + 空行」结尾：保留那个空行；正常由本函数创建的文件
+  // 结尾是单换行，直接紧接新条目即可。
+  const separator = current.endsWith('\n\n') ? '\n\n' : '\n'
+  return `${trimmed}${separator}${body}\n`
+}
+
+/**
+ * 超龄会话日志 → 确定性 recap（`memory_compact` 用，格式沿用 `finalizeRecap()` 风格）。
+ * 无任何 `- 用户：` 行 / 无有效轮次时返回 `null`：调用方保留原文件并计入 `sessionsKept`。
+ */
+function buildCompactRecap(text, fileName) {
+  const source = String(text ?? '')
+  const blocks = splitTurnBlocks(source)
+  const chunks = blocks.length > 0 ? blocks : [source]
+  const users = []
+  let lastAssistant = ''
+  for (const chunk of chunks) {
+    for (const line of chunk.split(/\r?\n/u)) {
+      if (line.startsWith('- 用户：')) {
+        const value = line.slice('- 用户：'.length).trim()
+        if (value !== '') users.push(value)
+      } else if (line.startsWith('- 助手：')) {
+        const value = line.slice('- 助手：'.length).trim()
+        if (value !== '') lastAssistant = value
+      }
+    }
+  }
+  if (users.length === 0) return null
+  const turns = blocks.length > 0 ? blocks.length : users.length
+  const dateMatch =
+    /^- 开始：(\d{4}-\d{2}-\d{2})/mu.exec(source) ??
+    /^# 会话记录 · (\d{4}-\d{2}-\d{2})/mu.exec(source) ??
+    /^(\d{4}-\d{2}-\d{2})/u.exec(String(fileName ?? ''))
+  const date = dateMatch === null ? dayStamp(new Date()) : dateMatch[1]
+  const idMatch = /^- 会话：(.+?)\r?$/mu.exec(source)
+  const sessionId = idMatch === null ? String(fileName ?? '').replace(/\.md$/u, '') : idMatch[1].trim()
+  const lines = [
+    `# 会话摘要 · ${date}`,
+    '',
+    `- 会话：${sessionId}`,
+    `- 轮数：${turns}；状态：已归档（memory_compact）`,
+    `- 首问：${clip(collapse(users[0]), 160)}`,
+    `- 末问：${clip(collapse(users[users.length - 1]), 160)}`,
+  ]
+  if (lastAssistant !== '') lines.push(`- 最后结论：${clip(collapse(lastAssistant), 200)}`)
+  lines.push(`- 来源：sessions/${fileName}`, '')
+  return lines.join('\n')
+}
+
+/** 文件存在且非空（`memory_compact` 用它保护已有 recap：绝不覆盖非空摘要）。 */
+async function nonEmptyFile(path) {
+  try {
+    const info = await stat(path)
+    return info.isFile() && info.size > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * `memory_compact` 的完整执行逻辑：先按阈值归档 `MEMORY.md` / `PROGRESS.md` 的旧条目，
+ * 再清理超龄的 `sessions/*.md`（有可用摘要就转 `recaps/` 后删原日志，否则保留并计入 kept）。
+ * 每次调用只取一次 `now`：条目「当前月」与 sessions 超龄判据共用同一时刻。
+ */
+async function compactMemoryState(state, config, now = Date.now()) {
+  const archivedFiles = []
+  let archivedEntries = 0
+  const archiveDir = join(state.dir, ARCHIVE_DIR)
+  const specs = [
+    { file: 'MEMORY.md', prefix: 'memory', label: 'MEMORY' },
+    { file: 'PROGRESS.md', prefix: 'progress', label: 'PROGRESS' },
+  ]
+  for (const spec of specs) {
+    const activePath = join(state.dir, spec.file)
+    const outcome = await withPathLock(activePath, async () => {
+      const current = await readIfExists(activePath)
+      if (current === '') return null
+      const entryCount = splitMemoryEntries(current).length
+      // 触发判据严格大于；两文件各自判断，且不受 maxInjectChars 影响。
+      const triggered =
+        (config.compactThresholdChars > 0 && current.length > config.compactThresholdChars) ||
+        (config.compactThresholdEntries > 0 && entryCount > config.compactThresholdEntries)
+      if (!triggered) return null
+      const plan = archivePlanFor(current, { now, pinnedTitles: config.pinnedTitles })
+      if (plan.archived.length === 0) return null
+      const byMonth = new Map()
+      for (const item of plan.archived) {
+        const blocks = byMonth.get(item.month) ?? []
+        blocks.push(item.block)
+        byMonth.set(item.month, blocks)
+      }
+      const months = [...byMonth.keys()].sort()
+      const touched = []
+      // 先写归档、再改活动文件：归档写失败时活动文件还没动，条目不会丢。
+      for (const month of months) {
+        const archivePath = join(archiveDir, `${spec.prefix}-${month}.md`)
+        await mkdir(archiveDir, { recursive: true })
+        await withPathLock(archivePath, async () => {
+          const existing = await readIfExists(archivePath)
+          await writeFileAtomic(archivePath, appendArchiveText(existing, spec.label, month, byMonth.get(month)))
+        })
+        touched.push(displayPath(state.cwd, archivePath))
+      }
+      await writeFileAtomic(activePath, plan.text)
+      return { count: plan.archived.length, touched }
+    })
+    if (outcome !== null) {
+      archivedEntries += outcome.count
+      for (const item of outcome.touched) {
+        if (!archivedFiles.includes(item)) archivedFiles.push(item)
+      }
+    }
+  }
+
+  let sessionsArchived = 0
+  let sessionsKept = 0
+  if (config.sessionMaxAgeDays > 0) {
+    const files = await listSessionFiles(join(state.dir, 'sessions'))
+    const maxAgeMs = config.sessionMaxAgeDays * 86400000
+    for (const file of files) {
+      if (!(now - file.mtime > maxAgeMs)) continue
+      const recapPath = join(state.dir, RECAP_DIR, file.name)
+      try {
+        // 已有非空 recap：绝不覆盖，直接删除原日志（recap 已经保存了摘要）。
+        if (await nonEmptyFile(recapPath)) {
+          await rm(file.path, { force: true })
+          sessionsArchived += 1
+          continue
+        }
+        const sessionText = await readIfExists(file.path)
+        const recapText = buildCompactRecap(sessionText, file.name)
+        if (recapText === null) {
+          sessionsKept += 1
+          continue
+        }
+        await mkdir(join(state.dir, RECAP_DIR), { recursive: true })
+        await withPathLock(recapPath, async () => {
+          // 锁内复查：并发期间出现的非空 recap 一律不覆盖。
+          if (await nonEmptyFile(recapPath)) return
+          await writeFileAtomic(recapPath, recapText)
+          // 归档摘要沿用原会话日志的 mtime：latestRecap() 按 mtime 倒序选「上次会话摘要」，
+          // 若这里落成 now，刚压缩出的老会话会排在真实最近的会话摘要前面，污染下一次注入。
+          // 只在锁内真的写了文件时才设；已有非空 recap 的分支绝不改它的 mtime。
+          await utimes(recapPath, new Date(file.mtime), new Date(file.mtime))
+        })
+        await rm(file.path, { force: true })
+        sessionsArchived += 1
+      } catch (error) {
+        sessionsKept += 1
+        warn(`压缩超龄会话失败（${file.name}）：${error instanceof Error ? error.message : error}`)
+      }
+    }
+  }
+  return { ok: true, archivedEntries, archivedFiles, sessionsArchived, sessionsKept }
+}
+
 /** 待办快照：把最近一次 todo_write 写成 TODOS.md（每次更新覆盖）。 */
 function renderTodoLines(todos) {
   return todos
@@ -1794,6 +2172,56 @@ function decayFactor(mtime, now, halfLife) {
   return 0.5 ** (ageDays / halfLife)
 }
 
+/**
+ * `memory_search` 的单行命中与打分明细（不含时间衰减）。
+ * 三层口径：命中不同词数（每词 2 分）> 全中奖励（+1）> 首个命中越靠前略加权（0–0.5）。
+ * 位置加权上限 0.5 远小于一档命中差 2，所以「只中一个词但命中很靠前」翻不过「两个词都中」的行。
+ * `firstTerm` 是最早出现的命中词：片段以它定位，保证返回的片段里看得见命中词。
+ */
+function analyzeSearchLine(text, terms) {
+  const raw = String(text ?? '')
+  const lower = raw.toLowerCase()
+  let hits = 0
+  let firstHit = -1
+  let firstTerm = ''
+  for (const term of terms) {
+    if (term === '') continue
+    const at = lower.indexOf(term)
+    if (at < 0) continue
+    hits += 1
+    if (firstHit < 0 || at < firstHit) {
+      firstHit = at
+      firstTerm = term
+    }
+  }
+  const base = hits === 0 || terms.length === 0 ? 0 : hits * 2 + (hits === terms.length ? 1 : 0)
+  const posBonus = base === 0 ? 0 : 0.5 * Math.max(0, 1 - firstHit / Math.max(1, raw.length))
+  return { hits, base, firstTerm, score: base + posBonus }
+}
+
+/** 同一文件内的行排序分（不含时间衰减）；`terms` 为空时返回 0，与 `scoreTerms` 的契约对齐。 */
+function scoreSearchLine(text, terms) {
+  if (terms.length === 0) return 0
+  return analyzeSearchLine(text, terms).score
+}
+
+/**
+ * 跨文件排序键：只取「命中词数 + 全中奖励」再乘时间衰减，刻意不含位置加权——
+ * 单 term 查询不该因为偶然的命中位置（例如行首有没有 `- 用户：` 前缀）改变文件顺序。
+ * 传 hits / termCount 而不是整行文本：调用方（memory_search）已经解析过这一行，不必重扫。
+ */
+function searchFileKey(hits, termCount, mtime, now, halfLife) {
+  if (hits === 0 || termCount === 0) return 0
+  return (hits * 2 + (hits === termCount ? 1 : 0)) * decayFactor(mtime, now, halfLife)
+}
+
+/**
+ * 跨文件最高分差小于该值视为同分（保持原发现顺序）。
+ * 为什么需要：同一批写入的文件 mtime 只差几毫秒，`decayFactor` 会给出 1e-9 量级的差，
+ * 严格比较会把这层浮点噪声当成排序依据，把旧文件无意义地压到新文件后面。
+ */
+const SEARCH_FILE_TIE_EPSILON = 1e-6
+
 /** recent 模式：最近几个会话 × 每个会话最近几轮。 */
 async function recentHistorySections(state, config) {
   if (config.recentSessions <= 0) return []
@@ -1996,6 +2424,7 @@ async function buildDigest(state, config) {
           keepHead: 2,
           keepTail: 3,
           scoreLimit: 3,
+          pinnedTitles: config.pinnedTitles,
         }).text,
         { rendered: true },
       )
@@ -2011,6 +2440,7 @@ async function buildDigest(state, config) {
           keepHead: 0,
           keepTail: 3,
           scoreLimit: 2,
+          pinnedTitles: config.pinnedTitles,
         }).text,
         { rendered: true },
       )
@@ -2660,7 +3090,9 @@ export function apply(ctx, rawConfig) {
       'Write one durable note into THIS workspace\'s cross-session text memory, so future sessions in the same workspace can recall it. ' +
       'Use it for decisions, constraints, verified facts, task progress, and errors worth remembering across sessions — not for transient chatter. ' +
       'A note with a `title` is keyed by that title: writing the same title again REPLACES the previous entry in the same file, so keep one short ' +
-      'title per durable fact/decision and re-state it instead of piling up duplicates. Put the conclusion in `text`, the evidence in `reason`. ' +
+      'title per durable fact/decision and re-state it instead of piling up duplicates. Do not include `：` / `:` in `title` — they are ' +
+      'normalized to `-` on write (historically a full-width colon truncated the title and collided keys); prefer a short, colon-free stable label. ' +
+      'Examples: 默认值翻转 → decision; 分支状态 / 做到哪了 → progress. Put the conclusion in `text`, the evidence in `reason`. ' +
       'Triggers: 记住, 记录到记忆, 长期记忆, 跨会话, workspace memory, remember this.',
     parameters: {
       type: 'object',
@@ -2681,7 +3113,8 @@ export function apply(ctx, rawConfig) {
           type: 'string',
           description:
             'Stable label that IS the entry key. The same title written again replaces the earlier entry in that file (its text, kind label and ' +
-            'timestamp are rewritten and the entry moves to the end). Omit it for append-only notes, which are only deduplicated by exact text.',
+            'timestamp are rewritten and the entry moves to the end). Do not include `：` / `:` (they are normalized to `-` on write to avoid key ' +
+            'collisions). Omit it for append-only notes, which are only deduplicated by exact text.',
         },
         reason: {
           type: 'string',
@@ -2694,7 +3127,7 @@ export function apply(ctx, rawConfig) {
       schema: {
         type: 'object',
         additionalProperties: false,
-        required: ['ok', 'file', 'kind'],
+        required: ['ok', 'file', 'kind', 'titleNormalized'],
         properties: {
           ok: { type: 'boolean' },
           file: { type: 'string' },
@@ -2703,6 +3136,7 @@ export function apply(ctx, rawConfig) {
           action: { type: 'string', enum: ['created', 'updated', 'duplicate'] },
           updated: { type: 'boolean' },
           duplicate: { type: 'boolean' },
+          titleNormalized: { type: 'boolean' },
         },
       },
       render: (_args, value) => [
@@ -2712,7 +3146,7 @@ export function apply(ctx, rawConfig) {
             value.action === 'duplicate' ? '已存在相同内容，跳过写入' : value.action === 'updated' ? '已覆盖同名条目' : '已记录到工作区记忆'
           }：${value.file}（${value.kind}）${
             value.truncated === true ? `（原文超过 ${NOTE_TEXT_LIMIT} 字符，已截断）` : ''
-          }`,
+          }${value.titleNormalized === true ? '（title 中的冒号已替换为 -）' : ''}`,
         },
       ],
     },
@@ -2723,19 +3157,30 @@ export function apply(ctx, rawConfig) {
       const truncated = raw.length > NOTE_TEXT_LIMIT
       const text = truncated ? `${raw.slice(0, NOTE_TEXT_LIMIT)}…` : raw
       const kind = KINDS.includes(args?.kind) ? args.kind : 'note'
-      // title 是条目的键（同名覆盖），reason 是可选的依据；两者都按单行折叠。
-      const title = typeof args?.title === 'string' ? collapse(args.title) : ''
+      // title 是条目的键（同名覆盖），reason 是可选的依据。
+      // 冒号会被条目行解析器当成标题的结束位置，留在 title 里会让 `部署：旧方案` 与 `部署` 撞键，
+      // 所以写入前统一规范化；老条目保持原样、不迁移。
+      const title = normalizeTitle(args?.title)
+      const titleNormalized = title !== '' && /[：:]/u.test(collapse(args?.title))
       const reason = typeof args?.reason === 'string' ? collapse(args.reason) : ''
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_note requires a live agent session with a workspace')
+      // 子代理写入归属：判定只认 state.isRoot === false（缺失标记按 root）。
+      // block 在任何 note 文件读写之前就拒绝，不落盘；tag（默认）在正文最末追加标记。
+      if (state.isRoot === false && config.noteFromSubagent === 'block') {
+        throw new Error('memory_note from subagent is blocked by noteFromSubagent=block')
+      }
       const target = kind === 'progress' || kind === 'error' || kind === 'todo' ? 'PROGRESS.md' : 'MEMORY.md'
       const file = join(state.dir, target)
       const label = KIND_LABELS[kind] ?? KIND_LABELS.note
-      // 正文 = 结论，依据跟在后面且随覆盖一起更新。
-      const body = `${title !== '' ? `${title}：` : ''}${collapse(text)}${
-        reason !== '' ? `（依据：${reason}）` : ''
-      }`
+      // 正文 = 结论，依据跟在后面且随覆盖一起更新；子代理写入在整段正文最末追加（subagent）。
+      const body = applySubagentTag(
+        `${title !== '' ? `${title}：` : ''}${collapse(text)}${
+          reason !== '' ? `（依据：${reason}）` : ''
+        }`,
+        state.isRoot === false,
+      )
       // 签名锁"同一句话不重复写"，title 锁"同名覆盖"。
       const signature = `[${label}] ${body}`
       const line = `- ${stamp()} ${signature}`
@@ -2759,6 +3204,7 @@ export function apply(ctx, rawConfig) {
         action: outcome.action,
         updated: outcome.action === 'updated',
         duplicate: outcome.action === 'duplicate',
+        titleNormalized,
       }
     },
     presentCall: (args) => ({
@@ -2770,9 +3216,76 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.tools.register({
+    name: 'memory_compact',
+    description:
+      'Compact THIS workspace\'s cross-session memory: archive old MEMORY.md / PROGRESS.md entries into .dsh-memory/archive/{memory,progress}-YYYY-MM.md ' +
+      'and turn stale sessions/*.md logs into recaps/ before deleting the originals. ' +
+      'Use it when the user asks 归档 / 瘦身 / 清理旧会话 / compact memory.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ok', 'archivedEntries', 'archivedFiles', 'sessionsArchived', 'sessionsKept'],
+        properties: {
+          ok: { type: 'boolean' },
+          archivedEntries: { type: 'integer' },
+          archivedFiles: { type: 'array', items: { type: 'string' } },
+          sessionsArchived: { type: 'integer' },
+          sessionsKept: { type: 'integer' },
+        },
+      },
+      render: (_args, value) => {
+        const files = Array.isArray(value?.archivedFiles) ? value.archivedFiles : []
+        const parts = []
+        const entries = Number(value?.archivedEntries) || 0
+        const sessionsArchived = Number(value?.sessionsArchived) || 0
+        const sessionsKept = Number(value?.sessionsKept) || 0
+        if (entries > 0) {
+          parts.push(
+            files.length > 0
+              ? `已归档 ${entries} 条记忆条目：${files.join('、')}`
+              : `已归档 ${entries} 条记忆条目`,
+          )
+        }
+        if (sessionsArchived > 0 || sessionsKept > 0) {
+          parts.push(
+            `清理超龄会话 ${sessionsArchived} 个${
+              sessionsKept > 0 ? `，保留 ${sessionsKept} 个（无有效轮次或无法生成摘要）` : ''
+            }`,
+          )
+        }
+        if (parts.length === 0) parts.push('无需压缩：没有需要归档的记忆条目或超龄会话日志。')
+        return [{ type: 'text', text: parts.join('；') }]
+      },
+    },
+    async execute(_args, exec) {
+      const agent = exec?.agent ?? ctx.agents.currentInitiator()
+      const state = await stateFor(agent)
+      if (state === undefined) throw new Error('memory_compact requires a live agent session with a workspace')
+      // 工作区级产物（recaps/、sessions/ 清理）由 root 独占：子代理只能写自己的会话日志。
+      if (state.isRoot === false) {
+        throw new Error('memory_compact is root-only: subagent sessions must not modify workspace-level artifacts')
+      }
+      const result = await compactMemoryState(state, config, Date.now())
+      if (result.archivedEntries > 0 || result.sessionsArchived > 0) void refreshDigest(state)
+      return result
+    },
+    presentCall: () => ({ card: 'generic', title: '归档压缩工作区记忆', kind: 'other' }),
+  })
+
+  ctx.tools.register({
     name: 'memory_search',
     description:
-      'Search THIS workspace\'s cross-session text memory (MEMORY.md, PROGRESS.md, session logs) by literal keyword. ' +
+      'Search THIS workspace\'s cross-session text memory (MEMORY.md, PROGRESS.md, archive/, recaps/, session logs) by multi-word query. ' +
+      'Space-separated words and Chinese phrases are split into CJK bigrams and English terms; any matching term returns a hit. ' +
+      'Results are scored by the number of distinct terms matched, an all-terms bonus, earlier hit position, and file mtime decay; ' +
+      'within a file matches are sorted by descending score, and across files they are ordered by each file\'s highest score and returned ' +
+      'round-robin. ' +
       'Use it when the injected <dsh_memory> block is not enough: looking up an earlier decision, a past error, or how a previous session solved something. ' +
       'Triggers: 记忆检索, 之前会话, 上次怎么做的, recall from workspace memory.',
     parameters: {
@@ -2782,7 +3295,9 @@ export function apply(ctx, rawConfig) {
       properties: {
         query: {
           type: 'string',
-          description: 'Literal keyword or short phrase (case-insensitive).',
+          description:
+            'Search query (case-insensitive): space-separated words or a Chinese phrase. Terms are split into CJK bigrams and English words; ' +
+            'any matching term returns a hit, ranked by relevance score.',
         },
         limit: {
           type: 'integer',
@@ -2845,62 +3360,127 @@ export function apply(ctx, rawConfig) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_search requires a live agent session with a workspace')
-      const needle = query.toLowerCase()
+      // 多词查询拆成 CJK bigram + 英文词；全是停用词（如 `the   and`）时退回折叠后的整条 query
+      // 作为唯一 term —— 空 terms 会让查询变成 0 命中（旧行为是字面量检索，用户要的是能查到）。
+      const split = queryTerms(query)
+      const terms = split.length > 0 ? split : [collapse(query).toLowerCase()]
+      const now = Date.now()
 
+      // 文件分两层收集：第 1 层「精修层」= 人工/插件提炼过的长期记忆与摘要；
+      // 第 2 层「会话层」= 逐轮原始日志。层内仍按 fileKey 降序，层间顺序固定，
+      // 避免 50 个会话文件把 MEMORY / PROGRESS / archive / recaps 摊薄。
+      // 同一文件可能被多个来源重复收集（例如 archiveDirs 指向 .dsh-memory/archive），
+      // 按规范化绝对路径去重并保留首次出现的层与顺序（精修层先、会话层后）。
+      const seen = new Set()
       const files = []
+      const addFile = (path, layer) => {
+        const resolved = resolvePath(path)
+        const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved
+        if (seen.has(key)) return
+        seen.add(key)
+        files.push({ path, layer })
+      }
       const rootMemory = join(state.cwd, 'MEMORY.md')
-      if (config.includeWorkspaceMemoryDoc && (await exists(rootMemory))) files.push(rootMemory)
+      if (config.includeWorkspaceMemoryDoc && (await exists(rootMemory))) addFile(rootMemory, 0)
       for (const name of ['MEMORY.md', 'PROGRESS.md', TODOS_FILE]) {
         const path = join(state.dir, name)
-        if (await exists(path)) files.push(path)
+        if (await exists(path)) addFile(path, 0)
       }
-      const recapsDir = join(state.dir, RECAP_DIR)
+      // 内部月度归档无条件扫描（与 archiveDirs 无关）：memory_compact 移进去的旧条目仍可检索。
+      // readdir 排序让层内同分时的「发现顺序」确定可复现，不依赖文件系统枚举顺序。
+      const archiveDir = join(state.dir, ARCHIVE_DIR)
       try {
-        for (const name of await readdir(recapsDir)) {
-          if (name.endsWith('.md')) files.push(join(recapsDir, name))
+        for (const name of (await readdir(archiveDir)).sort()) {
+          if (!name.endsWith('.md')) continue
+          const path = join(archiveDir, name)
+          try {
+            if ((await stat(path)).isFile()) addFile(path, 0)
+          } catch {
+            /* ignore */
+          }
         }
       } catch {
         /* ignore */
       }
-      for (const file of await listSessionFiles(join(state.dir, 'sessions'))) files.push(file.path)
+      const recapsDir = join(state.dir, RECAP_DIR)
+      try {
+        for (const name of (await readdir(recapsDir)).sort()) {
+          if (name.endsWith('.md')) addFile(join(recapsDir, name), 0)
+        }
+      } catch {
+        /* ignore */
+      }
       if (config.archiveDirs.length > 0) {
         const archives = await listArchiveFiles(state, config)
-        for (const item of archives.slice(0, 100)) files.push(item.path)
+        for (const item of archives.slice(0, 100)) addFile(item.path, 0)
       }
+      for (const file of await listSessionFiles(join(state.dir, 'sessions'))) addFile(file.path, 1)
 
       // 阶段一：逐文件收集全部命中（不提前截断，否则后面的文件永远轮不到）
       const perFile = []
       let totalMatches = 0
-      for (const path of files) {
+      for (const { path, layer } of files) {
         let text = ''
+        let mtime = 0
         try {
           text = await readIfExists(path)
+          if (text === '') continue
+          mtime = (await stat(path)).mtimeMs
         } catch {
           continue
         }
-        if (text === '') continue
         const file = displayPath(state.cwd, path)
         const lines = text.split(/\r?\n/u)
+        const decay = decayFactor(mtime, now, config.relevanceHalfLifeDays)
         const hits = []
+        let fileKey = 0
         for (let i = 0; i < lines.length; i += 1) {
-          if (!lines[i].toLowerCase().includes(needle)) continue
-          hits.push({ file, line: i + 1, text: snippetAround(lines[i], needle) })
+          const stats = analyzeSearchLine(lines[i], terms)
+          if (stats.hits === 0) continue
+          hits.push({
+            file,
+            line: i + 1,
+            // 片段围绕最早出现的命中词定位，命中落在 300 字符之后也能看见关键词
+            text: snippetAround(lines[i], stats.firstTerm),
+            score: stats.score * decay,
+          })
+          const key = searchFileKey(stats.hits, terms.length, mtime, now, config.relevanceHalfLifeDays)
+          if (key > fileKey) fileKey = key
         }
         if (hits.length === 0) continue
+        // 同一文件内：分数降序，同分按原始行号升序
+        hits.sort((a, b) => b.score - a.score || a.line - b.line)
         totalMatches += hits.length
-        perFile.push({ file, hits })
+        perFile.push({ file, hits, key: fileKey, layer })
       }
 
       // 阶段二：文件轮转（round-robin），每次每个文件取一条，保证多文件都能出头。
       // 为什么必须轮转：旧实现"边收边截断"，第一个命中多的文件（例如最新那份会话日志）
       // 一口气吃满 limit，其它文件即使命中也不会出现在结果里，检索退化成"只看最新文件"。
+      // 层内按「该文件最高行分」降序；差 < 1e-6 视为同分并保持原发现顺序（见 SEARCH_FILE_TIE_EPSILON）。
+      // 两层各自排序后拼接：精修层整体先于会话层，即使某个会话文件的 fileKey 更高。
+      const sortLayer = (items) => {
+        const sorted = []
+        for (const item of items) {
+          let at = 0
+          while (at < sorted.length && !(item.key - sorted[at].key > SEARCH_FILE_TIE_EPSILON)) at += 1
+          sorted.splice(at, 0, item)
+        }
+        return sorted
+      }
+      const ordered = [
+        ...sortLayer(perFile.filter((item) => item.layer === 0)),
+        ...sortLayer(perFile.filter((item) => item.layer === 1)),
+      ]
       const matches = []
       for (let round = 0; matches.length < limit; round += 1) {
         let added = false
-        for (const item of perFile) {
+        for (const item of ordered) {
           if (matches.length >= limit) break
           if (round >= item.hits.length) continue
-          matches.push(item.hits[round])
+          const chosen = item.hits[round]
+          // 只回传契约声明的字段（output.schema 是 additionalProperties: false）
+          matches.push({ file: chosen.file, line: chosen.line, text: chosen.text })
           added = true
         }
         if (!added) break
@@ -2909,7 +3489,7 @@ export function apply(ctx, rawConfig) {
         matches,
         truncated: totalMatches > matches.length,
         totalMatches,
-        files: perFile.map((item) => ({ file: item.file, hits: item.hits.length })),
+        files: ordered.map((item) => ({ file: item.file, hits: item.hits.length })),
         dir: state.dir,
       }
     },
@@ -2940,6 +3520,9 @@ export function apply(ctx, rawConfig) {
           'sessions',
           'memoryBytes',
           'progressBytes',
+          'memoryChars',
+          'progressChars',
+          'rootMemoryChars',
           'digestChars',
           'digest',
           'tracked',
@@ -2952,6 +3535,8 @@ export function apply(ctx, rawConfig) {
           'query',
           'origin',
           'delegationDepth',
+          'lastUpdateDays',
+          'warnings',
           'notes',
         ],
         properties: {
@@ -2959,6 +3544,10 @@ export function apply(ctx, rawConfig) {
           sessions: { type: 'integer' },
           memoryBytes: { type: 'integer' },
           progressBytes: { type: 'integer' },
+          // 字符数（string.length）：注入预算按字符算，字节数会因中文被放大 3 倍，两个都报。
+          memoryChars: { type: 'integer' },
+          progressChars: { type: 'integer' },
+          rootMemoryChars: { type: 'integer' },
           digestChars: { type: 'integer' },
           digest: { type: 'string' },
           tracked: { type: 'boolean' },
@@ -2972,6 +3561,19 @@ export function apply(ctx, rawConfig) {
           // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
           origin: { type: 'string' },
           delegationDepth: { type: 'integer' },
+          // 最近更新距今整数天；文件缺失/不可读为 -1（output.schema 只用基础 JSON Schema 类型，避免 provider 校验拒绝 null / union）。
+          lastUpdateDays: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['memory', 'progress', 'rootMemory'],
+            properties: {
+              memory: { type: 'integer' },
+              progress: { type: 'integer' },
+              rootMemory: { type: 'integer' },
+            },
+          },
+          // 健康提示，顺序固定：根 MEMORY.md → MEMORY.md → PROGRESS.md → TODOS.md → 同名键重复。
+          warnings: { type: 'array', items: { type: 'string' } },
           // 条目卫生：带标题的条目才能被同名覆盖，无标题的只会堆叠；重复标题是"下次写只会覆盖到一条"的键。
           notes: {
             type: 'object',
@@ -2987,42 +3589,56 @@ export function apply(ctx, rawConfig) {
           },
         },
       },
-      render: (_args, value) => [
-        {
-          type: 'text',
-          text: [
-            `记忆目录：${value.dir}`,
-            `历史会话文件：${value.sessions}`,
-            `MEMORY.md：${value.memoryBytes} 字节；PROGRESS.md：${value.progressBytes} 字节`,
-            `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
-            `注入上下文：${value.digestChars} 字符`,
-            `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
-            `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
-            `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
-            `记忆条目：共 ${value.notes.entries} 条（带标题 ${value.notes.titled} / 无标题 ${value.notes.untitled}）${
-              value.notes.untitled > 0 ? '；无标题条目只追加、不会被同名覆盖' : ''
-            }${
-              value.notes.duplicateTitleCount > 0
-                ? `；同名键重复 ${value.notes.duplicateTitleCount} 个（下次写该键只会覆盖一条，建议手工合并）：${value.notes.duplicateTitles.join('、')}`
-                : ''
-            }`,
-            '—— 注入内容 ——',
-            value.digest,
-          ].join('\n'),
-        },
-      ],
+      render: (_args, value) => {
+        const warnings = Array.isArray(value.warnings) ? value.warnings : []
+        const days = value.lastUpdateDays ?? {}
+        const ageText = (daysAgo) => (Number.isInteger(daysAgo) && daysAgo >= 0 ? `${daysAgo} 天前` : '缺失')
+        const lines = [
+          `记忆目录：${value.dir}`,
+          `历史会话文件：${value.sessions}`,
+          // 既有「X 字节」子串原样保留，只是在其后补字符数（预算按字符算）与根文件字符数。
+          `MEMORY.md：${value.memoryBytes} 字节 / ${value.memoryChars} 字符；PROGRESS.md：${value.progressBytes} 字节 / ${value.progressChars} 字符；根 MEMORY.md：${value.rootMemoryChars} 字符`,
+          `最近更新：MEMORY.md ${ageText(days.memory)}；PROGRESS.md ${ageText(days.progress)}；根 MEMORY.md ${ageText(days.rootMemory)}`,
+          `注入方式：${value.injectMode}（本轮查询：${value.query === '' ? '（无）' : value.query}）`,
+          `注入上下文：${value.digestChars} 字符`,
+          `本会话：${value.session}（捕获=${value.capture ? '开' : '关'}，已装=${value.tracked ? '是' : '否'}，本轮已缓冲真人输入=${value.bufferHuman ? '是' : '否'}，累计收到事件=${value.eventCount}）`,
+          `本会话归属：${value.origin}（delegationDepth=${value.delegationDepth}；只有 subagent 才不写 index.md / recaps/ / TODOS.md）`,
+          `本会话记录文件：${value.file === '' ? '（尚未写入）' : value.file}`,
+          `记忆条目：共 ${value.notes.entries} 条（带标题 ${value.notes.titled} / 无标题 ${value.notes.untitled}）${
+            value.notes.untitled > 0 ? '；无标题条目只追加、不会被同名覆盖' : ''
+          }${
+            value.notes.duplicateTitleCount > 0 ? `；${duplicateTitleNotice(value.notes)}` : ''
+          }`,
+          '—— 注入内容 ——',
+          value.digest,
+        ]
+        // 无告警时这一行完全不出现：健康面板安静才说明工作区没有需要处理的问题。
+        if (warnings.length > 0) lines.push(`⚠ 健康提示：${warnings.join('；')}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
     },
     async execute(_args, exec) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_status requires a live agent session with a workspace')
       await refreshDigest(state)
-      const memoryBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'MEMORY.md')), 'utf8')
-      const progressBytes = Buffer.byteLength(await readIfExists(join(state.dir, 'PROGRESS.md')), 'utf8')
-      const notes = noteHygiene(
-        await readIfExists(join(state.dir, 'MEMORY.md')),
-        await readIfExists(join(state.dir, 'PROGRESS.md')),
-      )
+      // 每个文件只读一次：字节 / 字符 / 条目卫生 / 最近更新天数都吃同一份快照。
+      const memoryFile = await readHealthFile(join(state.dir, 'MEMORY.md'))
+      const progressFile = await readHealthFile(join(state.dir, 'PROGRESS.md'))
+      const rootMemoryFile = await readHealthFile(join(state.cwd, 'MEMORY.md'))
+      const todosFile = await readHealthFile(join(state.dir, TODOS_FILE))
+      const memoryBytes = Buffer.byteLength(memoryFile.text, 'utf8')
+      const progressBytes = Buffer.byteLength(progressFile.text, 'utf8')
+      const notes = noteHygiene(memoryFile.text, progressFile.text)
+      const health = healthReport({
+        now: Date.now(),
+        memory: memoryFile,
+        progress: progressFile,
+        rootMemory: rootMemoryFile,
+        todos: todosFile,
+        notes,
+        config,
+      })
       const sessions = (await listSessionFiles(join(state.dir, 'sessions'))).length
       const digest = state.digest ?? ''
       return {
@@ -3030,6 +3646,9 @@ export function apply(ctx, rawConfig) {
         sessions,
         memoryBytes,
         progressBytes,
+        memoryChars: health.memoryChars,
+        progressChars: health.progressChars,
+        rootMemoryChars: health.rootMemoryChars,
         digestChars: digest.length,
         digest: clip(digest, 4000),
         tracked: installed.has(agent) || installed.has(state.agent),
@@ -3042,6 +3661,8 @@ export function apply(ctx, rawConfig) {
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
         origin: state.origin ?? 'unknown',
         delegationDepth: state.delegationDepth ?? 0,
+        lastUpdateDays: health.lastUpdateDays,
+        warnings: health.warnings,
         notes,
       }
     },
@@ -3084,7 +3705,11 @@ export function apply(ctx, rawConfig) {
   }
 }
 
-/** 条目行里的标题：`- <时间> [<标签>] <标题>：<正文>`，标题取到第一个冒号为止。 */
+/**
+ * 条目行里的标题：`- <时间> [<标签>] <标题>：<正文>`，标题取到第一个冒号为止。
+ * 新写入的 title 由 `normalizeTitle()` 保证不含冒号；老条目的冒号标题不改写、不迁移，
+ * 这里仍按第一个冒号截断（`noteHygiene` 的重复键告警负责兜底提示人工合并）。
+ */
 const NOTE_TITLE = /^-\s+\S+ \S+ \[[^\]]+\] (.+?)：/u
 
 /**
@@ -3134,6 +3759,128 @@ function noteHygiene(memoryText, progressText) {
   }
 }
 
+/* ────────────────────────────── 健康面板（memory_status） ────────────────────────────── */
+
+/** 记忆条目的标准行首时间戳：`- YYYY-MM-DD HH:mm:ss `（`memory_note` 的写入格式）。 */
+const ENTRY_TIME = /^- (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /u
+
+/** 待办快照的更新时间行：与 `todoSnapshotForDigest()` 同一口径。 */
+const TODOS_TIME = /^- 更新：(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/mu
+
+/** 本地时间构造（与 `todoSnapshotForDigest()` 一致：不带时区偏移，按机器本地时区解析）。 */
+function localTimeMs(match) {
+  return new Date(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+  ).getTime()
+}
+
+/**
+ * 文件末尾最后一条带标准时间戳的条目时间（ms）。
+ * 从后往前找：`memory_note` 是追加写入，最后一条才是「最近确认」的条目；找不到返回 null，
+ * 调用方再退回文件 mtime。
+ */
+function lastEntryTimestamp(text) {
+  const lines = String(text ?? '').split(/\r?\n/u)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const match = ENTRY_TIME.exec(lines[i])
+    if (match !== null) return localTimeMs(match)
+  }
+  return null
+}
+
+/**
+ * 待办快照的更新时间（ms）：`- 更新：` 优先，解析不到退回 mtime；文件缺失/空返回 null（不告警）。
+ * 口径与 `todoSnapshotForDigest()` 相同（`docBody` 判空 + 同一行正则 + 同一本地时间解析）。
+ */
+function todosUpdatedAt(text, mtime) {
+  const body = String(text ?? '')
+  if (docBody(body) === '') return null
+  const match = TODOS_TIME.exec(body)
+  if (match !== null) return localTimeMs(match)
+  return Number.isFinite(mtime) ? mtime : null
+}
+
+/** 距今整天数：向下取整且不小于 0；拿不到时间返回 -1（output.schema 只用基础类型，不用 null，避免 provider 校验拒绝）。 */
+function ageDaysSince(at, now) {
+  if (typeof at !== 'number' || !Number.isFinite(at)) return -1
+  return Math.max(0, Math.floor((now - at) / 86400000))
+}
+
+/** 同名键重复的提示文案：render 原行与 `warnings` 共用同一句，避免两处文案飘移。 */
+function duplicateTitleNotice(notes) {
+  const count = Number(notes?.duplicateTitleCount) || 0
+  if (count <= 0) return ''
+  const titles = Array.isArray(notes?.duplicateTitles) ? notes.duplicateTitles : []
+  return `同名键重复 ${count} 个（下次写该键只会覆盖一条，建议手工合并）：${titles.join('、')}`
+}
+
+/**
+ * `memory_status` 健康面板的纯计算：字符数 / 最近更新天数 / 告警列表。
+ * 告警顺序固定：根 `MEMORY.md` → `MEMORY.md` → `PROGRESS.md` → `TODOS.md` → 同名键重复。
+ *
+ * @param {{
+ *   now: number,
+ *   memory: {text: string, mtime: number|null, exists: boolean},
+ *   progress: {text: string, mtime: number|null, exists: boolean},
+ *   rootMemory: {text: string, mtime: number|null, exists: boolean},
+ *   todos: {text: string, mtime: number|null, exists: boolean},
+ *   notes: {duplicateTitleCount: number, duplicateTitles: string[]},
+ *   config: {maxInjectChars: number, historyReserveRatio: number, todoMaxAgeDays: number, includeWorkspaceMemoryDoc: boolean},
+ * }} input
+ */
+function healthReport({ now, memory, progress, rootMemory, todos, notes, config }) {
+  const memoryText = String(memory?.text ?? '')
+  const progressText = String(progress?.text ?? '')
+  const rootText = String(rootMemory?.text ?? '')
+  const memoryChars = memoryText.length
+  const progressChars = progressText.length
+  const rootMemoryChars = rootText.length
+  const lastUpdateDays = {
+    memory: memory?.exists ? ageDaysSince(lastEntryTimestamp(memoryText) ?? memory.mtime, now) : -1,
+    progress: progress?.exists ? ageDaysSince(lastEntryTimestamp(progressText) ?? progress.mtime, now) : -1,
+    // 根 MEMORY.md 是用户手写文件，没有统一条目格式，只按 mtime。
+    rootMemory: rootMemory?.exists ? ageDaysSince(rootMemory.mtime, now) : -1,
+  }
+  // 所有段的配额都从当前 config 经 planBudget() 现算（根 MEMORY.md 的 rootMemory 段与
+  // memory / progress 同源缩放；实际注入还会扣除 <dsh_memory> 边框开销），不硬编码 8000 / 0.3 / 2000。
+  const plan = planBudget(config.maxInjectChars, config.historyReserveRatio)
+  const limitOf = (key) => plan.sections.find((section) => section.key === key)?.limit ?? 0
+  const warnings = []
+  // includeWorkspaceMemoryDoc: false 时根 MEMORY.md 根本不进注入：按配额告警会是空告警（字段照常返回）。
+  const rootMemoryLimit = limitOf('rootMemory')
+  if (config.includeWorkspaceMemoryDoc !== false && rootMemoryChars > rootMemoryLimit) {
+    warnings.push(
+      `根 MEMORY.md ${rootMemoryChars} 字符，超过注入配额 ${rootMemoryLimit}（超出部分会被裁剪，建议精简）`,
+    )
+  }
+  const memoryLimit = limitOf('memory')
+  if (memoryChars > memoryLimit) {
+    warnings.push(
+      `MEMORY.md ${memoryChars} 字符，超过注入配额 ${memoryLimit}（超出部分会被裁剪，建议归档或手工精简）`,
+    )
+  }
+  const progressLimit = limitOf('progress')
+  if (progressChars > progressLimit) {
+    warnings.push(
+      `PROGRESS.md ${progressChars} 字符，超过注入配额 ${progressLimit}（超出部分会被裁剪，建议归档或手工精简）`,
+    )
+  }
+  const todosAt = todosUpdatedAt(todos?.text, todos?.mtime)
+  if (todosAt !== null && (now - todosAt) / 86400000 > config.todoMaxAgeDays) {
+    warnings.push(
+      `TODOS.md 快照已过期（更新于 ${stamp(new Date(todosAt))}，超过 todoMaxAgeDays=${config.todoMaxAgeDays} 天）`,
+    )
+  }
+  const duplicateNotice = duplicateTitleNotice(notes)
+  if (duplicateNotice !== '') warnings.push(duplicateNotice)
+  return { memoryChars, progressChars, rootMemoryChars, lastUpdateDays, warnings }
+}
+
 function docHeader(target, state) {
   if (target === 'PROGRESS.md') {
     return [
@@ -3173,13 +3920,23 @@ export const __test = {
   splitTurnBlocks,
   queryTerms,
   scoreTerms,
+  scoreSearchLine,
+  searchFileKey,
   decayFactor,
   redactSensitive,
   docBody,
   stripScaffoldHeader,
   splitMemoryEntries,
   upsertNoteEntry,
+  extractEntryMonth,
+  archivePlanFor,
+  entryIsPinned,
+  normalizeTitle,
+  applySubagentTag,
   noteHygiene,
+  healthReport,
+  lastEntryTimestamp,
+  todosUpdatedAt,
   pickEntries,
   clipIndexForDigest,
   snippetAround,
