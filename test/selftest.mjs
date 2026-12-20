@@ -2364,6 +2364,91 @@ try {
     assert.ok((state.digestMeta.hits.memory ?? 0) >= 1, 'meta.hits.memory must report the reflowed entries')
   })
 
+  await test('formatOnDemandSummary formats hits, skips and recap fallback', () => {
+    const hit = t.formatOnDemandSummary({
+      mode: 'onDemand',
+      reserveChars: 280,
+      hits: { memory: 2, history: 3 },
+      skipped: ['progress', 'index'],
+      fallback: '',
+      fallbackChars: 0,
+    })
+    assert.match(hit, /^按需注入：常驻 280 字符；命中：长期记忆 2 条、历史 3 轮；跳过：进度、索引/u)
+    const fallback = t.formatOnDemandSummary({
+      mode: 'onDemand',
+      reserveChars: 120,
+      hits: {},
+      skipped: ['memory'],
+      fallback: 'recap',
+      fallbackChars: 300,
+    })
+    assert.match(fallback, /未命中，兜底：上次会话摘要（300 字符）/u)
+    assert.equal(t.formatOnDemandSummary(null), '')
+    assert.equal(t.formatOnDemandSummary({ mode: 'relevance' }), '')
+  })
+
+  await test('memory_status expose the onDemand injectSummary in schema, execute and render', async () => {
+    const cwd = join(root, 'ondemand-status-workspace')
+    const tools = new Map()
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const agent = {
+      id: 'agent-ondemand-status',
+      session: {
+        id: 'session-ondemand-status-0001',
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [
+          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流' }] },
+        ],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: () => undefined,
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({ injectMode: 'onDemand' }))
+    try {
+      let status
+      for (let i = 0; i < 200; i += 1) {
+        try {
+          status = await tools.get('memory_status').execute({}, { agent })
+          if (status.dir !== '') break
+        } catch {
+          /* wait for install */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      assert.ok(status, 'memory_status must return a status object')
+      assert.equal(status.injectMode, 'onDemand')
+      assert.match(status.injectSummary, /^按需注入：常驻 \d+ 字符；/u)
+      const schema = tools.get('memory_status').output.schema
+      assert.ok('injectSummary' in schema.properties, 'injectSummary must be declared')
+      assert.ok(schema.required.includes('injectSummary'), 'injectSummary must be required')
+      assert.deepEqual(schema.properties.injectSummary, { type: 'string' })
+      const rendered = tools
+        .get('memory_status')
+        .output.render({}, status)
+        .map((part) => part.text)
+        .join('\n')
+      assert.match(rendered, /按需注入：常驻/u, 'render must show the onDemand summary above the injection')
+    } finally {
+      dispose()
+    }
+  })
+
   await test('pickEntries trims the lowest-scoring hits before the anchors', () => {
     const entries = [
       `- 条目1 ${'内'.repeat(95)}`,
@@ -7219,7 +7304,7 @@ try {
         assert.ok(field in schema.properties, `${field} must stay in output.schema.properties`)
         assert.ok(schema.required.includes(field), `${field} must stay in output.schema.required`)
       }
-      const newFields = ['memoryChars', 'progressChars', 'rootMemoryChars', 'lastUpdateDays', 'warnings']
+      const newFields = ['memoryChars', 'progressChars', 'rootMemoryChars', 'lastUpdateDays', 'warnings', 'injectSummary']
       for (const field of newFields) {
         assert.ok(field in schema.properties, `${field} must be declared in output.schema.properties`)
         assert.ok(schema.required.includes(field), `${field} must be listed in output.schema.required`)

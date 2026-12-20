@@ -904,6 +904,34 @@ function buildOnDemandNoMatch({ reserveText = '', recapName = '', recapBody = ''
   return { body: `${reserve}\n\n${block}`, fallback: 'recap', fallbackChars: block.length }
 }
 
+/** memory_status 的 onDemand 诊断摘要（其他模式返回空串）。 */
+function formatOnDemandSummary(meta) {
+  if (meta === null || meta === undefined || meta.mode !== 'onDemand') return ''
+  const labels = {
+    rootMemory: '根 MEMORY',
+    memory: '长期记忆',
+    progress: '进度',
+    recap: '摘要',
+    index: '索引',
+    archives: '归档',
+    history: '历史',
+  }
+  const hits = meta.hits && typeof meta.hits === 'object' ? meta.hits : {}
+  const hitParts = Object.entries(hits)
+    .filter(([, count]) => Number(count) > 0)
+    .map(([key, count]) => `${labels[key] ?? key} ${count} ${key === 'history' ? '轮' : '条'}`)
+  const fallbackText =
+    meta.fallback === 'recap'
+      ? `未命中，兜底：上次会话摘要（${meta.fallbackChars ?? 0} 字符）`
+      : '未命中'
+  const hitText = hitParts.length > 0 ? `命中：${hitParts.join('、')}` : fallbackText
+  const skipped = Array.isArray(meta.skipped)
+    ? [...new Set(meta.skipped)].map((key) => labels[key] ?? key)
+    : []
+  const skippedText = skipped.length > 0 ? `；跳过：${skipped.join('、')}` : ''
+  return `按需注入：常驻 ${meta.reserveChars ?? 0} 字符；${hitText}${skippedText}`
+}
+
 /**
  * 索引注入：保留表头 + 从**尾部**（最新会话）往前装，装不下的旧行折叠成一行提示。
  * 索引是按时间正序追加的，用 clipDoc 会先保最旧的行，与"发现最近历史"的目的相反。
@@ -4146,6 +4174,7 @@ export function apply(ctx, rawConfig) {
           'eventCount',
           'injectMode',
           'query',
+          'injectSummary',
           'origin',
           'delegationDepth',
           'lastUpdateDays',
@@ -4171,6 +4200,7 @@ export function apply(ctx, rawConfig) {
           eventCount: { type: 'integer' },
           injectMode: { type: 'string' },
           query: { type: 'string' },
+          injectSummary: { type: 'string' },
           // 归属判定结果（root / subagent / unknown）：用来排查"这个会话为什么被当成子代理"。
           origin: { type: 'string' },
           delegationDepth: { type: 'integer' },
@@ -4222,9 +4252,9 @@ export function apply(ctx, rawConfig) {
           }${
             value.notes.duplicateTitleCount > 0 ? `；${duplicateTitleNotice(value.notes)}` : ''
           }`,
-          '—— 注入内容 ——',
-          value.digest,
         ]
+        if (value.injectSummary !== '') lines.push(value.injectSummary)
+        lines.push('—— 注入内容 ——', value.digest)
         // 无告警时这一行完全不出现：健康面板安静才说明工作区没有需要处理的问题。
         if (warnings.length > 0) lines.push(`⚠ 健康提示：${warnings.join('；')}`)
         return [{ type: 'text', text: lines.join('\n') }]
@@ -4272,6 +4302,7 @@ export function apply(ctx, rawConfig) {
         eventCount: state.eventCount ?? 0,
         injectMode: config.injectMode,
         query: clip(collapse(latestHumanText(state.agent?.session)), 60),
+        injectSummary: formatOnDemandSummary(state.digestMeta),
         origin: state.origin ?? 'unknown',
         delegationDepth: state.delegationDepth ?? 0,
         lastUpdateDays: health.lastUpdateDays,
@@ -4557,6 +4588,7 @@ export const __test = {
   formatOnDemandTodoLine,
   buildOnDemandReserve,
   buildOnDemandNoMatch,
+  formatOnDemandSummary,
   clipIndexForDigest,
   snippetAround,
   escapeMemoryTags,
