@@ -22,7 +22,7 @@
         scaffoldDocs: true
         # 是否同时注入工作区根目录既有的 MEMORY.md。
         includeWorkspaceMemoryDoc: true
-        # 注入方式：relevance=按本轮问题本地关键词打分挑选历史块；recent=固定取最近会话。
+        # 注入方式：relevance=按本轮输入挑历史块（默认）；recent=固定取最近会话；onDemand=全量按需检索。
         injectMode: relevance
         # 注入上下文总上限（字符）。
         maxInjectChars: 8000

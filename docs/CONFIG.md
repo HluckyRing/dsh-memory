@@ -31,7 +31,7 @@
 | `scaffoldDocs` | boolean | `true` | — | 新工作区自动创建 `MEMORY.md` / `PROGRESS.md` 骨架（只补缺失文件，绝不覆盖已有内容） |
 | `includeWorkspaceMemoryDoc` | boolean | `true` | — | 是否把工作区根目录既有的 `MEMORY.md` 一并注入（给已经有自己约定的项目用） |
 | `pinnedTitles` | string[] | `[]` | 字符串数组，最多 50 项 | 额外钉住的条目标题（**精确匹配**，不是前缀）：标题等于其中某项的条目在注入时占独立槽（不占头尾锚点与 `scoreLimit`、不参与打分竞争），`memory_compact` 归档时也会保留。归一化：非数组 → `[]`；只留字符串；每项 `collapse()` 折叠空白；折叠后为空丢弃；去重（保留首次出现顺序）；最多 50 项。与「标题以 `★` 开头」「kind 为 `[偏好]`」并列；后两者无需配置 |
-| `injectMode` | string | `relevance` | `relevance` \| `recent` | 历史挑选策略：按本轮问题打分，或固定取最近会话 |
+| `injectMode` | string | `relevance` | `relevance` \| `recent` \| `onDemand` | 注入策略：`relevance` 按本轮问题给历史段打分、固定段照常注入；`recent` 固定取最近会话；`onDemand` 全量按需检索（常驻小抄 + 命中才注入，见下方「onDemand 模式」）。 |
 | `maxInjectChars` | number | `8000` | 1000–60000 | 注入内容总上限（字符）。预算先切出 `historyReserveRatio` 的历史保底，其余按固定段配额表等比缩放；段落没吃满的额度回流给历史段。历史段超限时按模式收敛：`relevance` 由选块器按相关度名次装箱，超硬上限时按**会话组**从尾丢弃并提示可用 `memory_search` 检索；`recent` 在本字段剩余的历史额度内做**两端裁剪**（`clipDoc`），发生裁剪时同样留下「更多历史记录已省略」标记。**总长严格不超过这个值**（含所有边界、标题与省略标记） |
 | `historyReserveRatio` | number | `0.3` | 0–0.8 | 注入预算中给"相关历史轮次"留的保底比例。固定段落（两个 MEMORY / PROGRESS / TODOS / recap / index / 归档）按配额表等比缩放，剩余额度全给历史段。设 `0` = **历史段不再有保底**，只吃固定段落没用完的额度（额度真被吃满时历史段仍是 0，这一点与旧行为一致，但不再保证为 0）。 |
 | `recentSessions` | number | `2` | 0–10 | `recent` 模式：注入最近几个历史会话 |
@@ -92,6 +92,23 @@
 - **最近更新天数**：`lastUpdateDays: { memory, progress, rootMemory }`，整数天 = `max(0, floor((now - t) / 86400000))`（`now` 每次调用只取一次）；**文件缺失/不可读为 `-1`**（`output.schema` 只用基础类型，不用 `null`）。`MEMORY.md` / `PROGRESS.md` 从文件末尾向前找最后一条 `- YYYY-MM-DD HH:mm:ss ` 条目时间（本地时间解析，与 `todoSnapshotForDigest()` 同口径），找不到则退回该文件 mtime；`rootMemory` 直接用工作区根 `MEMORY.md` 的 mtime。
 - **告警**（`warnings`，顺序固定）：根 `MEMORY.md` / `MEMORY.md` / `PROGRESS.md` 超过 `planBudget(maxInjectChars, historyReserveRatio)` 里对应段（`rootMemory` / `memory` / `progress`）的**缩放后配额**（随 `maxInjectChars` / `historyReserveRatio` 缩放，不硬编码 8000 / 0.3 / 2000——根段与其它段同一 scale，与 `buildDigest()` 的段配额同源（实际注入还会扣 `<dsh_memory>` 边框开销、裁剪边界略早于该配额）；`includeWorkspaceMemoryDoc: false` 时根文件不进注入、不产生根告警，字段照常返回；文案含文件名与配额数字）→ `TODOS.md` 快照年龄超过 `todoMaxAgeDays`（优先解析 `- 更新：`，解析不到退回 mtime；文件缺失/空不告警；文案含 `TODOS.md` 与“过期”）→ 同名键重复（沿用 `notes` 的重复键文案）。所有阈值都是**严格大于**才告警，等于阈值不告警。
 - **render**：既有行与原文案保留；字节行补字符数、另起一行「最近更新：… N 天前」（`-1` 显示「缺失」），仅当 `warnings` 非空时在末尾追加一行 `⚠ 健康提示：…`（多条以 `；` 连接），无告警不显示该行。
+
+## onDemand 模式
+
+- **常驻小抄**：每轮必带，由一句记忆提示、待办一行摘要、钉住条目（`★` 标题 / `[偏好]` / `pinnedTitles`）组成；无命中且无摘要兜底时整块 `<dsh_memory>` ≤ 300 字符（常量 `ONDEMAND_NO_MATCH_CAP`，不可配）。
+- **兜底摘要**：本轮所有匹配段都为空且存在最新一份 `recaps/` 摘要时，注入该摘要；整块 ≤ 1000 字符（常量 `ONDEMAND_FALLBACK_CAP`）。有任意匹配段时不额外塞兜底摘要；摘要自己过门槛时作为普通匹配段出现一次。
+- **门槛**：所有来源按原始命中词数判断；`effectiveMinHits = max(relevanceMinScore, terms.length >= 2 ? 2 : 1)`。查询拆出 ≥2 个不同词时至少命中 2 个不同词才入选，只有 1 个词时命中 1 个即可。时间衰减 `relevanceHalfLifeDays` 与派发简报降权只影响排序。
+- **挑选粒度**：`MEMORY.md`/`PROGRESS.md` 按条目（排除已在常驻小抄里的钉住条目）；根 `MEMORY.md` 按 `##` 小节并只留命中词数 ≥1 的行（仅标题命中、正文没有命中行的小节整节跳过，不输出裸标题）；`index.md`/归档只对 `- ` 行打分（索引过门槛的行按「命中词数降序、较新优先」选入并恢复原时间顺序渲染，归档保持新→旧）；历史轮次复用 `historyCandidates()` + `selectHistoryBlocks()` 但 `keepRecent: 0` 且不走 `anchor` 分支。
+- **预算**：匹配预算 = `maxInjectChars` 减去边框与常驻小抄；固定段初始上限由 `planBudget(matchBudget, historyReserveRatio)` 缩放；固定段没用完的额度给历史段，历史段没用完的额度按下一候选分数回流给被初始上限挡住的固定段；总长严格 ≤ `maxInjectChars`。
+- **固定口径**：`onDemand` 强制每轮重建（`injectRefresh` 不生效）；不启用 `relevanceKeepRecent` / `relevanceAnchorTurns`；不新增打分参数；`memory_status` 的 `injectSummary` 报告常驻字符数、命中段、跳过段与是否走摘要兜底。
+
+```yaml
+- id: dsh-memory
+  name: dsh-memory
+  config:
+    injectMode: onDemand
+    maxInjectChars: 4000
+```
 
 ## 典型组合
 
