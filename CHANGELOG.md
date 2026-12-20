@@ -6,6 +6,17 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-20
+
+新增按需注入模式（`injectMode: 'onDemand'`）：每轮用本轮用户输入做纯本地关键词匹配，只注入命中的记忆；常驻小抄（提示行 + 待办一行 + 钉住条目）无命中时整块 ≤300 字符；无命中但有最新会话摘要时整块 ≤1000 字符。`relevance` / `recent` 默认行为不变。
+
+### 新增
+- **`injectMode: 'onDemand'`**：新增按需注入模式，`buildDigest()` 分流到 `buildOnDemandDigest()`。常驻小抄整块上限 `ONDEMAND_NO_MATCH_CAP = 300` 字符，无命中摘要兜底上限 `ONDEMAND_FALLBACK_CAP = 1000` 字符；防御性防误召回规则：查询拆出 ≥2 个不同词时至少命中 2 个不同词才允许入选，只有 1 个词时命中 1 个即可（`relevanceMinScore` 作为下限）。`onDemand` 下强制每轮重建（忽略 `injectRefresh`），不启用 `relevanceKeepRecent` / `relevanceAnchorTurns`。
+- **按需挑选器**：`pickOnDemandEntries()`（条目，复用 `pickEntries()` 的装箱/裁剪/Omit 标记）、`pickOnDemandLines()`（索引/归档逐行）、`pickOnDemandSections()`（根 `MEMORY.md` 按 `##` 小节、只留命中行）、`formatOnDemandTodoLine()`（待办一行摘要）、`buildOnDemandReserve()`（常驻小抄）、`buildOnDemandNoMatch()`（兜底摘要装配）。
+- **预算回流**：匹配预算沿用 `planBudget()` 配额与 `historyReserveRatio` 保底；历史轮次没用完的额度按各段下一候选分数回流给被初始上限挡住的固定段，总长硬收敛到 `maxInjectChars`。
+- **`memory_status` 诊断**：新增只读字段 `injectSummary`（非 `onDemand` 模式为空串），在 `—— 注入内容 ——` 上一行显示常驻字符数、命中段、跳过段与是否走了摘要兜底。
+- 自检新增配置/门槛/挑选器/常驻块/兜底/预算回流/刷新时机/状态诊断用例；`relevance` 与 `recent` 的既有断言保持通过。
+
 ## [1.3.4] - 2026-12-20
 
 本轮长期可用性修复合集（版本 1.3.4）：`memory_note` 的 title 冒号规范化、`memory_search` 多词查询与相关度打分、`memory_status` 健康面板、`memory_compact` 归档瘦身、注入条目级长度归一与钉住语义、子代理写入归属（`noteFromSubagent`）、工具描述判据补齐。新增配置字段均有默认值，无破坏性配置变更。
