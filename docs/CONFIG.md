@@ -36,7 +36,7 @@
 | `recentTurns` | number | `3` | 1–10 | `recent` 模式：每个历史会话注入最近几轮 |
 | `relevanceScanSessions` | number | `20` | 1–200 | `relevance` 模式：最多扫描多少个会话文件 |
 | `relevanceKeepRecent` | number | `1` | 0–5 | `relevance` 模式：无条件保留的最近轮次块数量，保证上下文连贯。**语义变更（1.3.0）：仅当该块通过 `relevanceMinScore` 门槛时才无条件保留**；`0` = 不保留锚点。注意 `0` **不是**旧行为回退：要恢复旧口径（零分块也可能入选、最近块无条件保留）需同时设 `relevanceMinScore: 0` **且** `relevanceKeepRecent: 1` |
-| `relevanceHalfLifeDays` | number | `30` | 0–3650 | `relevance` 打分的时间衰减半衰期（天）；`0` = 不衰减。老块权重 = 命中数 × 0.5^(年龄天数 / 半衰期) |
+| `relevanceHalfLifeDays` | number | `30` | 0–3650 | `relevance` 注入打分与 `memory_search` 的时间衰减半衰期（天）；`0` = 不衰减。注入侧老块权重 = 命中数 × 0.5^(年龄天数 / 半衰期)；`memory_search` 侧用同一个 `decayFactor()` 乘在逐行命中分与跨文件排序键上（按文件 mtime 计的年龄）。 |
 | `relevanceMinScore` | number | `1` | 0–50 | `relevance` 模式：命中块入选的分数门槛（`score >= 门槛` 才允许入选；过滤由 `selectHistoryBlocks()` 统一施加，`historyCandidates()` 只拿它判分支）；`0` = 旧行为（零分块也能入选，回退开关）。门槛高于所有候选的分数时降级到锚点分支（最近 `relevanceAnchorTurns` 轮照常注入），不会把历史段静默清空 |
 | `relevanceTemplatePenalty` | number | `0.25` | 0–1 | `relevance` 模式：派发简报类轮次块的降权系数。块首条 `- 用户：` 行命中 `BRIEF_PATTERN`（任务板/子代理派发的简报原文）时，有效分 = 衰减分 × 该系数；`1` = 关闭降权。只降权不删除 |
 | `relevanceAnchorTurns` | number | `1` | 0–10 | 无命中时（含「有命中但全部低于 `relevanceMinScore`」的情形）注入最近几轮作锚点（标题降级为 `## 最近历史记录（按时间）`）；`0` = 历史段整段不注入 |
@@ -56,6 +56,13 @@
 - `.dsh-memory/MEMORY.md` / `PROGRESS.md` 超过段额度时按**条目**挑选：保留开头锚点（MEMORY 2 条；PROGRESS 不保头部）与最新 3 条，再加按本轮问题打分最高的几条（MEMORY 3 条 / PROGRESS 2 条）。整条装不下时先按**份额**把每条裁成片段（命中条目把窗口对准命中词，保证片段里看得见关键词）；份额短于 80 字符才按「打分条目 → 尾锚点 → 头锚点」的顺序整条剔除。被跳过的条目合并成 `…（另有 N 条记忆未注入，可用 memory_search 检索）…` 标记。段内**只有这一种省略标记**（渲染结果不再叠 `中间内容已省略`），段落长度严格不超过该段可用额度（标记也算在里面）。工作区根 `MEMORY.md` 先剥掉插件生成的 `> 由 … 维护：` 行与首个 H1 标题（`##` 章节与**用户手写的引用行**保留），仍超限时保留**开头 + 最新部分**（中间省略处带 `…（中间内容已省略，完整内容可用 memory_search 检索）…` 标记）。
 - 历史轮次块超过 `sessionTextLimit` 时单块保留**两端**：轮次标题 + 用户要点，以及助手结论 / 错误 / 状态。历史段的预算收敛按模式不同：`relevance` 模式由 `selectHistoryBlocks()` 按相关度名次贪心装箱，放不下时残量 ≥ `MIN_HISTORY_TAIL`（200）才 `clipTail` 收尾，否则整块放弃，超硬上限时按**组**从尾丢弃；`recent` 模式按 `historyLimit` 用 `clipDoc` 做**两端裁剪**（保留最早与最新两端），裁剪时留下「更多历史记录已省略」标记。
 - 被省略的内容仍可用 `memory_search` 检索原始文件；注入块内来自文件的 `<dsh_memory>` / `</dsh_memory>` 会被转义成 HTML 实体，不能伪造块边界。
+
+## `memory_search` 检索口径
+
+- **拆词**：查询用 `queryTerms()` 拆成「中文相邻二字组 + 英文词」（已小写、去停用词）；拆不出词（纯停用词）时退回 `collapse(query).toLowerCase()` 作为唯一 term。
+- **命中与打分**：行（小写后）包含任意一个 term 即命中；逐行分 = `命中不同词数 × 2 + (全中 ? 1 : 0) + 位置加权(0–0.5)`，再乘文件 mtime 的 `decayFactor(mtime, now, relevanceHalfLifeDays)`（`0` = 不衰减，见字段表 `relevanceHalfLifeDays`）。
+- **排序**：同一文件内按分数降序、同分按原始行号升序；多文件按「该文件最高行分」降序（不含位置加权，差 `< 1e-6` 视为同分并保持原文件发现顺序），再按每轮每个文件取一条的 round-robin 分配，直到 `limit`。
+- **返回**：`matches`（`file` / `line` / `text`，片段围绕最早出现的命中词）、`truncated`、`totalMatches`、`files`（`file` / `hits`，hits 之和 = `totalMatches`）、`dir`；`limit` 默认 20、上限 50，只影响返回条数，不影响 `totalMatches` 与 `truncated`。
 
 ## 典型组合
 

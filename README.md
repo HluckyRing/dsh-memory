@@ -26,7 +26,7 @@ DSH 开新会话时，agent 对上一个会话聊了什么一无所知：为什�
 | 逐轮记录 | 自动，每轮结束 `turn/end` | 该轮的用户要点、助手结论、调用过的工具、错误、todo 进度写入 `sessions/` |
 | 新会话自动读取 | 自动，会话创建 `agent/created` | 长期记忆 + 任务进度 + 相关历史会话注入 `<dsh_memory>` 上下文 |
 | 主动记录 | 模型调用 `memory_note` | 写进 `MEMORY.md`（事实/决定/偏好）或 `PROGRESS.md`（进度/错误/待办）；**带 `title` 的条目按标题唯一，同名再写是覆盖而不是堆叠** |
-| 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里按关键字检索，返回 `文件:行号: 内容` |
+| 检索历史 | 模型调用 `memory_search` | 在全部记忆文本里多词检索（中文二字组 + 英文词），按相关性打分（命中词数 / 全中 / 位置 + 文件 mtime 衰减）排序，返回 `文件:行号: 内容` 与含命中词的片段 |
 | 查看状态 | 模型调用 `memory_status` | 显示记忆目录、会话数、以及新会话将看到的确切注入内容 |
 | 相关度挑选 | 自动，`injectMode: relevance`（默认） | 本地关键词打分挑选与本轮相关的历史块，**零分过滤 + 派发简报降权**，同样的字符预算装更相关的内容 |
 | 会话索引 | 自动，幂等重建 `index.md`（会话首轮落盘 + 会话结束；装载时仅对该工作区的第一个会话） | 日期 + 会话短 id（slug）+ 完整会话 id + 首条用户输入（完整 id 才是主键），让新会话发现超出扫描范围的更早历史；同一会话跨日多份日志只保留一行、按会话开始时间排序 |
@@ -183,7 +183,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | 工具 | 作用 |
 | --- | --- |
 | `memory_note` | 把一条内容写进本工作区的 `MEMORY.md` / `PROGRESS.md`。参数：`text`（必需，写**结论**）、`kind`（`note`/`fact`/`decision`/`preference` 进 MEMORY，`progress`/`error`/`todo` 进 PROGRESS）、`title`（**条目的键**，同名再写会覆盖上一条）、`reason`（可选，写**依据**，渲染成 `（依据：…）`）。单条上限 2000 字符，超出会截断并在返回里标记 `truncated: true`；返回值里有 `action`（`created` / `updated` / `duplicate`） |
-| `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里按关键字检索（大小写不敏感的子串匹配）。返回命中位置与**含关键词的上下文片段**，多个文件按轮转分配结果，并报告总命中数；`limit` 默认 20、上限 50 |
+| `memory_search` | 在 MEMORY / PROGRESS / recaps / sessions / 归档目录里检索。查询按「中文相邻二字组 + 英文词」拆词（全是停用词时退回折叠后的整条 query），一行命中任意一个词即返回（大小写不敏感，不再要求整串字面量连续出现）；逐行按「命中不同词数 > 全中 > 首个命中越靠前」打分，再乘基于文件 mtime 的时间衰减（`relevanceHalfLifeDays`）。同一文件内按分数降序、同分按原始行号升序；多文件按「该文件最高行分」降序轮转分配结果（贪心文件不会吃满 `limit`）。返回命中位置与**围绕最早命中词的上下文片段**，并报告总命中数；`limit` 默认 20、上限 50 |
 | `memory_status` | 显示记忆目录、会话数、以及新会话将要看到的确切注入文本；并报告本会话的归属判定（`origin`：`root` / `subagent` / `unknown`，以及 `delegationDepth`），用于排查“这个会话为什么被当成子代理”；`notes` 字段给出**条目卫生**：条目总数、带标题 / 无标题条数、以及“同名键重复”的标题（重复的键下次写入只会覆盖其中一条，需要手工合并） |
 
 ### 记忆条目的格式与“标题即键”

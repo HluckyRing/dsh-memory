@@ -1805,6 +1805,56 @@ function decayFactor(mtime, now, halfLife) {
   return 0.5 ** (ageDays / halfLife)
 }
 
+/**
+ * `memory_search` 的单行命中与打分明细（不含时间衰减）。
+ * 三层口径：命中不同词数（每词 2 分）> 全中奖励（+1）> 首个命中越靠前略加权（0–0.5）。
+ * 位置加权上限 0.5 远小于一档命中差 2，所以「只中一个词但命中很靠前」翻不过「两个词都中」的行。
+ * `firstTerm` 是最早出现的命中词：片段以它定位，保证返回的片段里看得见命中词。
+ */
+function analyzeSearchLine(text, terms) {
+  const raw = String(text ?? '')
+  const lower = raw.toLowerCase()
+  let hits = 0
+  let firstHit = -1
+  let firstTerm = ''
+  for (const term of terms) {
+    if (term === '') continue
+    const at = lower.indexOf(term)
+    if (at < 0) continue
+    hits += 1
+    if (firstHit < 0 || at < firstHit) {
+      firstHit = at
+      firstTerm = term
+    }
+  }
+  const base = hits === 0 || terms.length === 0 ? 0 : hits * 2 + (hits === terms.length ? 1 : 0)
+  const posBonus = base === 0 ? 0 : 0.5 * Math.max(0, 1 - firstHit / Math.max(1, raw.length))
+  return { hits, base, firstTerm, score: base + posBonus }
+}
+
+/** 同一文件内的行排序分（不含时间衰减）；`terms` 为空时返回 0，与 `scoreTerms` 的契约对齐。 */
+function scoreSearchLine(text, terms) {
+  if (terms.length === 0) return 0
+  return analyzeSearchLine(text, terms).score
+}
+
+/**
+ * 跨文件排序键：只取「命中词数 + 全中奖励」再乘时间衰减，刻意不含位置加权——
+ * 单 term 查询不该因为偶然的命中位置（例如行首有没有 `- 用户：` 前缀）改变文件顺序。
+ * 传 hits / termCount 而不是整行文本：调用方（memory_search）已经解析过这一行，不必重扫。
+ */
+function searchFileKey(hits, termCount, mtime, now, halfLife) {
+  if (hits === 0 || termCount === 0) return 0
+  return (hits * 2 + (hits === termCount ? 1 : 0)) * decayFactor(mtime, now, halfLife)
+}
+
+/**
+ * 跨文件最高分差小于该值视为同分（保持原发现顺序）。
+ * 为什么需要：同一批写入的文件 mtime 只差几毫秒，`decayFactor` 会给出 1e-9 量级的差，
+ * 严格比较会把这层浮点噪声当成排序依据，把旧文件无意义地压到新文件后面。
+ */
+const SEARCH_FILE_TIE_EPSILON = 1e-6
+
 /** recent 模式：最近几个会话 × 每个会话最近几轮。 */
 async function recentHistorySections(state, config) {
   if (config.recentSessions <= 0) return []
@@ -2861,7 +2911,11 @@ export function apply(ctx, rawConfig) {
       const agent = exec?.agent ?? ctx.agents.currentInitiator()
       const state = await stateFor(agent)
       if (state === undefined) throw new Error('memory_search requires a live agent session with a workspace')
-      const needle = query.toLowerCase()
+      // 多词查询拆成 CJK bigram + 英文词；全是停用词（如 `the   and`）时退回折叠后的整条 query
+      // 作为唯一 term —— 空 terms 会让查询变成 0 命中（旧行为是字面量检索，用户要的是能查到）。
+      const split = queryTerms(query)
+      const terms = split.length > 0 ? split : [collapse(query).toLowerCase()]
+      const now = Date.now()
 
       const files = []
       const rootMemory = join(state.cwd, 'MEMORY.md')
@@ -2889,34 +2943,58 @@ export function apply(ctx, rawConfig) {
       let totalMatches = 0
       for (const path of files) {
         let text = ''
+        let mtime = 0
         try {
           text = await readIfExists(path)
+          if (text === '') continue
+          mtime = (await stat(path)).mtimeMs
         } catch {
           continue
         }
-        if (text === '') continue
         const file = displayPath(state.cwd, path)
         const lines = text.split(/\r?\n/u)
+        const decay = decayFactor(mtime, now, config.relevanceHalfLifeDays)
         const hits = []
+        let fileKey = 0
         for (let i = 0; i < lines.length; i += 1) {
-          if (!lines[i].toLowerCase().includes(needle)) continue
-          hits.push({ file, line: i + 1, text: snippetAround(lines[i], needle) })
+          const stats = analyzeSearchLine(lines[i], terms)
+          if (stats.hits === 0) continue
+          hits.push({
+            file,
+            line: i + 1,
+            // 片段围绕最早出现的命中词定位，命中落在 300 字符之后也能看见关键词
+            text: snippetAround(lines[i], stats.firstTerm),
+            score: stats.score * decay,
+          })
+          const key = searchFileKey(stats.hits, terms.length, mtime, now, config.relevanceHalfLifeDays)
+          if (key > fileKey) fileKey = key
         }
         if (hits.length === 0) continue
+        // 同一文件内：分数降序，同分按原始行号升序
+        hits.sort((a, b) => b.score - a.score || a.line - b.line)
         totalMatches += hits.length
-        perFile.push({ file, hits })
+        perFile.push({ file, hits, key: fileKey })
       }
 
       // 阶段二：文件轮转（round-robin），每次每个文件取一条，保证多文件都能出头。
       // 为什么必须轮转：旧实现"边收边截断"，第一个命中多的文件（例如最新那份会话日志）
       // 一口气吃满 limit，其它文件即使命中也不会出现在结果里，检索退化成"只看最新文件"。
+      // 文件顺序按「该文件最高行分」降序；差 < 1e-6 视为同分并保持原发现顺序（见 SEARCH_FILE_TIE_EPSILON）。
+      const ordered = []
+      for (const item of perFile) {
+        let at = 0
+        while (at < ordered.length && !(item.key - ordered[at].key > SEARCH_FILE_TIE_EPSILON)) at += 1
+        ordered.splice(at, 0, item)
+      }
       const matches = []
       for (let round = 0; matches.length < limit; round += 1) {
         let added = false
-        for (const item of perFile) {
+        for (const item of ordered) {
           if (matches.length >= limit) break
           if (round >= item.hits.length) continue
-          matches.push(item.hits[round])
+          const chosen = item.hits[round]
+          // 只回传契约声明的字段（output.schema 是 additionalProperties: false）
+          matches.push({ file: chosen.file, line: chosen.line, text: chosen.text })
           added = true
         }
         if (!added) break
@@ -2925,7 +3003,7 @@ export function apply(ctx, rawConfig) {
         matches,
         truncated: totalMatches > matches.length,
         totalMatches,
-        files: perFile.map((item) => ({ file: item.file, hits: item.hits.length })),
+        files: ordered.map((item) => ({ file: item.file, hits: item.hits.length })),
         dir: state.dir,
       }
     },
@@ -3193,6 +3271,8 @@ export const __test = {
   splitTurnBlocks,
   queryTerms,
   scoreTerms,
+  scoreSearchLine,
+  searchFileKey,
   decayFactor,
   redactSensitive,
   docBody,

@@ -87,6 +87,16 @@ export function apply(ctx, rawConfig) { ... }
 
 不调用模型、不发网络请求。
 
+### 5.1 `memory_search`：多词命中与打分
+
+- **拆词**：查询用 `queryTerms()` 拆成「中文相邻二字组 + 英文词」（已小写、去停用词）；拆不出词时（例如纯停用词 `the   and`）退回 `[collapse(query).toLowerCase()]` 作为唯一 term，既不变成 0 命中也不全命中。
+- **逐行命中与打分**（`analyzeSearchLine()` / `scoreSearchLine()`）：一行（小写后）包含任意一个 term 即命中；`base = 命中不同词数 × 2 + (全中 ? 1 : 0)`，再加 `posBonus = 0.5 × max(0, 1 - 首个命中索引 / max(1, 行长度))`。三层优先级：命中词数 > 全中 > 位置靠前（位置加权上限 0.5 远小于一档命中差 2，所以「只中一词但位置靠前」翻不过「两词都中」）。行分再乘文件 mtime 的 `decayFactor(mtime, now, relevanceHalfLifeDays)`（`halfLifeDays <= 0` 时不衰减）。
+- **同一文件内排序**：行分降序，同分按原始行号升序；`line` 始终是 1-based 原行号，片段由 `snippetAround()` 以**最早出现的命中 term** 定位（不是整条 query），所以多词、非连续命中也能在片段里看见关键词。
+- **跨文件排序与轮转**：文件键 = 该文件命中行 `searchFileKey()` 的最大值（`base × decay`，**不含位置加权**——单 term 查询不该因为偶然的命中位置改变文件顺序）；按文件键降序稳定排序，差 `< 1e-6`（`SEARCH_FILE_TIE_EPSILON`）视为同分并保持原文件发现顺序（吸收同一批写入的毫秒级 mtime 抖动）。阶段二仍是 round-robin：每轮每个文件取一条，贪心文件不会吃满 `limit`，靠后的文件不会饿死。
+- **返回契约**：`matches`（`{ file, line, text }`）/ `truncated` / `totalMatches` / `files`（按同一文件顺序的 `{ file, hits }`，hits 之和 = `totalMatches`）/ `dir`。`limit`（默认 20、上限 50）只限制返回条数，不影响 `totalMatches` 与 `truncated`。扫描范围不变：工作区根 `MEMORY.md`（`includeWorkspaceMemoryDoc` 开启时）、`.dsh-memory/` 的 `MEMORY.md` / `PROGRESS.md` / `TODOS.md` / `recaps/*.md` / `sessions/*.md`、`archiveDirs`。
+
+不调用模型、不发网络请求（与 §5 的注入打分共用 `queryTerms()` / `decayFactor()`，但排序口径各自独立）。
+
 ### 6. 工具注册必须给原生 JSON Schema
 
 ```js
@@ -152,6 +162,7 @@ ctx.tools.register({
 | `noteHygiene()` | 条目卫生统计（`memory_status.notes`）：条目数、带标题 / 无标题数、以及**同一文件里重复出现的标题键**。口径与 `upsertNoteEntry()` 的键一致（标题取到第一个冒号），重复键 = 下次写入只会覆盖到其中一条 |
 | `buildDigest()` | 磁盘 → `<dsh_memory>` 文本（配额表 → 逐段渲染 → 未用额度回流 → 硬上限收敛） |
 | `historyCandidates()` / `selectHistoryBlocks()` / `recentHistorySections()` | 相关度候选打分、选块装箱与 `recent` 模式的固定挑选策略 |
+| `analyzeSearchLine()` / `scoreSearchLine()` / `searchFileKey()` | `memory_search` 的逐行命中与打分（命中词数 ×2 + 全中 +1 + 首个命中位置 0–0.5，同文件内排序用）与跨文件排序键（只取基础分 × mtime 衰减、不含位置加权）；`SEARCH_FILE_TIE_EPSILON = 1e-6` 是跨文件同分容差 |
 | `memory_note` / `memory_search` / `memory_status` | 三个模型工具 |
 
 ## 测试
@@ -166,7 +177,7 @@ npm run check     # 语法 + 全量密钥扫描 + 自检
 ## 已知边界
 
 - 只记录**文本**：不保存图片、附件、工具原始输出与会话 JSON。
-- 不做语义检索：`memory_search` 是大小写不敏感的子串匹配。
+- 不做语义 / 向量检索：`memory_search` 是纯本地的多词关键词检索（CJK 二字组 + 英文词，大小写不敏感、逐 term 字面命中），再按命中词数 / 全中 / 位置打分并乘 mtime 衰减；没有同义词扩展、向量召回或模型调用（当前口径见 §5.1）。
 - 不做跨工作区聚合：记忆严格跟着 `cwd` 走；工作区不可写时才回落到全局目录。
 - 注入的是「历史摘要」而不是完整对话：单条文本与每会话块都截断，细节靠 `memory_search` 检索原始 `sessions/*.md`。
 - 会话索引不设条数上限：`sessions/*.md` 里除子代理日志外的会话全部并入；代价是每次重建 O(日志数)，由"是否需要重建"的水位判据摊薄（索引比所有日志新时不扫）。索引内容陈旧（手工删过日志 / 从备份恢复旧日志）时，删掉 `index.md` 后会在**下一次 root 会话的首次落盘（首轮 `turn/end`）或该会话结束（`agent/disposed`）**时重建（子代理两条都不触发：`appendTurn` 的 `state.isRoot !== false`、`finalizeRecap` 的 `recap.isRoot === false`）；同一进程内装载路径只对该工作区的第一个会话重建一次（`memoryRootCache` 只在插件卸载时清），想立刻恢复需重启 Harness 让缓存失效。

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { appendFile, chmod, link, mkdir, mkdtemp, readFile, readdir, stat, writeFile, rm, utimes } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const root = await mkdtemp(join(tmpdir(), 'dsh-memory-selftest-'))
 const workspace = join(root, 'workspace-demo')
@@ -2273,6 +2273,267 @@ try {
       assert.equal(exact.truncated, false)
     } finally {
       dispose()
+    }
+  })
+
+  /**
+   * memory_search 用例的夹具：独立工作区 + 独立插件实例 + 预置文件。
+   * 先打一次探针查询等异步 install 把 state 装好，返回的 setMtime 供用例钉死文件 mtime——
+   * 打分带时间衰减，不钉时间的话，夹具写入先后的毫秒差就会变成跨文件排序的依据。
+   */
+  const searchHarness = async (name, fixtures, configOverrides = {}) => {
+    const cwd = join(root, name)
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    for (const [rel, content] of Object.entries(fixtures)) {
+      const path = join(dir, rel)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, content, 'utf8')
+    }
+    const tools = new Map()
+    const agent = {
+      id: `agent-${name}`,
+      session: { id: `session-${name}`, header: { cwd, createdAt: Date.now() }, deriveMessages: () => [] },
+      ctx: { on: () => () => {}, effect: (fn) => { fn(); return () => {} }, get: () => undefined },
+    }
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => agent },
+      tools: { register: (definition) => {
+        tools.set(definition.name, definition)
+        return () => {}
+      } },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig(configOverrides))
+    const search = (args) => tools.get('memory_search').execute(args, { agent })
+    // apply() 对已存在的 root agent 是异步 install：探针查询成功即说明 state 已装好。
+    await waitForTool(() => search({ query: 'warmup-probe' }))
+    return {
+      cwd,
+      dir,
+      search,
+      setMtime: async (rel, when) => {
+        const path = join(dir, rel)
+        await utimes(path, when, when)
+      },
+      dispose,
+    }
+  }
+
+  await test('search matches partial multi-term queries and ranks fuller hits first', async () => {
+    const run = await searchHarness('search-multiterm-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- 2026-11-01 [事实] 单进程配额上限 100，只命中一个词',
+        '- 2026-11-01 [事实] 图片端点限流口径：每会话 60 次',
+        '- 2026-11-01 [事实] 图片端点限流按会话计费，配额与限流一起生效',
+        '- 2026-11-01 [事实] 截图 冒烟 通过：首屏渲染正常',
+        '',
+      ].join('\n'),
+    })
+    try {
+      // 多词查询：只含其中一个词的条目也要命中，两个词都中的排最前
+      const both = await run.search({ query: '限流 配额' })
+      assert.equal(both.matches.length, 3, 'partial multi-term hits must be returned')
+      assert.equal(both.totalMatches, 3)
+      assert.equal(both.truncated, false)
+      // line 5 是唯一同时含「限流」与「配额」的行：必须排第一，且 line 仍是原始 1-based 行号。
+      // line 3 / line 4 各只含一个词，line 3 的首个命中位置更靠前（21 < 22 且 21/36 < 22/35），只能排其后。
+      assert.deepEqual(
+        both.matches.map((match) => match.line),
+        [5, 3, 4],
+        'full hits first, then the earlier single-term hit',
+      )
+      assert.match(both.matches[0].text, /限流/u)
+      assert.match(both.matches[0].text, /配额/u)
+      const texts = both.matches.map((match) => match.text)
+      assert.ok(texts.some((text) => text.includes('图片端点限流口径')), 'the acceptance entry must be found')
+      assert.ok(texts.some((text) => text.includes('单进程配额上限')), 'single-term match must be found')
+      assert.ok(texts.every((text) => !text.includes('截图')), 'lines without any query term must not match')
+      // files 计数必须与 totalMatches 自洽
+      assert.equal(both.files.length, 1)
+      assert.ok(both.files[0].file.endsWith('MEMORY.md'))
+      assert.equal(both.files[0].hits, 3)
+      assert.equal(both.files.reduce((sum, item) => sum + item.hits, 0), both.totalMatches)
+
+      // 只中一词也能命中：单词查询「配额」命中 line 3 与 line 5
+      const single = await run.search({ query: '配额' })
+      assert.equal(single.matches.length, 2)
+
+      // 另一组中文多词查询「截图 冒烟」命中
+      const shot = await run.search({ query: '截图 冒烟' })
+      assert.equal(shot.matches.length, 1)
+      assert.equal(shot.matches[0].line, 6)
+      assert.match(shot.matches[0].text, /截图/u)
+      assert.match(shot.matches[0].text, /冒烟/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search sorts matches within a file by score then original line number', async () => {
+    const run = await searchHarness('search-samefile-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- flow 单命中甲同分长行',
+        '- rate 单命中乙同分长行',
+        '- flow rate 两个词都中',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'flow rate' })
+      assert.equal(result.matches.length, 3)
+      assert.equal(result.totalMatches, 3)
+      // line 5 双词命中排最前；line 3 / line 4 等长、命中词起点相同 → 同分，按原始行号升序（3 在 4 前）
+      assert.deepEqual(
+        result.matches.map((match) => match.line),
+        [5, 3, 4],
+        'score desc, then original line number asc',
+      )
+      assert.match(result.matches[0].text, /flow rate/u)
+      assert.match(result.matches[1].text, /flow/u)
+      assert.match(result.matches[2].text, /rate/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search prefers an earlier hit when score components tie', async () => {
+    // 两行都命中两个词、命中数完全一样，唯一差别是首个命中词的位置（300 之后 vs 行首）
+    const run = await searchHarness('search-position-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        `${'填'.repeat(300)} alpha beta 命中靠后`,
+        `- alpha beta ${'填'.repeat(300)} 命中靠前`,
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'alpha beta' })
+      assert.equal(result.matches.length, 2)
+      assert.deepEqual(
+        result.matches.map((match) => match.line),
+        [4, 3],
+        'the earlier first hit must rank higher when hit counts tie',
+      )
+      // 片段围绕命中词定位：命中落在 300 字符之后也要能在片段里看见
+      assert.match(result.matches[0].text, /alpha beta/u)
+      assert.match(result.matches[1].text, /alpha beta/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search decays line scores by file mtime half-life', async () => {
+    const line = '- TIMEKEY 同样的命中行'
+    const day = 86400000
+    const fixtures = {
+      'MEMORY.md': ['# 长期记忆', '', line, ''].join('\n'),
+      'PROGRESS.md': ['# 任务进度', '', line, ''].join('\n'),
+    }
+    // 两份文件内容与命中位置完全相同，唯一差别是 mtime：默认半衰期 30 天，旧 60 天 → 权重 0.25
+    const decayed = await searchHarness('search-decay-workspace', fixtures)
+    try {
+      const now = Date.now()
+      await decayed.setMtime('MEMORY.md', new Date(now - 60 * day))
+      await decayed.setMtime('PROGRESS.md', new Date(now))
+      const result = await decayed.search({ query: 'TIMEKEY' })
+      assert.equal(result.matches.length, 2)
+      assert.equal(result.totalMatches, 2)
+      assert.ok(result.matches[0].file.endsWith('PROGRESS.md'), 'the fresher file must rank first')
+      assert.deepEqual(
+        result.files.map((item) => (item.file.endsWith('PROGRESS.md') ? 'PROGRESS.md' : 'MEMORY.md')),
+        ['PROGRESS.md', 'MEMORY.md'],
+      )
+    } finally {
+      decayed.dispose()
+    }
+    // halfLife<=0 关闭衰减：同样的 mtime 差不再改变原文件列表顺序（MEMORY.md 在前）
+    const flat = await searchHarness('search-decay-off-workspace', fixtures, { relevanceHalfLifeDays: 0 })
+    try {
+      const now = Date.now()
+      await flat.setMtime('MEMORY.md', new Date(now - 60 * day))
+      await flat.setMtime('PROGRESS.md', new Date(now))
+      const result = await flat.search({ query: 'TIMEKEY' })
+      assert.equal(result.matches.length, 2)
+      assert.ok(result.matches[0].file.endsWith('MEMORY.md'), 'halfLife=0 must disable decay')
+    } finally {
+      flat.dispose()
+    }
+  })
+
+  await test('search ranks files by best score while still rotating across them', async () => {
+    const run = await searchHarness(
+      'search-rank-workspace',
+      {
+        'MEMORY.md': [
+          '# 长期记忆',
+          '',
+          '- flow 单词命中甲',
+          '- flow 单词命中乙',
+          '- flow 单词命中丙',
+          '',
+        ].join('\n'),
+        'PROGRESS.md': ['# 任务进度', '', '- rate 单词命中丁', ''].join('\n'),
+        'recaps/both.md': ['# 会话摘要', '', '- flow rate 双词命中', '- flow 单词命中戊', ''].join('\n'),
+      },
+      // 关掉时间衰减：三份夹具的分数只由内容决定（同分文件必须保持原文件列表顺序）
+      { relevanceHalfLifeDays: 0 },
+    )
+    try {
+      const all = await run.search({ query: 'flow rate' })
+      assert.equal(all.totalMatches, 6)
+      assert.equal(all.matches.length, 6)
+      assert.equal(all.truncated, false)
+      // 文件顺序按最高分行降序：recaps/both.md（双词命中）> MEMORY.md = PROGRESS.md（同分保持原序）
+      assert.deepEqual(
+        all.files.map((item) => (item.file.includes('recaps') ? 'recaps' : item.file.includes('PROGRESS') ? 'PROGRESS' : 'MEMORY')),
+        ['recaps', 'MEMORY', 'PROGRESS'],
+      )
+      assert.deepEqual(all.files.map((item) => item.hits), [2, 3, 1])
+      assert.equal(all.files.reduce((sum, item) => sum + item.hits, 0), all.totalMatches)
+      // 文件内也按分数降序：recaps/both.md 的双词命中行先于单词命中行
+      assert.match(all.matches[0].text, /flow rate/u)
+
+      // 截断：limit=3 时每个文件各取一条 → 3 个不同文件各 1 条，贪心的 MEMORY.md 不能吃满
+      const cut = await run.search({ query: 'flow rate', limit: 3 })
+      assert.equal(cut.matches.length, 3)
+      assert.equal(new Set(cut.matches.map((match) => match.file)).size, 3, 'round-robin must not starve later files')
+      assert.equal(cut.matches.filter((match) => match.file.endsWith('MEMORY.md')).length, 1)
+      assert.equal(cut.truncated, true)
+      assert.equal(cut.totalMatches, 6)
+      // 输出顺序跟随文件分数顺序：recaps/both.md 最优先
+      assert.match(cut.matches[0].file, /recaps\/both\.md$/u)
+    } finally {
+      run.dispose()
+    }
+  })
+
+  await test('search falls back to the collapsed query when queryTerms is empty', async () => {
+    // 'the' / 'and' 都在停用词表里，queryTerms 返回空；此时必须退回折叠后的整条 query 作为唯一 term，
+    // 而不是 0 命中（空 terms）或全命中（跳过过滤）。query 里塞连续空白，旧实现的字面量判定会 0 命中。
+    assert.deepEqual(t.queryTerms('the   and'), [])
+    const run = await searchHarness('search-stopword-workspace', {
+      'MEMORY.md': [
+        '# 长期记忆',
+        '',
+        '- 2026-11-01 [事实] the deployment window is Friday',
+        '- 2026-11-01 [事实] the and only 连续停用词',
+        '',
+      ].join('\n'),
+    })
+    try {
+      const result = await run.search({ query: 'the   and' })
+      assert.equal(result.matches.length, 1, 'empty queryTerms must fall back to the collapsed query, not 0 or all hits')
+      assert.equal(result.totalMatches, 1)
+      assert.equal(result.matches[0].line, 4)
+      assert.match(result.matches[0].text, /the and/u)
+    } finally {
+      run.dispose()
     }
   })
 
