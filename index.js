@@ -692,35 +692,47 @@ function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '�
     .filter((item) => item.hits >= minHits)
     .sort((a, b) => b.hits - a.hits || a.index - b.index)
   if (scored.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  const all = scored.map((item) => item.line).join('\n')
+  if (all.length <= limit) return { text: all, total: scored.length, shown: scored.length, nextScore: 0 }
   const markerOf = (count) => `…（另有 ${count} ${unit}未展示，可用 memory_search 检索）…`
+  // 全量装不下才需要省略标记：先按完整行装填，不提前为“后面可能被省略”扣额度（那会把本来
+  // 装得下的行裁掉）。确认有省略后再用 while 回收末尾行，每回收一行 omitted 加一并重算 marker。
   const out = []
   let used = 0
   for (let i = 0; i < scored.length; i += 1) {
     const gap = out.length > 0 ? 1 : 0
-    const remainingAfter = scored.length - i - 1
-    const reserve = remainingAfter > 0 ? 1 + markerOf(remainingAfter).length : 0
-    const room = limit - used - gap - reserve
-    if (room <= 0) break
-    const line = scored[i].line.length <= room ? scored[i].line : clip(scored[i].line, Math.max(0, room - 1))
-    if (line === '') break
-    out.push(line)
-    used += gap + line.length
+    if (used + gap + scored[i].line.length > limit) break
+    out.push(scored[i].line)
+    used += gap + scored[i].line.length
   }
+  // all.length > limit 保证循环不可能装下全部命中行，所以这里 omitted >= 1
   let omitted = scored.length - out.length
-  if (omitted > 0) {
-    let marker = markerOf(omitted)
-    while (out.length > 0 && used + 1 + marker.length > limit) {
-      const removed = out.pop()
-      used -= removed.length + (out.length > 0 ? 1 : 0)
-      omitted += 1
-      marker = markerOf(omitted)
-    }
-    if (out.length === 0 ? marker.length <= limit : used + 1 + marker.length <= limit) {
-      out.push(marker)
-    }
+  let marker = markerOf(omitted)
+  while (out.length > 0 && used + 1 + marker.length > limit) {
+    const removed = out.pop()
+    used -= removed.length + (out.length > 0 ? 1 : 0)
+    omitted += 1
+    marker = markerOf(omitted)
   }
+  if (out.length === 0) {
+    // 一条完整行都装不下：优先保留第一条的裁剪片段（单候选时就是全部命中），其余行还能用
+    // 标记说明就一并补上；连标记都放不下时只留裁剪片段，避免最紧预算下整段空白
+    if (scored.length > 1) {
+      const restMarker = markerOf(scored.length - 1)
+      const room = limit - 1 - restMarker.length
+      if (room > 0) {
+        const clipped = clip(scored[0].line, room - 1)
+        if (clipped !== '') {
+          return { text: `${clipped}\n${restMarker}`, total: scored.length, shown: 1, nextScore: scored[1]?.hits ?? 0 }
+        }
+      }
+    }
+    const clipped = clip(scored[0].line, Math.max(0, limit - 1))
+    if (clipped === '') return { text: '', total: scored.length, shown: 0, nextScore: scored[0]?.hits ?? 0 }
+    return { text: clipped, total: scored.length, shown: 1, nextScore: scored[1]?.hits ?? 0 }
+  }
+  out.push(marker)
   const shown = scored.length - omitted
-  if (shown === 0) return { text: '', total: scored.length, shown: 0, nextScore: scored[0]?.hits ?? 0 }
   return { text: out.join('\n'), total: scored.length, shown, nextScore: scored[shown]?.hits ?? 0 }
 }
 
@@ -753,35 +765,50 @@ function pickOnDemandSections(text, query, { minHits = 1, charLimit = 0 } = {}) 
   })
   if (matched.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
   matched.sort((a, b) => b.hits - a.hits || a.index - b.index)
+  const all = matched.map((item) => item.block).join('\n\n')
+  if (all.length <= limit) return { text: all, total: matched.length, shown: matched.length, nextScore: 0 }
   const markerOf = (count) => `…（另有 ${count} 个小节未展示，可用 memory_search 检索）…`
+  // 同 pickOnDemandLines()：全量装不下才装填并回收小节给省略标记，不提前为可能的省略扣额度。
   const out = []
   let used = 0
   for (let i = 0; i < matched.length; i += 1) {
     const gap = out.length > 0 ? 2 : 0
-    const remainingAfter = matched.length - i - 1
-    const reserve = remainingAfter > 0 ? 2 + markerOf(remainingAfter).length : 0
-    const room = limit - used - gap - reserve
-    if (room <= 0) break
-    const block = matched[i].block.length <= room ? matched[i].block : clip(matched[i].block, Math.max(0, room - 1))
-    if (block === '') break
-    out.push(block)
-    used += gap + block.length
+    if (used + gap + matched[i].block.length > limit) break
+    out.push(matched[i].block)
+    used += gap + matched[i].block.length
   }
+  // all.length > limit 保证这里 omitted >= 1
   let omitted = matched.length - out.length
-  if (omitted > 0) {
-    let marker = markerOf(omitted)
-    while (out.length > 0 && used + 2 + marker.length > limit) {
-      const removed = out.pop()
-      used -= removed.length + (out.length > 0 ? 2 : 0)
-      omitted += 1
-      marker = markerOf(omitted)
-    }
-    if (out.length === 0 ? marker.length <= limit : used + 2 + marker.length <= limit) {
-      out.push(marker)
-    }
+  let marker = markerOf(omitted)
+  while (out.length > 0 && used + 2 + marker.length > limit) {
+    const removed = out.pop()
+    used -= removed.length + (out.length > 0 ? 2 : 0)
+    omitted += 1
+    marker = markerOf(omitted)
   }
+  if (out.length === 0) {
+    // 同 pickOnDemandLines()：优先保留第一节的裁剪片段，其余小节放得下标记就一并补上
+    if (matched.length > 1) {
+      const restMarker = markerOf(matched.length - 1)
+      const room = limit - 2 - restMarker.length
+      if (room > 0) {
+        const clipped = clip(matched[0].block, room - 1)
+        if (clipped !== '') {
+          return {
+            text: `${clipped}\n\n${restMarker}`,
+            total: matched.length,
+            shown: 1,
+            nextScore: matched[1]?.hits ?? 0,
+          }
+        }
+      }
+    }
+    const clipped = clip(matched[0].block, Math.max(0, limit - 1))
+    if (clipped === '') return { text: '', total: matched.length, shown: 0, nextScore: matched[0]?.hits ?? 0 }
+    return { text: clipped, total: matched.length, shown: 1, nextScore: matched[1]?.hits ?? 0 }
+  }
+  out.push(marker)
   const shown = matched.length - omitted
-  if (shown === 0) return { text: '', total: matched.length, shown: 0, nextScore: matched[0]?.hits ?? 0 }
   return { text: out.join('\n\n'), total: matched.length, shown, nextScore: matched[shown]?.hits ?? 0 }
 }
 

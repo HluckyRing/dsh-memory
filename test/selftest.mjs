@@ -1722,17 +1722,53 @@ try {
     const memory = [
       '- 2026-12-01 10:00:00 [事实] 登录限流：登录接口使用滑动窗口限流',
       '- 2026-12-02 10:00:00 [事实] 登录样式：按钮颜色调整',
-      '- 2026-12-03 10:00:00 [偏好] ★ 核心偏好：始终用中文回答',
+      // 钉住条目本身命中两个查询词：只有真正执行 entryIsPinned() 过滤才会被排除
+      '- 2026-12-03 10:00:00 [偏好] ★ 登录限流偏好：始终用中文回答',
     ].join('\n')
     const picked = t.pickOnDemandEntries(memory, '登录 限流', { minHits: 2, charLimit: 500, pinnedTitles: [] })
-    assert.equal(picked.total, 1, 'only the entry matching both distinct terms passes minHits=2')
+    assert.equal(picked.total, 1, 'only the unpinned entry matching both distinct terms passes minHits=2')
     assert.equal(picked.shown, 1)
+    assert.equal(picked.nextScore, 0, 'nothing omitted means nextScore is 0')
     assert.match(picked.text, /滑动窗口限流/u)
-    assert.doesNotMatch(picked.text, /核心偏好/u, 'pinned entries are handled by the reserve, not matched entries')
+    assert.doesNotMatch(picked.text, /始终用中文回答/u, 'pinned entries are handled by the reserve, not matched entries')
 
     const loose = t.pickOnDemandEntries(memory, '登录 限流', { minHits: 1, charLimit: 500, pinnedTitles: [] })
-    assert.equal(loose.total, 2, 'minHits=1 also admits the one-term login style entry')
-    assert.doesNotMatch(loose.text, /核心偏好/u)
+    assert.equal(loose.total, 2, 'minHits=1 also admits the one-term login style entry, but not the pinned hit')
+    assert.equal(loose.shown, 2)
+    assert.equal(loose.nextScore, 0)
+    assert.doesNotMatch(loose.text, /始终用中文回答/u)
+
+    // pinnedTitles 分支：标题精确命中配置的条目即使命中查询也不计入匹配条目
+    const titlePinned = [
+      '- 2026-12-01 10:00:00 [事实] 登录限流：滑动窗口限流',
+      '- 2026-12-02 10:00:00 [事实] 登录限流专项：排期确认',
+    ].join('\n')
+    const withTitlePin = t.pickOnDemandEntries(titlePinned, '登录 限流', {
+      minHits: 2,
+      charLimit: 500,
+      pinnedTitles: ['登录限流专项'],
+    })
+    assert.equal(withTitlePin.total, 1, 'an entry whose exact title is in pinnedTitles must be excluded even when it hits')
+    assert.equal(withTitlePin.shown, 1)
+    assert.match(withTitlePin.text, /滑动窗口限流/u)
+    assert.doesNotMatch(withTitlePin.text, /排期确认/u)
+
+    // 有省略时 nextScore 是第一条未展示候选的归一化分数（hits / log2(len + 2)）
+    const entryA = `- 2026-12-01 [事实] 登录限流甲：${'甲'.repeat(200)}`
+    const entryB = `- 2026-12-02 [事实] 登录样式乙：${'乙'.repeat(40)}`
+    const entryOmit = t.pickOnDemandEntries([entryA, entryB].join('\n'), '登录 限流', {
+      minHits: 1,
+      charLimit: 120,
+      pinnedTitles: [],
+    })
+    assert.ok(entryOmit.text.length <= 120, `entry pick ${entryOmit.text.length} must respect charLimit`)
+    assert.equal(entryOmit.total, 2)
+    assert.equal(entryOmit.shown, 1, 'the tight budget must show the top-scored entry and omit the other')
+    assert.match(entryOmit.text, /另有 1 条记忆未注入/u)
+    assert.ok(
+      Math.abs(entryOmit.nextScore - 1 / Math.log2(entryB.length + 2)) < 1e-12,
+      `nextScore ${entryOmit.nextScore} must be the normalized score of the first omitted entry`,
+    )
 
     const lines = [
       '- 2026-12-01 old-session：数据库迁移连接池报错',
@@ -1740,10 +1776,86 @@ try {
     ].join('\n')
     const linePick = t.pickOnDemandLines(lines, '数据库 连接池', { minHits: 2, charLimit: 500, unit: '个会话' })
     assert.equal(linePick.total, 1)
+    assert.equal(linePick.shown, 1)
+    assert.equal(linePick.nextScore, 0)
     assert.match(linePick.text, /old-session/u, 'a matching old index line is kept even when it is not at the tail')
     assert.doesNotMatch(linePick.text, /new-session/u)
     const tiny = t.pickOnDemandLines(lines, '数据库 连接池', { minHits: 1, charLimit: 20, unit: '个会话' })
     assert.ok(tiny.text.length <= 20)
+
+    // 回归：所有命中行合计装得下时不得提前为省略标记预留额度，否则首行会被静默裁掉
+    const fitLinePrefix = '- 2026-12-01 old-session：数据库迁移连接池报错 '
+    const fitLines = [
+      `${fitLinePrefix}${'甲'.repeat(47)}`,
+      '- 数据库连接池甲乙丙丁戊',
+    ]
+    const fitLinesText = fitLines.join('\n')
+    assert.equal(fitLines[0].length, 83, 'fixture line 1 must be 83 chars like the reported reproduction')
+    assert.equal(fitLines[1].length, 13, 'fixture line 2 must be 13 chars like the reported reproduction')
+    assert.ok(fitLinesText.length <= 100, 'regression fixture must fit within charLimit')
+    const fitLinePick = t.pickOnDemandLines(fitLinesText, '数据库 连接池', {
+      minHits: 2,
+      charLimit: 100,
+      unit: '个会话',
+    })
+    assert.equal(fitLinePick.text, fitLinesText, 'when every hit line fits, they must be returned verbatim')
+    assert.equal(fitLinePick.total, 2)
+    assert.equal(fitLinePick.shown, 2)
+    assert.equal(fitLinePick.nextScore, 0)
+
+    // 多候选超预算：整行装填、回收行给省略标记、nextScore 指向第一条未展示行
+    const overLines = [
+      `- 2026-12-01 a：数据库连接池 ${'甲'.repeat(5)}`,
+      `- 2026-12-02 b：数据库 ${'乙'.repeat(10)}`,
+      `- 2026-12-03 c：数据 ${'丙'.repeat(60)}`,
+    ]
+    const overLinesText = overLines.join('\n')
+    assert.ok(overLinesText.length > 66, 'over-budget fixture must exceed charLimit')
+    const overPick = t.pickOnDemandLines(overLinesText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 66,
+      unit: '个会话',
+    })
+    assert.ok(overPick.text.length <= 66, `over-budget pick ${overPick.text.length} must stay within 66`)
+    assert.equal(overPick.total, 3)
+    assert.equal(overPick.shown, 1, 'the second line must be reclaimed so the marker can announce both omitted lines')
+    assert.equal(overPick.nextScore, 2, 'the next omitted line is the two-hit one')
+    assert.match(overPick.text, /数据库连接池/u)
+    assert.match(overPick.text, /另有 2 个会话未展示/u)
+    // 连省略标记都放不下时回退为第一条命中行的裁剪片段
+    const fallbackPick = t.pickOnDemandLines(overLinesText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 20,
+      unit: '个会话',
+    })
+    assert.ok(fallbackPick.text.length <= 20, `fallback pick ${fallbackPick.text.length} must stay within 20`)
+    assert.equal(fallbackPick.total, 3)
+    assert.equal(fallbackPick.shown, 1, 'a tiny budget must still yield the first hit line fragment')
+    assert.equal(fallbackPick.nextScore, 2)
+    assert.match(fallbackPick.text, /…$/u)
+    // 放得下裁剪片段 + 标记时两者都要有：片段保留命中上下文，标记说明其余行
+    const mixedPick = t.pickOnDemandLines(overLinesText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 40,
+      unit: '个会话',
+    })
+    assert.ok(mixedPick.text.length <= 40, `mixed pick ${mixedPick.text.length} must stay within 40`)
+    assert.equal(mixedPick.total, 3)
+    assert.equal(mixedPick.shown, 1)
+    assert.equal(mixedPick.nextScore, 2)
+    assert.match(mixedPick.text, /另有 2 个会话未展示/u)
+    // 单条超长命中行：total=1 时没有“未展示”可言，即使额度够放标记也必须给出裁剪片段
+    const singleLongLine = t.pickOnDemandLines(`- 2026-12-01 solo：数据库连接池 ${'甲'.repeat(200)}`, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 100,
+      unit: '个会话',
+    })
+    assert.equal(singleLongLine.total, 1)
+    assert.equal(singleLongLine.shown, 1)
+    assert.equal(singleLongLine.nextScore, 0)
+    assert.ok(singleLongLine.text.length <= 100)
+    assert.match(singleLongLine.text, /数据库连接池/u)
+    assert.doesNotMatch(singleLongLine.text, /未展示/u)
 
     const root = [
       '# 项目记忆',
@@ -1757,9 +1869,67 @@ try {
     ].join('\n')
     const sec = t.pickOnDemandSections(t.stripScaffoldHeader(root), '部署 脚本', { minHits: 2, charLimit: 500 })
     assert.equal(sec.total, 1)
+    assert.equal(sec.shown, 1)
+    assert.equal(sec.nextScore, 0)
     assert.match(sec.text, /^## 部署/mu)
     assert.match(sec.text, /scripts\/deploy\.sh/u)
     assert.doesNotMatch(sec.text, /npm run build/u)
+
+    // 回归：两小节合计装得下（69 + 17 + 分隔符 = 88 ≤ 100）时不得裁掉第一节
+    const fitSections = [
+      ['## 部署脚本', `- 部署脚本在 scripts/deploy.sh ${'甲'.repeat(35)}`].join('\n'),
+      '## 部署复核\n- 复核部署步骤甲',
+    ].join('\n\n')
+    assert.equal(fitSections.split('\n\n')[0].length, 69, 'fixture section 1 must be 69 chars')
+    assert.equal(fitSections.split('\n\n')[1].length, 17, 'fixture section 2 must be 17 chars')
+    assert.ok(fitSections.length <= 100, 'section fixture must fit within charLimit')
+    const fitSec = t.pickOnDemandSections(fitSections, '部署 脚本', { minHits: 1, charLimit: 100 })
+    assert.equal(fitSec.text, fitSections, 'when every matching section fits, they must be returned verbatim')
+    assert.equal(fitSec.total, 2)
+    assert.equal(fitSec.shown, 2)
+    assert.equal(fitSec.nextScore, 0)
+
+    // 多候选超预算小节：回收第二节给省略标记，nextScore 指向第一条未展示小节
+    const overSections = [
+      ['## 部署脚本', `- 部署脚本在 scripts/deploy.sh ${'甲'.repeat(10)}`].join('\n'),
+      ['## 部署复核', `- 复核部署步骤 ${'乙'.repeat(8)}`].join('\n'),
+      ['## 部署备份', `- 备份部署 ${'丙'.repeat(80)}`].join('\n'),
+    ]
+    const overSectionsText = overSections.join('\n\n')
+    assert.ok(overSectionsText.length > 81, 'over-budget section fixture must exceed charLimit')
+    const overSec = t.pickOnDemandSections(overSectionsText, '部署 脚本', { minHits: 1, charLimit: 81 })
+    assert.ok(overSec.text.length <= 81, `over-budget section pick ${overSec.text.length} must stay within 81`)
+    assert.equal(overSec.total, 3)
+    assert.equal(overSec.shown, 1)
+    assert.equal(overSec.nextScore, 1, 'the next omitted section is the one-hit section')
+    assert.match(overSec.text, /^## 部署脚本/mu)
+    assert.doesNotMatch(overSec.text, /## 部署复核/u)
+    assert.match(overSec.text, /另有 2 个小节未展示/u)
+    // 连省略标记都放不下时回退为第一节的裁剪片段
+    const secFallback = t.pickOnDemandSections(overSectionsText, '部署 脚本', { minHits: 1, charLimit: 20 })
+    assert.ok(secFallback.text.length <= 20, `section fallback ${secFallback.text.length} must stay within 20`)
+    assert.equal(secFallback.total, 3)
+    assert.equal(secFallback.shown, 1)
+    assert.equal(secFallback.nextScore, 1)
+    assert.match(secFallback.text, /…$/u)
+    // 放得下裁剪片段 + 标记时两者都要有
+    const mixedSec = t.pickOnDemandSections(overSectionsText, '部署 脚本', { minHits: 1, charLimit: 40 })
+    assert.ok(mixedSec.text.length <= 40, `mixed section pick ${mixedSec.text.length} must stay within 40`)
+    assert.equal(mixedSec.total, 3)
+    assert.equal(mixedSec.shown, 1)
+    assert.equal(mixedSec.nextScore, 1)
+    assert.match(mixedSec.text, /另有 2 个小节未展示/u)
+    // 单条超长命中节：同样必须给出裁剪片段而不是只剩标签
+    const singleLongSec = t.pickOnDemandSections(`## 部署脚本\n- 部署脚本在 scripts/deploy.sh ${'甲'.repeat(200)}`, '部署 脚本', {
+      minHits: 2,
+      charLimit: 100,
+    })
+    assert.equal(singleLongSec.total, 1)
+    assert.equal(singleLongSec.shown, 1)
+    assert.equal(singleLongSec.nextScore, 0)
+    assert.ok(singleLongSec.text.length <= 100)
+    assert.match(singleLongSec.text, /部署脚本/u)
+    assert.doesNotMatch(singleLongSec.text, /未展示/u)
 
     const todoText = [
       '# 当前待办',
