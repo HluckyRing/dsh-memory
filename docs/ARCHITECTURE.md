@@ -28,8 +28,8 @@ export function apply(ctx, rawConfig) { ... }
                           │ buildDigest()：每次请求现读磁盘
                           │   MEMORY.md + PROGRESS.md + TODOS.md
                           │   + index.md + recaps/ + archiveDirs 最近归档
-                          │   + relevance/recent 挑选的历史轮次块
-                          │   → <dsh_memory> 文本（上限 maxInjectChars）
+                          │   + relevance/recent/onDemand 挑选的历史轮次块
+                          │   → <dsh_memory> 文本（上限 maxInjectChars；onDemand 无命中 ≤300 / 有摘要兜底 ≤1000）
 ```
 
 ## 关键设计
@@ -130,7 +130,7 @@ export function apply(ctx, rawConfig) { ... }
 - **刷新**：`turn/start` 与真人 `user/message` 在 `onDemand` 下无条件 `refreshDigest(state)`（忽略 `injectRefresh`）；查询词只用 `latestHumanText()` 拿到的本轮最新一条真人输入。
 - **门槛**：`queryTerms(query)` 拆词；`effectiveMinHits = max(relevanceMinScore, terms.length >= 2 ? 2 : 1)`；所有来源按 `scoreTerms()` 的原始命中词数判定，时间衰减与 `templateWeight()` 只影响排序。
 - **常驻小抄**：`buildOnDemandReserve()` 生成提示行 + 待办一行（`formatOnDemandTodoLine()`）+ 钉住条目（`entryIsPinned()`，排除匹配段重复）；无命中且无摘要兜底时整块 ≤ `ONDEMAND_NO_MATCH_CAP`（300）。`buildOnDemandNoMatch()` 在没有任何匹配段时尝试带上最新 `recaps/` 摘要，整块 ≤ `ONDEMAND_FALLBACK_CAP`（1000）。
-- **段挑选**：`MEMORY.md`/`PROGRESS.md` 走 `pickOnDemandEntries()`（先按原始命中词数过滤、排除钉住、长度归一排序，再复用 `pickEntries()` 的装箱/裁剪/omit 逻辑）；根 `MEMORY.md` 走 `pickOnDemandSections()`（`##` 小节、只留命中行）；`index.md` 与归档走 `pickOnDemandLines()`；历史轮次走 `historyCandidates()`，仅接受 `related` 分支并 `selectHistoryBlocks({ minScore: effectiveMinHits, keepRecent: 0 })`；`TODOS.md` 只出常驻一行。
+- **段挑选**：`MEMORY.md`/`PROGRESS.md` 走 `pickOnDemandEntries()`（先按原始命中词数过滤、排除钉住、长度归一排序，再复用 `pickEntries()` 的装箱/裁剪/omit 逻辑；`pinnedTitles` 与已转义正文同口径转义后比较）；根 `MEMORY.md` 走 `pickOnDemandSections()`（`##` 小节、节内只留命中词数 ≥1 的行，仅标题命中的小节整节跳过）；`index.md` 与归档走 `pickOnDemandLines()`（只对 `- ` 行打分；索引段传 `preferNewest` + `restoreOriginalOrder`：同分选较新、渲染恢复时间正序，归档段保持新→旧）；历史轮次走 `historyCandidates()`，仅接受 `related` 分支并 `selectHistoryBlocks({ minScore: effectiveMinHits, keepRecent: 0 })`；`TODOS.md` 只出常驻一行（提示行与待办一行都受 300 字硬上限裁剪）。
 - **预算与回流**：`matchBudget = maxInjectChars - 边框 - 常驻小抄 - 分隔符`；用 `planBudget(matchBudget, historyReserveRatio)` 得固定段初始上限；固定段先用各自上限装，历史段拿剩余额度；历史段没用完的额度再按各段下一候选分数从高到低回流给仍被初始上限挡住的固定段；最终装配超 `maxInjectChars` 时按会话组从尾丢弃，不从条目中间切。
 - **诊断**：`memory_status` 的 `injectSummary` 由 `formatOnDemandSummary(state.digestMeta)` 生成，非 `onDemand` 模式为空串；字段同时加入 `output.schema.properties` 与 `required`。
 

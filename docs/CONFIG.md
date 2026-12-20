@@ -98,7 +98,7 @@
 - **常驻小抄**：每轮必带，由一句记忆提示、待办一行摘要、钉住条目（`★` 标题 / `[偏好]` / `pinnedTitles`）组成；无命中且无摘要兜底时整块 `<dsh_memory>` ≤ 300 字符（常量 `ONDEMAND_NO_MATCH_CAP`，不可配）。
 - **兜底摘要**：本轮所有匹配段都为空且存在最新一份 `recaps/` 摘要时，注入该摘要；整块 ≤ 1000 字符（常量 `ONDEMAND_FALLBACK_CAP`）。有任意匹配段时不额外塞兜底摘要；摘要自己过门槛时作为普通匹配段出现一次。
 - **门槛**：所有来源按原始命中词数判断；`effectiveMinHits = max(relevanceMinScore, terms.length >= 2 ? 2 : 1)`。查询拆出 ≥2 个不同词时至少命中 2 个不同词才入选，只有 1 个词时命中 1 个即可。时间衰减 `relevanceHalfLifeDays` 与派发简报降权只影响排序。
-- **挑选粒度**：`MEMORY.md`/`PROGRESS.md` 按条目（排除已在常驻小抄里的钉住条目）；根 `MEMORY.md` 按 `##` 小节并只留命中行；`index.md`/归档逐行；历史轮次复用 `historyCandidates()` + `selectHistoryBlocks()` 但 `keepRecent: 0` 且不走 `anchor` 分支。
+- **挑选粒度**：`MEMORY.md`/`PROGRESS.md` 按条目（排除已在常驻小抄里的钉住条目）；根 `MEMORY.md` 按 `##` 小节并只留命中词数 ≥1 的行（仅标题命中、正文没有命中行的小节整节跳过，不输出裸标题）；`index.md`/归档只对 `- ` 行打分（索引过门槛的行按「命中词数降序、较新优先」选入并恢复原时间顺序渲染，归档保持新→旧）；历史轮次复用 `historyCandidates()` + `selectHistoryBlocks()` 但 `keepRecent: 0` 且不走 `anchor` 分支。
 - **预算**：匹配预算 = `maxInjectChars` 减去边框与常驻小抄；固定段初始上限由 `planBudget(matchBudget, historyReserveRatio)` 缩放；固定段没用完的额度给历史段，历史段没用完的额度按下一候选分数回流给被初始上限挡住的固定段；总长严格 ≤ `maxInjectChars`。
 - **固定口径**：`onDemand` 强制每轮重建（`injectRefresh` 不生效）；不启用 `relevanceKeepRecent` / `relevanceAnchorTurns`；不新增打分参数；`memory_status` 的 `injectSummary` 报告常驻字符数、命中段、跳过段与是否走摘要兜底。
 

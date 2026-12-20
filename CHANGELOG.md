@@ -17,6 +17,9 @@
 - **`memory_status` 诊断**：新增只读字段 `injectSummary`（非 `onDemand` 模式为空串），在 `—— 注入内容 ——` 上一行显示常驻字符数、命中段、跳过段与是否走了摘要兜底。
 - 自检新增配置/门槛/挑选器/常驻块/兜底/预算回流/刷新时机/状态诊断用例；`relevance` 与 `recent` 的既有断言保持通过。
 
+### 修复
+- **onDemand 终审修复波**：① 索引段按规格 §6 选行：只对 `- ` 行打分，同分选较新（`preferNewest`）、渲染恢复原时间顺序（`restoreOriginalOrder`）；归档段保持新→旧。② `buildOnDemandReserve()` 的提示行与待办一行受 300 字硬上限约束（先转义再裁剪，必要时丢待办保提示）。③ `relevance` 的 `user/message` 刷新仍要求已有本轮缓冲（`state.buffer !== null`），`onDemand` 不受此限。④ 单段失败隔离：`latestRecap()` 失败只丢摘要段并 `warn`；各段 `run()` 抛错按段 `warn` 一次并退化为空段。⑤ 根 `MEMORY.md` 仅标题命中的小节整节跳过（不输出裸标题、不保留首行正文）；`pickOnDemandEntries()` 先转义 `pinnedTitles` 再比较；缺失 recap 记入 `meta.skipped`；`memory_status.render` 对缺失 `injectSummary` 不 push 空行；清理 `buildFixed()` 未使用字段。文档同步 README / ARCHITECTURE / CONFIG / AGENTS（v1.4.0）。
+
 ## [1.3.4] - 2026-12-20
 
 本轮长期可用性修复合集（版本 1.3.4）：`memory_note` 的 title 冒号规范化、`memory_search` 多词查询与相关度打分、`memory_status` 健康面板、`memory_compact` 归档瘦身、注入条目级长度归一与钉住语义、子代理写入归属（`noteFromSubagent`）、工具描述判据补齐。新增配置字段均有默认值，无破坏性配置变更。

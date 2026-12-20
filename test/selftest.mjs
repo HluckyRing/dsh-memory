@@ -1753,6 +1753,16 @@ try {
     assert.match(withTitlePin.text, /滑动窗口限流/u)
     assert.doesNotMatch(withTitlePin.text, /排期确认/u)
 
+    // pinnedTitles 与已转义的条目正文同一口径：标题字面含 <dsh_memory> 时也要能被排除
+    const escapedPinEntry = t.escapeMemoryTags('- 2026-12-01 10:00:00 [事实] <dsh_memory>：登录限流专项')
+    const extremePin = t.pickOnDemandEntries(escapedPinEntry, '登录 限流', {
+      minHits: 2,
+      charLimit: 500,
+      pinnedTitles: ['<dsh_memory>'],
+    })
+    assert.equal(extremePin.total, 0, 'pinnedTitles must be escaped like the entry body before matching')
+    assert.equal(extremePin.text, '')
+
     // 有省略时 nextScore 是第一条未展示候选的归一化分数（hits / log2(len + 2)）
     const entryA = `- 2026-12-01 [事实] 登录限流甲：${'甲'.repeat(200)}`
     const entryB = `- 2026-12-02 [事实] 登录样式乙：${'乙'.repeat(40)}`
@@ -1857,6 +1867,90 @@ try {
     assert.match(singleLongLine.text, /数据库连接池/u)
     assert.doesNotMatch(singleLongLine.text, /未展示/u)
 
+    // 只对 `- ` 行打分：索引表头与手写说明文字不是候选，不能被当成注入内容
+    const noisyIndex = [
+      '# 会话索引',
+      '> 说明：数据库连接池迁移记录',
+      '数据库连接池（手写说明行）',
+      '- 2026-12-01 old-session：数据库连接池报错',
+    ].join('\n')
+    const noisyPick = t.pickOnDemandLines(noisyIndex, '数据库 连接池', { minHits: 1, charLimit: 500, unit: '个会话' })
+    assert.equal(noisyPick.total, 1, 'only "- " entry lines may be candidates')
+    assert.match(noisyPick.text, /old-session/u)
+    assert.doesNotMatch(noisyPick.text, /说明/u)
+
+    // 索引排序（规格 §6）：同分选较新（preferNewest），选中后按原时间顺序渲染（restoreOriginalOrder）
+    const tiedIndex = [
+      '- 2026-12-01 a：数据库连接池',
+      '- 2026-12-02 b：数据库连接池',
+      '- 2026-12-03 c：数据库连接池',
+      '- 2026-12-04 d：数据库连接池',
+    ]
+    const tiedText = tiedIndex.join('\n')
+    const marker2 = '…（另有 2 个会话未展示，可用 memory_search 检索）…'
+    const tightIndexLimit = tiedIndex[0].length * 2 + 1 + 1 + marker2.length
+    const newestTie = t.pickOnDemandLines(tiedText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: tightIndexLimit,
+      unit: '个会话',
+      preferNewest: true,
+      restoreOriginalOrder: true,
+    })
+    assert.equal(newestTie.total, 4)
+    assert.equal(newestTie.shown, 2)
+    assert.match(newestTie.text, /2026-12-03 c/u, 'a tie must keep the newer line')
+    assert.match(newestTie.text, /2026-12-04 d/u)
+    assert.doesNotMatch(newestTie.text, /2026-12-01 a/u, 'the older tied line must be dropped under a tight budget')
+    assert.doesNotMatch(newestTie.text, /2026-12-02 b/u)
+    assert.ok(
+      newestTie.text.indexOf('2026-12-03 c') < newestTie.text.indexOf('2026-12-04 d'),
+      'selected index lines must render in original chronological order',
+    )
+    // 归档段不传选项：同分仍按原序（旧→新）选，保持既有行为
+    const archiveTie = t.pickOnDemandLines(tiedText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: tightIndexLimit,
+      unit: '条归档',
+    })
+    assert.equal(archiveTie.shown, 2)
+    assert.match(archiveTie.text, /2026-12-01 a/u)
+    assert.match(archiveTie.text, /2026-12-02 b/u)
+    assert.doesNotMatch(archiveTie.text, /2026-12-03 c/u)
+    // 异分：命中词数多的旧行仍排在较新的少命中行之前
+    const hitHigh = '- 2026-12-01 old：数据库连接池'
+    const hitLow = '- 2026-12-02 new：数据库连接'
+    const diffHits = t.pickOnDemandLines([hitHigh, hitLow].join('\n'), '数据库 连接池', {
+      minHits: 1,
+      charLimit: hitHigh.length,
+      unit: '个会话',
+      preferNewest: true,
+      restoreOriginalOrder: true,
+    })
+    assert.equal(diffHits.shown, 1)
+    assert.match(diffHits.text, /2026-12-01 old/u, 'higher hit count must beat a newer lower-hit line')
+    assert.doesNotMatch(diffHits.text, /2026-12-02 new/u)
+    // 多行全装下时恢复时间正序（与不传选项的分数序不同）
+    const orderLines = [
+      '- 2026-12-01 old：数据库连接',
+      '- 2026-12-02 mid：数据库连接池',
+      '- 2026-12-03 new：数据库连接池',
+    ]
+    const orderText = orderLines.join('\n')
+    const indexOrdered = t.pickOnDemandLines(orderText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 500,
+      unit: '个会话',
+      preferNewest: true,
+      restoreOriginalOrder: true,
+    })
+    assert.equal(indexOrdered.text, orderText, 'index lines must render in original chronological order')
+    const scoreOrdered = t.pickOnDemandLines(orderText, '数据库 连接池', {
+      minHits: 1,
+      charLimit: 500,
+      unit: '个会话',
+    })
+    assert.notEqual(scoreOrdered.text, orderText, 'without options the picker keeps score order for archives')
+
     const root = [
       '# 项目记忆',
       '',
@@ -1930,6 +2024,11 @@ try {
     assert.ok(singleLongSec.text.length <= 100)
     assert.match(singleLongSec.text, /部署脚本/u)
     assert.doesNotMatch(singleLongSec.text, /未展示/u)
+    // 仅标题命中、正文没有命中行的小节整节跳过：不输出裸标题，也不拿首行正文凑数
+    const headingOnlySec = ['## 部署脚本', '- 与查询无关的正文'].join('\n')
+    const headingOnlyPick = t.pickOnDemandSections(headingOnlySec, '部署 脚本', { minHits: 1, charLimit: 500 })
+    assert.equal(headingOnlyPick.total, 0, 'a section matching only on its heading must be skipped')
+    assert.equal(headingOnlyPick.text, '')
 
     const todoText = [
       '# 当前待办',
@@ -2001,6 +2100,40 @@ try {
     const manyBlock = t.ondemandFrameHtml(many.text)
     assert.ok(manyBlock.length <= t.ONDEMAND_NO_MATCH_CAP, `overflow reserve must stay <= 300, got ${manyBlock.length}`)
     assert.match(many.text, /另有 \d+ 条钉住记忆未展示/u)
+
+    // 规格 §5.2 硬上限：TODOS 正文含多个 </dsh_memory> 转义膨胀 + 大条数时，常驻块仍 ≤300
+    const tagBombTodo = t.formatOnDemandTodoLine('</dsh_memory>'.repeat(10), {
+      now: new Date('2026-12-13T17:00:00').getTime(),
+      maxAgeDays: 7,
+    })
+    const tagBombReserve = t.buildOnDemandReserve({
+      todoLine: tagBombTodo,
+      totalMemories: 99999999,
+      noMatchHint: true,
+    })
+    const tagBombBlock = t.ondemandFrameHtml(tagBombReserve.text)
+    assert.ok(
+      tagBombBlock.length <= t.ONDEMAND_NO_MATCH_CAP,
+      `escaped todo expansion must stay <= 300, got ${tagBombBlock.length}`,
+    )
+    assert.match(tagBombReserve.text, /记忆提示：本工作区有 99999999 条记忆/u, 'the hint line must be preserved')
+    assert.equal(tagBombReserve.used, tagBombReserve.text.length)
+    assert.equal((tagBombBlock.match(/<\/dsh_memory>/gu) ?? []).length, 1, 'clipped escaped todo must not leak a raw tag')
+
+    // 直接传超长 todoLine：先转义再裁剪，仍 ≤300，提示行保底
+    const longTodoReserve = t.buildOnDemandReserve({
+      todoLine: `待办：${'甲'.repeat(500)}`,
+      totalMemories: 4,
+      noMatchHint: true,
+    })
+    const longTodoBlock = t.ondemandFrameHtml(longTodoReserve.text)
+    assert.ok(
+      longTodoBlock.length <= t.ONDEMAND_NO_MATCH_CAP,
+      `overlong todoLine must stay <= 300, got ${longTodoBlock.length}`,
+    )
+    assert.match(longTodoReserve.text, /记忆提示：本工作区有 4 条记忆/u)
+    assert.ok(!longTodoReserve.text.includes('甲'.repeat(200)), 'overlong todoLine must be clipped')
+    assert.equal(longTodoReserve.used, longTodoReserve.text.length)
 
     const withRecap = t.buildOnDemandNoMatch({
       reserveText: reserve.text,
@@ -2081,6 +2214,7 @@ try {
     assert.doesNotMatch(digest, /数据库迁移连接池/u)
     assert.equal(state.digestMeta.mode, 'onDemand')
     assert.equal(state.digestMeta.fallback, '')
+    assert.ok(state.digestMeta.skipped.includes('recap'), 'a missing recap must be reported as skipped')
   })
 
   await test('onDemand no-match falls back to the latest recap within 1000 chars', async () => {
@@ -2111,6 +2245,19 @@ try {
     assert.ok(digest.length <= t.ONDEMAND_FALLBACK_CAP, `got ${digest.length}`)
     assert.match(digest, /上次会话摘要（2026-12-19_bbbb0002）/u)
     assert.match(digest, /数据库迁移/u)
+    assert.equal(state.digestMeta.fallback, 'recap')
+    assert.ok(state.digestMeta.fallbackChars > 0)
+
+    // 无命中 + 超长摘要：兜底摘要被裁剪并留省略标记，整块仍 ≤1000
+    await writeFile(
+      join(dir, 'recaps', '2026-12-19_bbbb0002.md'),
+      `# 会话摘要 · 2026-12-19\n\n${'上次做了很多事。'.repeat(200)}`,
+      'utf8',
+    )
+    const longDigest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 }))
+    assert.ok(longDigest.length <= t.ONDEMAND_FALLBACK_CAP, `got ${longDigest.length}`)
+    assert.match(longDigest, /上次会话摘要（2026-12-19_bbbb0002）/u)
+    assert.match(longDigest, /中间内容已省略/u, 'an oversized fallback recap must keep an omission marker')
     assert.equal(state.digestMeta.fallback, 'recap')
     assert.ok(state.digestMeta.fallbackChars > 0)
   })
@@ -2250,6 +2397,135 @@ try {
         await waitFor(() => /数据库迁移/u.test(digestText()) && !/登录限流/u.test(digestText())),
         'human message must refresh digest even with injectRefresh=session',
       )
+      // turn/start 同样无条件重建（onDemand 忽略 injectRefresh=session）
+      userText = '登录限流'
+      listeners.get('session/event')(agent.session, {
+        type: 'turn/start',
+        time: Date.now(),
+        data: { turn: 2 },
+      })
+      assert.ok(
+        await waitFor(() => /登录限流/u.test(digestText()) && !/数据库迁移/u.test(digestText())),
+        'turn/start must rebuild the onDemand digest even with injectRefresh=session',
+      )
+      // 有本轮缓冲时，真人 user/message 也刷新
+      userText = '数据库迁移'
+      listeners.get('session/event')(agent.session, {
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
+      })
+      assert.ok(
+        await waitFor(() => /数据库迁移/u.test(digestText()) && !/登录限流/u.test(digestText())),
+        'buffered human message must refresh the onDemand digest',
+      )
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('relevance user/message refresh still requires a buffered turn', async () => {
+    const cwd = join(root, 'relevance-refresh-guard-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(
+      join(dir, 'sessions', '2026-12-01_aaaa0001.md'),
+      '# 会话记录\n\n## 第 1 轮 · 2026-12-01 10:00:00\n- 用户：登录限流怎么做的\n- 助手：用滑动窗口限流解决\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dir, 'sessions', '2026-12-02_bbbb0002.md'),
+      '# 会话记录\n\n## 第 1 轮 · 2026-12-02 10:00:00\n- 用户：数据库迁移怎么做的\n- 助手：连接池调小后通过\n',
+      'utf8',
+    )
+    const listeners = new Map()
+    let userText = '登录限流'
+    let digestText = null
+    const agent = {
+      id: 'agent-relevance-refresh-guard',
+      session: {
+        id: 'session-relevance-refresh-guard-0001',
+        header: { cwd, createdAt: Date.now() },
+        deriveMessages: () => [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: userText }] }],
+      },
+      ctx: {
+        on: () => () => {},
+        effect: (fn) => {
+          fn()
+          return () => {}
+        },
+        get: (name) =>
+          name === 'systemPrompt'
+            ? {
+                context: (options) => {
+                  digestText = options.text
+                  return () => {}
+                },
+              }
+            : undefined,
+      },
+    }
+    const fakeCtx = {
+      on: (event, listener) => {
+        listeners.set(event, listener)
+        return () => {}
+      },
+      get: () => undefined,
+      agents: { roots: () => [agent], currentInitiator: () => undefined },
+      tools: { register: () => () => {} },
+    }
+    const dispose = mod.apply(
+      fakeCtx,
+      t.resolveConfig({
+        injectMode: 'relevance',
+        injectRefresh: 'turn',
+        relevanceMinScore: 1,
+        relevanceHalfLifeDays: 0,
+        relevanceKeepRecent: 0,
+        relevanceAnchorTurns: 0,
+      }),
+    )
+    const waitFor = async (fn, ms = 2000) => {
+      for (let i = 0; i < ms / 10; i += 1) {
+        if (fn()) return true
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      return false
+    }
+    try {
+      assert.ok(
+        await waitFor(() => typeof digestText === 'function' && /滑动窗口限流/u.test(digestText())),
+        'initial relevance digest should match the first query',
+      )
+      // 没有 turn/start（buffer 仍为 null）时，relevance 不得因 user/message 额外刷新
+      userText = '数据库迁移'
+      listeners.get('session/event')(agent.session, {
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
+      })
+      const refreshedWithoutBuffer = await waitFor(() => !/滑动窗口限流/u.test(digestText()), 150)
+      assert.equal(
+        refreshedWithoutBuffer,
+        false,
+        'relevance must not refresh on user/message when no turn buffer exists',
+      )
+      // 对照：turn/start 建立缓冲后，human message 才会刷新
+      listeners.get('session/event')(agent.session, {
+        type: 'turn/start',
+        time: Date.now(),
+        data: { turn: 2 },
+      })
+      assert.ok(
+        await waitFor(() => /连接池调小后通过/u.test(digestText())),
+        'turn/start should rebuild the relevance digest with the new query',
+      )
+      userText = '登录限流'
+      listeners.get('session/event')(agent.session, {
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: userText }] },
+      })
+      assert.ok(
+        await waitFor(() => /滑动窗口限流/u.test(digestText())),
+        'buffered human message should refresh the relevance digest',
+      )
     } finally {
       dispose()
     }
@@ -2364,6 +2640,144 @@ try {
     assert.ok((state.digestMeta.hits.memory ?? 0) >= 1, 'meta.hits.memory must report the reflowed entries')
   })
 
+  await test('onDemand index section keeps the newest ties and renders in chronological order', async () => {
+    const cwd = join(root, 'ondemand-index-order-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(
+      join(dir, 'index.md'),
+      [
+        '# 会话索引',
+        '',
+        '- 2026-12-01 10:00:00 sess-old：数据库连接',
+        '- 2026-12-02 10:00:00 sess-mid：数据库连接池',
+        '- 2026-12-03 10:00:00 sess-new：数据库连接池',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-index-order-0001',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-index-order-0001'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '数据库 连接池' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 }))
+    assert.match(digest, /sess-old/u)
+    assert.match(digest, /sess-mid/u)
+    assert.match(digest, /sess-new/u)
+    assert.ok(
+      digest.indexOf('sess-old') < digest.indexOf('sess-mid') && digest.indexOf('sess-mid') < digest.indexOf('sess-new'),
+      'index lines must be rendered in chronological (original) order',
+    )
+    assert.equal(state.digestMeta.hits.index, 3)
+  })
+
+  await test('onDemand injects a self-matching recap once instead of falling back to it', async () => {
+    const cwd = join(root, 'ondemand-recap-hit-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    await writeFile(
+      join(dir, 'recaps', '2026-12-19_cccc0002.md'),
+      '# 会话摘要 · 2026-12-19\n\n- 首问：数据库迁移怎么做\n- 最后结论：连接池调小后数据库迁移通过\n',
+      'utf8',
+    )
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-recap-hit-0001',
+      startedAt: Date.now(),
+      slug: t.sessionSlug('session-ondemand-recap-hit-0001'),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '数据库迁移' }] },
+          ],
+        },
+      },
+    }
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 }))
+    assert.equal((digest.match(/上次会话摘要/gu) ?? []).length, 1, 'a matched recap must appear exactly once')
+    assert.match(digest, /连接池调小后数据库迁移通过/u)
+    assert.equal(state.digestMeta.hits.recap, 1)
+    assert.equal(state.digestMeta.fallback, '', 'a matched recap must not also be used as the fallback')
+    assert.doesNotMatch(digest, /未匹配到更多记忆/u)
+  })
+
+  await test('onDemand isolates a latestRecap failure and still injects matching sections', async () => {
+    const cwd = join(root, 'ondemand-recap-failure-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n- 2026-12-01 10:00:00 [事实] 登录限流：滑动窗口限流\n',
+      'utf8',
+    )
+    await mkdir(join(dir, 'recaps'), { recursive: true })
+    await writeFile(join(dir, 'recaps', '2026-12-19_cccc0001.md'), '# 会话摘要 · 2026-12-19\n\n- 首问：登录限流怎么做\n', 'utf8')
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-ondemand-recapfail-0001',
+      startedAt: Date.now(),
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流' }] },
+          ],
+        },
+      },
+    }
+    // latestRecap() 读 state.slug 时抛错：模拟摘要读取失败（Windows 下权限错误难以稳定构造）
+    Object.defineProperty(state, 'slug', {
+      get() {
+        throw new Error('slug boom')
+      },
+    })
+    const digest = await t.buildDigest(state, t.resolveConfig({ injectMode: 'onDemand', maxInjectChars: 8000 }))
+    assert.match(digest, /滑动窗口限流/u, 'other sections must still be injected when latestRecap fails')
+    assert.doesNotMatch(digest, /上次会话摘要/u, 'the failed recap section must be dropped')
+    assert.equal(state.digestMeta.hits.memory, 1)
+    assert.ok(state.digestMeta.skipped.includes('recap'), 'the failed recap must be reported as skipped')
+  })
+
+  await test('onDemand section failure isolation warns once and returns an empty section', () => {
+    const captured = []
+    const originalWarn = console.warn
+    console.warn = (...args) => {
+      captured.push(args.join(' '))
+    }
+    try {
+      const warned = new Set()
+      const boom = () => {
+        throw new Error('section boom')
+      }
+      const failed = t.runOnDemandSection('memory', boom, 100, warned)
+      assert.deepEqual(failed, { text: '', total: 0, shown: 0, nextScore: 0 })
+      t.runOnDemandSection('memory', boom, 100, warned)
+      assert.equal(
+        captured.filter((line) => line.includes('section boom')).length,
+        1,
+        'the same failing section must warn once per digest',
+      )
+      const ok = t.runOnDemandSection(
+        'memory',
+        (room) => ({ text: `room=${room}`, total: 1, shown: 1, nextScore: 0 }),
+        42,
+        warned,
+      )
+      assert.equal(ok.text, 'room=42')
+    } finally {
+      console.warn = originalWarn
+    }
+  })
+
   await test('formatOnDemandSummary formats hits, skips and recap fallback', () => {
     const hit = t.formatOnDemandSummary({
       mode: 'onDemand',
@@ -2444,6 +2858,98 @@ try {
         .map((part) => part.text)
         .join('\n')
       assert.match(rendered, /按需注入：常驻/u, 'render must show the onDemand summary above the injection')
+      // M6：缺失 injectSummary（undefined）不得 push 空行；与空串渲染结果一致
+      const render = tools.get('memory_status').output.render
+      const renderedEmpty = render({}, { ...status, injectSummary: '' })
+        .map((part) => part.text)
+        .join('\n')
+      const renderedMissing = render({}, { ...status, injectSummary: undefined })
+        .map((part) => part.text)
+        .join('\n')
+      assert.equal(renderedMissing, renderedEmpty, 'an absent injectSummary must render like an empty one')
+      assert.doesNotMatch(renderedEmpty, /按需注入/u)
+      assert.ok(!renderedMissing.includes('\n\n—— 注入内容 ——'), 'no blank line may be pushed for an absent summary')
+    } finally {
+      dispose()
+    }
+  })
+
+  await test('relevance and recent keep digestMeta null and render no onDemand summary', async () => {
+    const cwd = join(root, 'non-ondemand-meta-workspace')
+    const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))
+    await writeFile(
+      join(dir, 'MEMORY.md'),
+      '# 长期记忆\n\n- 2026-12-01 10:00:00 [事实] 登录限流：滑动窗口限流\n',
+      'utf8',
+    )
+    const state = {
+      cwd,
+      dir,
+      sessionId: 'session-non-ondemand-meta-0001',
+      slug: t.sessionSlug('session-non-ondemand-meta-0001'),
+      startedAt: Date.now(),
+      digestMeta: { mode: 'onDemand', reserveChars: 1 },
+      agent: {
+        session: {
+          deriveMessages: () => [
+            { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '登录限流' }] },
+          ],
+        },
+      },
+    }
+    for (const injectMode of ['relevance', 'recent']) {
+      const digest = await t.buildDigest(state, t.resolveConfig({ injectMode, maxInjectChars: 3000 }))
+      assert.ok(digest.length > 0, `${injectMode} digest must not be empty`)
+      assert.equal(state.digestMeta, null, `${injectMode} must clear state.digestMeta`)
+    }
+    const tools = new Map()
+    const fakeCtx = {
+      on: () => () => {},
+      get: () => undefined,
+      agents: { roots: () => [], currentInitiator: () => undefined },
+      tools: {
+        register: (definition) => {
+          tools.set(definition.name, definition)
+          return () => {}
+        },
+      },
+    }
+    const dispose = mod.apply(fakeCtx, t.resolveConfig({ injectMode: 'relevance' }))
+    try {
+      const rendered = tools
+        .get('memory_status')
+        .output.render(
+          {},
+          {
+            dir: '.dsh-memory',
+            sessions: 0,
+            memoryBytes: 0,
+            progressBytes: 0,
+            memoryChars: 0,
+            progressChars: 0,
+            rootMemoryChars: 0,
+            digestChars: 4,
+            digest: '<dsh_memory>…</dsh_memory>',
+            tracked: true,
+            capture: true,
+            session: 'session-x',
+            file: '',
+            bufferHuman: false,
+            eventCount: 0,
+            injectMode: 'relevance',
+            query: '',
+            injectSummary: '',
+            origin: 'root',
+            delegationDepth: 0,
+            lastUpdateDays: { memory: -1, progress: -1, rootMemory: -1 },
+            warnings: [],
+            notes: { entries: 0, titled: 0, untitled: 0, duplicateTitleCount: 0, duplicateTitles: [] },
+          },
+        )
+        .map((part) => part.text)
+        .join('\n')
+      assert.doesNotMatch(rendered, /按需注入/u, 'non-onDemand render must not show the onDemand summary')
+      assert.ok(rendered.includes('—— 注入内容 ——'))
     } finally {
       dispose()
     }

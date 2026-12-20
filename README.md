@@ -181,7 +181,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 | `recent` | 固定取最近 `recentSessions` 个会话 × 每个会话最近 `recentTurns` 轮 | 想完全可预测，或会话之间强连续 |
 | `onDemand` | 按本轮用户输入给所有记忆源打分，过门槛才注入；常驻小抄 ≤300，无命中时有最新摘要则兜底（整块 ≤1000） | 想大幅压缩默认注入、只在需要时带上下文 |
 
-`relevance` 不调用模型、不增加网络请求，只在本地读文本打分；两种模式共用 `maxInjectChars` 上限。
+`relevance` 不调用模型、不增加网络请求，只在本地读文本打分；三种模式共用 `maxInjectChars` 上限。
 
 `onDemand` 下强制每轮重建（忽略 `injectRefresh`），不启用 `relevanceKeepRecent` / `relevanceAnchorTurns`；查询拆出 ≥2 个词时至少命中 2 个不同词才入选（防误召回），`relevanceMinScore` 作为下限。
 

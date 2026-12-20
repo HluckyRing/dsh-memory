@@ -655,6 +655,9 @@ function pickOnDemandEntries(body, query, { minHits = 1, charLimit = 0, pinnedTi
   const terms = queryTerms(query)
   const limit = Number.isFinite(Number(charLimit)) ? Math.max(0, Math.trunc(Number(charLimit))) : 0
   if (limit <= 0 || terms.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
+  // 调用链上 body 已 escapeMemoryTags()，pinnedTitles 仍是配置原文；标题本身含 <dsh_memory>
+  // 时两边字面不一致会漏排，所以比较前对配置标题做同样的转义。
+  const escapedPinnedTitles = (Array.isArray(pinnedTitles) ? pinnedTitles : []).map((title) => escapeMemoryTags(title))
   const entries = splitMemoryEntries(String(body ?? ''))
   const scored = entries
     .map((entry, index) => {
@@ -662,7 +665,7 @@ function pickOnDemandEntries(body, query, { minHits = 1, charLimit = 0, pinnedTi
       const normalized = hits === 0 ? 0 : hits / Math.log2(entry.length + 2)
       return { entry, index, hits, normalized }
     })
-    .filter((item) => item.hits >= minHits && !entryIsPinned(item.entry, pinnedTitles))
+    .filter((item) => item.hits >= minHits && !entryIsPinned(item.entry, escapedPinnedTitles))
     .sort((a, b) => b.normalized - a.normalized || a.index - b.index)
   if (scored.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
   const picked = pickEntries(scored.map((item) => item.entry).join('\n'), query, {
@@ -679,20 +682,34 @@ function pickOnDemandEntries(body, query, { minHits = 1, charLimit = 0, pinnedTi
   return { text: picked.text, total: scored.length, shown, nextScore }
 }
 
-/** onDemand：逐行打分，只保留命中词数 >= minHits 的行，整段不超过 charLimit。 */
-function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '条' } = {}) {
+/**
+ * onDemand：逐行打分，只保留命中词数 >= minHits 的 `- ` 行，整段不超过 charLimit。
+ *
+ * 只对 `- ` 行打分：索引表头与手写说明文字不是候选，不能被当成注入内容。
+ * 索引段传 `preferNewest: true, restoreOriginalOrder: true`：同分时选较新的行（较新优先），
+ * 选中后按原 index 升序重排再渲染（恢复时间正序）。归档段不传，保持“新→旧”的候选顺序。
+ */
+function pickOnDemandLines(
+  text,
+  query,
+  { minHits = 1, charLimit = 0, unit = '条', preferNewest = false, restoreOriginalOrder = false } = {},
+) {
   const terms = queryTerms(query)
   const limit = Number.isFinite(Number(charLimit)) ? Math.max(0, Math.trunc(Number(charLimit))) : 0
   if (limit <= 0 || terms.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
   const scored = String(text ?? '')
     .split(/\r?\n/u)
     .map((line) => line.trim())
-    .filter((line) => line !== '')
+    .filter((line) => line.startsWith('- '))
     .map((line, index) => ({ line, index, hits: scoreTerms(line, terms) }))
     .filter((item) => item.hits >= minHits)
-    .sort((a, b) => b.hits - a.hits || a.index - b.index)
+    .sort((a, b) => b.hits - a.hits || (preferNewest ? b.index - a.index : a.index - b.index))
   if (scored.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
-  const all = scored.map((item) => item.line).join('\n')
+  const renderSelected = (items) => {
+    const ordered = restoreOriginalOrder ? [...items].sort((a, b) => a.index - b.index) : items
+    return ordered.map((item) => item.line).join('\n')
+  }
+  const all = renderSelected(scored)
   if (all.length <= limit) return { text: all, total: scored.length, shown: scored.length, nextScore: 0 }
   const markerOf = (count) => `…（另有 ${count} ${unit}未展示，可用 memory_search 检索）…`
   // 全量装不下才需要省略标记：先按完整行装填，不提前为“后面可能被省略”扣额度（那会把本来
@@ -702,7 +719,7 @@ function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '�
   for (let i = 0; i < scored.length; i += 1) {
     const gap = out.length > 0 ? 1 : 0
     if (used + gap + scored[i].line.length > limit) break
-    out.push(scored[i].line)
+    out.push(scored[i])
     used += gap + scored[i].line.length
   }
   // all.length > limit 保证循环不可能装下全部命中行，所以这里 omitted >= 1
@@ -710,7 +727,7 @@ function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '�
   let marker = markerOf(omitted)
   while (out.length > 0 && used + 1 + marker.length > limit) {
     const removed = out.pop()
-    used -= removed.length + (out.length > 0 ? 1 : 0)
+    used -= removed.line.length + (out.length > 0 ? 1 : 0)
     omitted += 1
     marker = markerOf(omitted)
   }
@@ -731,9 +748,13 @@ function pickOnDemandLines(text, query, { minHits = 1, charLimit = 0, unit = '�
     if (clipped === '') return { text: '', total: scored.length, shown: 0, nextScore: scored[0]?.hits ?? 0 }
     return { text: clipped, total: scored.length, shown: 1, nextScore: scored[1]?.hits ?? 0 }
   }
-  out.push(marker)
   const shown = scored.length - omitted
-  return { text: out.join('\n'), total: scored.length, shown, nextScore: scored[shown]?.hits ?? 0 }
+  return {
+    text: `${renderSelected(out)}\n${marker}`,
+    total: scored.length,
+    shown,
+    nextScore: scored[shown]?.hits ?? 0,
+  }
 }
 
 /** onDemand：根 MEMORY.md 按 `##` 小节过滤；无 `##` 时整份算一个小节；节内只留命中行。 */
@@ -759,8 +780,10 @@ function pickOnDemandSections(text, query, { minHits = 1, charLimit = 0 } = {}) 
     const hits = scoreTerms([section.heading, ...bodyLines].join('\n'), terms)
     if (hits < minHits) return
     const hitLines = bodyLines.filter((line) => scoreTerms(line, terms) >= 1)
-    const kept = hitLines.length > 0 ? hitLines : bodyLines.slice(0, 1)
-    const block = section.heading === '' ? kept.join('\n') : `${section.heading}\n${kept.join('\n')}`
+    // 规格 §6：节内只保留命中词数 >= 1 的行；只有标题命中、正文没有命中行时整节跳过，
+    // 不输出裸标题，也不拿首行非命中正文凑数。
+    if (hitLines.length === 0) return
+    const block = section.heading === '' ? hitLines.join('\n') : `${section.heading}\n${hitLines.join('\n')}`
     matched.push({ block, index, hits })
   })
   if (matched.length === 0) return { text: '', total: 0, shown: 0, nextScore: 0 }
@@ -844,13 +867,32 @@ function buildOnDemandReserve({
     if (line !== '- ' && !pinned.includes(line)) pinned.push(line)
   }
   const hint = `记忆提示：本工作区有 ${Math.max(0, Number(totalMemories) || 0)} 条记忆；需要时调 memory_search。`
-  const baseLines = [hint]
-  if (todoLine !== '') baseLines.push(escapeMemoryTags(todoLine))
   const frameCost = ondemandFrameHtml('').length
   const noMatchCost = ONDEMAND_NO_MATCH_HINT.length + 1
   const bodyLimit = Math.max(0, ONDEMAND_NO_MATCH_CAP - frameCost - noMatchCost)
+  // 提示行与待办一行都要受 bodyLimit 约束：TODOS 正文含多个 `</dsh_memory>` 时转义会膨胀，
+  // 直接传超长 todoLine 更是必然越界。先转义再按剩余额度裁剪（先裁后转义会再次膨胀），
+  // 必要时整条丢弃 todoLine 保提示行；进入钉住循环前 baseLines 长度必然 <= bodyLimit。
+  const baseLines = []
+  let used = 0
+  // clip(text, max) 会额外补一个省略号，先减 1 才保证裁剪结果不超过 bodyLimit
+  const hintLine = hint.length <= bodyLimit ? hint : bodyLimit > 0 ? clip(hint, bodyLimit - 1) : ''
+  if (hintLine !== '') {
+    baseLines.push(hintLine)
+    used = hintLine.length
+  }
+  const escapedTodo = todoLine === '' ? '' : escapeMemoryTags(todoLine)
+  if (escapedTodo !== '') {
+    const room = bodyLimit - used - (baseLines.length > 0 ? 1 : 0)
+    if (room > 0) {
+      const todoCut = escapedTodo.length <= room ? escapedTodo : clip(escapedTodo, room - 1)
+      if (todoCut !== '') {
+        baseLines.push(todoCut)
+        used += 1 + todoCut.length
+      }
+    }
+  }
   const lines = [...baseLines]
-  let used = lines.join('\n').length
   let omitted = 0
   for (let i = 0; i < pinned.length; i += 1) {
     const remainingAfter = pinned.length - i - 1
@@ -2661,6 +2703,23 @@ function planBudget(maxInjectChars, historyReserveRatio = 0.3) {
 }
 
 /**
+ * onDemand 单段失败隔离：某段 run() 抛错时只丢该段并 warn 一次（按 key 去重，
+ * 因为 probe / 预算回流会多次调用同一个 run），返回与其他 picker 一致的空段契约。
+ */
+function runOnDemandSection(key, run, room, warned) {
+  try {
+    return run(room)
+  } catch (error) {
+    const shouldWarn = warned === undefined || warned === null || !warned.has(key)
+    if (shouldWarn && warned !== undefined && warned !== null) warned.add(key)
+    if (shouldWarn) {
+      warn(`构建按需注入分段失败（${key}）：${error instanceof Error ? error.message : error}`)
+    }
+    return { text: '', total: 0, shown: 0, nextScore: 0 }
+  }
+}
+
+/**
  * onDemand 模式：先搭 300 字符常驻小抄，再按本轮输入给各段打分，
  * 只装过门槛的内容；没命中时用最新摘要兜底（≤1000）。总长不超过 maxInjectChars。
  *
@@ -2708,7 +2767,12 @@ async function buildOnDemandDigest(state, config) {
       safeRead(join(dir, TODOS_FILE)),
       safeRead(join(dir, INDEX_FILE)),
       listSessionFiles(join(dir, 'sessions')),
-      latestRecap(state),
+      // latestRecap 读取失败只丢摘要段：不 catch 会让整个 Promise.all 作废，
+      // 其他已读来源全被丢弃、digest 退化成「暂无历史记忆」。
+      latestRecap(state).catch((error) => {
+        warn(`读取上次会话摘要失败：${error instanceof Error ? error.message : error}`)
+        return null
+      }),
       config.archiveDirs.length > 0 ? listArchiveFiles(state, config) : Promise.resolve([]),
     ])
   } catch (error) {
@@ -2806,7 +2870,14 @@ async function buildOnDemandDigest(state, config) {
     {
       key: 'index',
       heading: '会话索引（命中会话；细节用 memory_search 检索）',
-      run: (room) => pickOnDemandLines(indexBody, query, { minHits, charLimit: room, unit: '个会话' }),
+      run: (room) =>
+        pickOnDemandLines(indexBody, query, {
+          minHits,
+          charLimit: room,
+          unit: '个会话',
+          preferNewest: true,
+          restoreOriginalOrder: true,
+        }),
     },
     {
       key: 'archives',
@@ -2814,10 +2885,14 @@ async function buildOnDemandDigest(state, config) {
       run: (room) => pickOnDemandLines(archiveBody, query, { minHits, charLimit: room, unit: '条归档' }),
     },
   ]
+  const sectionWarned = new Set()
   const active = []
   for (const def of fixedDefs) {
-    if (def.heading === '') continue
-    const probe = def.run(1_000_000)
+    if (def.heading === '') {
+      meta.skipped.push(def.key)
+      continue
+    }
+    const probe = runOnDemandSection(def.key, def.run, 1_000_000, sectionWarned)
     if (probe.total > 0) {
       active.push({ ...def, headingPrefix: `## ${escapeMemoryTags(def.heading)}`, probe })
     } else {
@@ -2834,12 +2909,14 @@ async function buildOnDemandDigest(state, config) {
   const blockLen = new Map(active.map((item) => [item.key, 0]))
   const buildFixed = () => {
     const blocks = []
-    let used = 0
     for (const item of active) {
       const cap = caps.get(item.key) ?? 0
       const gap = blocks.length === 0 ? 0 : 2
       const room = Math.max(0, cap - gap - item.headingPrefix.length - 1)
-      const res = room > 0 ? item.run(room) : { text: '', total: item.probe.total, shown: 0, nextScore: item.probe.nextScore }
+      const res =
+        room > 0
+          ? runOnDemandSection(item.key, item.run, room, sectionWarned)
+          : { text: '', total: item.probe.total, shown: 0, nextScore: item.probe.nextScore }
       latestRes.set(item.key, res)
       if (res.text === '') {
         blockLen.set(item.key, 0)
@@ -2847,13 +2924,11 @@ async function buildOnDemandDigest(state, config) {
       }
       const block = `${item.headingPrefix}\n${res.text}`
       blocks.push(block)
-      used += gap + block.length
       blockLen.set(item.key, block.length)
     }
-    return { text: blocks.join('\n\n'), used }
+    return { text: blocks.join('\n\n') }
   }
-  let fixed = buildFixed()
-  let fixedText = fixed.text
+  let fixedText = buildFixed().text
   let historyGroups = []
   let historyText = ''
   let historyMarker = false
@@ -3539,10 +3614,12 @@ export function apply(ctx, rawConfig) {
         if (state.isRoot !== false) void writeTodoSnapshot(state)
       }
       // onDemand 每轮都要按本轮真人输入重挑，即使没看到 turn/start（中途装载时 state.buffer
-      // 仍为 null）也要刷新，所以刷新判断放在 buffer 守卫之前。
+      // 仍为 null）也要刷新，所以 onDemand 不受 buffer 守卫限制；relevance 仍只在有本轮
+      // 缓冲（收到过 turn/start）时刷新，保持既有行为不变。
+      const buffered = state.buffer !== null && state.buffer !== undefined
       const refreshOnHumanMessage =
         config.injectMode === 'onDemand' ||
-        (config.injectRefresh !== 'session' && config.injectMode === 'relevance')
+        (buffered && config.injectRefresh !== 'session' && config.injectMode === 'relevance')
       if (
         refreshOnHumanMessage &&
         event.type === 'user/message' &&
@@ -4253,7 +4330,7 @@ export function apply(ctx, rawConfig) {
             value.notes.duplicateTitleCount > 0 ? `；${duplicateTitleNotice(value.notes)}` : ''
           }`,
         ]
-        if (value.injectSummary !== '') lines.push(value.injectSummary)
+        if (typeof value.injectSummary === 'string' && value.injectSummary !== '') lines.push(value.injectSummary)
         lines.push('—— 注入内容 ——', value.digest)
         // 无告警时这一行完全不出现：健康面板安静才说明工作区没有需要处理的问题。
         if (warnings.length > 0) lines.push(`⚠ 健康提示：${warnings.join('；')}`)
@@ -4620,6 +4697,7 @@ export const __test = {
   ondemandFrameHtml,
   requiredHitsFor,
   onDemandMinHits,
+  runOnDemandSection,
   ONDEMAND_NO_MATCH_CAP,
   ONDEMAND_FALLBACK_CAP,
 }

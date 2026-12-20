@@ -3,8 +3,8 @@
 ## 1. 项目意图（30 秒背景）
 
 - **一句话**：DSH 工作区记忆插件——同一工作区每轮对话自动记成 Markdown，新会话自动注入相关历史，并提供 `memory_note` / `memory_search` / `memory_status` 工具。
-- **交付物 / 不做的**：单文件 Host 插件 `index.js`（纯 ESM、零依赖、无构建，Node ≥ 20，当前 v1.3.4）+ 离线自检 `test/selftest.mjs`；不做数据库、向量检索、知识图谱、LLM 蒸馏/模型调用、外部服务/API Key、侧栏面板；不拆 `index.js`。
-- **领域词**：`root` / `subagent`（会话归属，仅 root 写 `index.md` / `recaps/` / `TODOS.md`）；`title`（`memory_note` 条目主键，作用域单文件，同名再写 = 覆盖）；`digest`（注入的 `<dsh_memory>` 文本，默认上限 8000 字符）；`relevance` / `recent`（注入模式）；`KI-x`（`docs/KNOWN-ISSUES.md` 条目）。
+- **交付物 / 不做的**：单文件 Host 插件 `index.js`（纯 ESM、零依赖、无构建，Node ≥ 20，当前 v1.4.0）+ 离线自检 `test/selftest.mjs`；不做数据库、向量检索、知识图谱、LLM 蒸馏/模型调用、外部服务/API Key、侧栏面板；不拆 `index.js`。
+- **领域词**：`root` / `subagent`（会话归属，仅 root 写 `index.md` / `recaps/` / `TODOS.md`）；`title`（`memory_note` 条目主键，作用域单文件，同名再写 = 覆盖）；`digest`（注入的 `<dsh_memory>` 文本，默认上限 8000 字符）；`relevance` / `recent` / `onDemand`（注入模式）；`KI-x`（`docs/KNOWN-ISSUES.md` 条目）。
 
 ## 2. 环境与入口
 
