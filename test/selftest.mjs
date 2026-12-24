@@ -1664,6 +1664,116 @@ try {
     assert.match(progressSection, /另有 \d+ 条记忆未注入/u, 'PROGRESS section must be entry-picked, not head/tail clipped')
   })
 
+  await test('buildDigest renders MEMORY/PROGRESS newest-first while files stay chronological', async () => {
+    const cwd = join(root, 'newest-first-workspace')
+    const wsState = {
+      ...state,
+      cwd,
+      dir: await t.ensureRoot({ ...state, cwd }, config),
+      sessionId: 'session-newest-0001',
+    }
+    // 夹具按生产写入顺序摆放：旧条目在前、新条目在后（文件就是追加式时间正序）
+    const memoryAsc = [
+      '# 长期记忆',
+      '',
+      '- 2026-11-01 [事实] 最旧的记忆AAA',
+      '- 2026-11-02 [事实] 中间的记忆BBB',
+      '- 2026-11-03 [决定] 最新的记忆CCC',
+      '',
+    ].join('\n')
+    const progressAsc = [
+      '# 任务进度',
+      '',
+      '- 2026-11-01 [进度] 最早的进度AAA',
+      '- 2026-11-03 [进度] 最新的进度CCC',
+      '',
+    ].join('\n')
+    await writeFile(join(wsState.dir, 'MEMORY.md'), memoryAsc, 'utf8')
+    await writeFile(join(wsState.dir, 'PROGRESS.md'), progressAsc, 'utf8')
+
+    const digest = await t.buildDigest(
+      wsState,
+      t.resolveConfig({ maxInjectChars: 12000, recentSessions: 0, recentTurns: 1 }),
+    )
+    const memorySection = digest.slice(digest.indexOf('## 长期记忆'), digest.indexOf('## 任务进度'))
+    const progressSection = digest.slice(digest.indexOf('## 任务进度'))
+    assert.ok(memorySection.includes('最新的记忆CCC'), 'all MEMORY entries must fit in this budget')
+    assert.ok(
+      memorySection.indexOf('最新的记忆CCC') < memorySection.indexOf('中间的记忆BBB') &&
+        memorySection.indexOf('中间的记忆BBB') < memorySection.indexOf('最旧的记忆AAA'),
+      'injected MEMORY entries must read newest → oldest',
+    )
+    assert.ok(
+      progressSection.indexOf('最新的进度CCC') < progressSection.indexOf('最早的进度AAA'),
+      'injected PROGRESS entries must read newest → oldest',
+    )
+    // 只改注入渲染：磁盘上的文件一个字节都不能变（写入/覆盖仍是追加式时间正序）
+    assert.equal(await readFile(join(wsState.dir, 'MEMORY.md'), 'utf8'), memoryAsc, 'MEMORY.md must stay chronological on disk')
+    assert.equal(
+      await readFile(join(wsState.dir, 'PROGRESS.md'), 'utf8'),
+      progressAsc,
+      'PROGRESS.md must stay chronological on disk',
+    )
+  })
+
+  await test('pickEntries newestFirst reverses only the rendered order, not the selection', () => {
+    const entries = []
+    for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)
+    entries[10] = `- 2026-11-02 [决定] 跨文件取样是关键决策 ${'内'.repeat(200)}`
+    const body = entries.join('\n')
+    const options = { charLimit: 3000, keepHead: 2, keepTail: 3, scoreLimit: 3 }
+    const forward = t.pickEntries(body, '跨文件取样', options)
+    const backward = t.pickEntries(body, '跨文件取样', { ...options, newestFirst: true })
+
+    assert.ok(backward.text.length <= options.charLimit, `newest-first pick ${backward.text.length} must respect charLimit`)
+    assert.equal(backward.omitted, forward.omitted, 'the omitted count must not change with render direction')
+    assert.deepEqual(
+      [...backward.text.split('\n')].reverse(),
+      forward.text.split('\n'),
+      'newestFirst must render exactly the lines the default direction picked, in reverse',
+    )
+    // 挑选口径不变：最新 3 条（尾锚点）与命中条目都在，只是最新排最前、开头锚点排最后
+    assert.ok(backward.text.indexOf('第 21 条') < backward.text.indexOf('跨文件取样是关键决策'))
+    assert.ok(backward.text.indexOf('跨文件取样是关键决策') < backward.text.indexOf('第 1 条'))
+    assert.match(backward.text, /另有 \d+ 条记忆未注入/u, 'omission markers must survive the reversal')
+    assert.equal(
+      [...backward.text.matchAll(/另有 (\d+) 条记忆未注入/gu)].reduce((sum, m) => sum + Number(m[1]), 0),
+      backward.omitted,
+      'markers must still add up to the omitted total after reversal',
+    )
+
+    // 整份装得下（最常见的路径）：默认原样返回，newestFirst 也必须倒序输出
+    const small = '- 旧条目\n- 中间条目\n- 新条目'
+    assert.equal(t.pickEntries(small, '', { charLimit: 3000 }).text, small)
+    assert.equal(
+      t.pickEntries(small, '', { charLimit: 3000, newestFirst: true }).text,
+      '- 新条目\n- 中间条目\n- 旧条目',
+    )
+    // 首个条目前的非条目行（用户手写的章节 / 引用）留在最前，不因倒序丢失
+    const withPreamble = '## 约定\n> 手写说明\n- 旧条目\n- 新条目'
+    const pickedPre = t.pickEntries(withPreamble, '', { charLimit: 3000, newestFirst: true })
+    assert.ok(pickedPre.text.startsWith('## 约定\n> 手写说明\n'), 'non-entry preamble must stay on top')
+    assert.ok(pickedPre.text.indexOf('新条目') < pickedPre.text.indexOf('旧条目'))
+    assert.equal(pickedPre.omitted, 0)
+  })
+
+  await test('onDemand matched entries stay relevance-ordered, not newest-first', () => {
+    // onDemand 的候选已经按相关度排好：相关度高的旧条目必须排在相关度低的新条目前面，
+    // 倒序开关只该影响文件顺序渲染（buildDigest），不能被误用到分数排序上。
+    const olderStrong = '- 2026-11-01 [事实] 登录限流：登录限流策略最完整'
+    const newerWeak = `- 2026-11-09 [事实] 登录：只提一次登录的说明 ${'内容'.repeat(200)}`
+    const picked = t.pickOnDemandEntries([olderStrong, newerWeak].join('\n'), '登录 限流', {
+      minHits: 1,
+      charLimit: 2000,
+      pinnedTitles: [],
+    })
+    assert.equal(picked.shown, 2, 'both matching entries must fit in this budget')
+    assert.ok(
+      picked.text.indexOf('登录限流策略最完整') < picked.text.indexOf('只提一次登录的说明'),
+      'the higher-scoring older entry must stay ahead of the weakly matching newer one',
+    )
+  })
+
   await test('pickEntries chooses relevant entries instead of clipping head and tail', () => {
     const entries = []
     for (let i = 1; i <= 21; i += 1) entries.push(`- 2026-11-01 [事实] 第 ${i} 条 ${'内'.repeat(280)}`)

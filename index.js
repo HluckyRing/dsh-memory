@@ -534,16 +534,31 @@ function clipEntry(entry, cap, terms) {
  * 装不下时先按“份额”裁每一条（保住可见条数）；份额短到没有信息量（< MIN_ENTRY_FRAGMENT）
  * 才按“打分条目 → 非钉住尾锚点 → 非钉住头锚点 → 钉住条目”的顺序整条剔除——锚点与钉住
  * 条目也必须可剔，否则连硬上限都保不住。
+ *
+ * `newestFirst` 只反转**渲染**顺序（默认 false = 与文件顺序一致）：文件本身仍是追加式时间
+ * 正序（`upsertNoteEntry()` 把新条目 / 覆盖条目写到末尾），但注入块要让最新条目排在最前，
+ * 所以挑选口径（`keepHead` / `keepTail` / 打分 / 剔除顺序）一律照旧，只在拼输出时倒序；
+ * 整份装得下时同样倒序（否则最常见的「文件没超预算」路径会绕过这个开关）。
+ * `pickOnDemandEntries()` 的候选已经按相关度排好，不传这个开关。
  */
 function pickEntries(
   body,
   query,
-  { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3, pinnedTitles = [] } = {},
+  { charLimit = 3000, keepHead = 2, keepTail = 3, scoreLimit = 3, pinnedTitles = [], newestFirst = false } = {},
 ) {
   const text = String(body ?? '')
   const limit = Number.isFinite(charLimit) ? Math.max(0, Math.trunc(charLimit)) : 0
   const entries = splitMemoryEntries(text)
-  if (entries.length === 0 || text.length <= limit) return { text, omitted: 0 }
+  if (entries.length === 0) return { text, omitted: 0 }
+  if (text.length <= limit) {
+    if (!newestFirst) return { text, omitted: 0 }
+    // 整份装得下：条目倒序；首个条目前的非条目行（用户手写的引用 / 章节标题）留在最前，
+    // 不因为渲染方向变化而丢内容。
+    const firstEntry = text.search(/^- /mu)
+    const preamble = firstEntry > 0 ? text.slice(0, firstEntry).trim() : ''
+    const reordered = [...entries].reverse().join('\n')
+    return { text: preamble === '' ? reordered : `${preamble}\n${reordered}`, omitted: 0 }
+  }
   if (limit <= 0) return { text: '', omitted: entries.length }
 
   const terms = queryTerms(query)
@@ -608,7 +623,11 @@ function pickEntries(
       }
     }
     if (run > 0) lines.push(entryOmitMarker(run))
-    return { text: lines.join('\n'), omitted: totalOmitted }
+    // 倒序只改输出方向，不改挑选：被跳过的连续段连同标记一起翻转后，标记仍落在
+    // 它统计的那段条目的相邻位置（从新到旧读时就是“下面略过 N 条”）；长度不变，
+    // 所以 bestCap() 的单调性也不受影响。
+    const out = newestFirst ? [...lines].reverse() : lines
+    return { text: out.join('\n'), omitted: totalOmitted }
   }
 
   // 最大的“每条份额”上限：render 的输出长度随 cap 单调不减，二分就够，不必手算标记位数
@@ -3138,6 +3157,8 @@ async function buildDigest(state, config) {
           keepTail: 3,
           scoreLimit: 3,
           pinnedTitles: config.pinnedTitles,
+          // 文件保持追加式时间正序（写入/覆盖语义不变），注入块里最新条目排在最前
+          newestFirst: true,
         }).text,
         { rendered: true },
       )
@@ -3154,6 +3175,8 @@ async function buildDigest(state, config) {
           keepTail: 3,
           scoreLimit: 2,
           pinnedTitles: config.pinnedTitles,
+          // 同 MEMORY：只反转渲染方向，不碰文件顺序
+          newestFirst: true,
         }).text,
         { rendered: true },
       )

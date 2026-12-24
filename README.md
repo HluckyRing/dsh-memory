@@ -122,7 +122,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 
 `- 归属：subagent` 是索引重建时的过滤依据：带这行的日志不进 `index.md`，且索引里已有的同名旧行会被清掉（见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）。`- 父会话：` 只用于人读与排查。
 
-新会话开始时，这些内容会以 `<dsh_memory>` 块进入模型上下文（默认上限 8000 字符）：
+新会话开始时，这些内容会以 `<dsh_memory>` 块进入模型上下文（默认上限 8000 字符）。`.dsh-memory/MEMORY.md` 与 `PROGRESS.md` 的条目在注入块里按**新→旧**排列——文件本身保持追加式时间正序，只有注入渲染方向反过来：
 
 ```text
 <dsh_memory>
@@ -208,7 +208,7 @@ plugin_manager(action: "install_bundle", target: "D:\\vibe-coding\\plugin\\dsh-m
 
 **`title` 就是这一条的主键**（键的作用域是单个文件：`MEMORY.md` 与 `PROGRESS.md` 各算各的）：
 
-- 同一个 `title` 再写一次 → **覆盖**上一条：正文、`kind` 标签与时间戳一起换成新的，条目**移到文件末尾**（所以文件顺序 = 最近确认顺序，注入时的“最新 3 条”锚点也对得上）。返回值里是 `action: "updated"`。
+- 同一个 `title` 再写一次 → **覆盖**上一条：正文、`kind` 标签与时间戳一起换成新的，条目**移到文件末尾**（所以文件顺序 = 最近确认顺序，注入时的“最新 3 条”锚点也对得上）。注入块里条目按**新→旧**渲染（新条目排最前），只是渲染方向、不改文件顺序。返回值里是 `action: "updated"`。
 - 同一句话一字不差地再写一遍 → 不写盘、也不挪位置，返回 `action: "duplicate"`（不让时间戳空转）。
 - 不带 `title` 的条目**不参与覆盖**，退回老语义：同一份正文出现过就不再写；这类条目只追加、永不更新。
 - 标题互为前缀不会误伤：`部署` 与 `部署流程` 是两条。

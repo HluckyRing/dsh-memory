@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+注入块里的 `.dsh-memory/MEMORY.md` / `PROGRESS.md` 条目改为按**新→旧**渲染：文件本身仍是追加式时间正序（写入/同名覆盖语义与旧文件都不动、无需迁移），只有注入时的渲染方向反过来，让最新条目排在最前。
+
+### 变更
+- **注入条目新→旧渲染（只改渲染方向）**：`pickEntries()` 新增选项 `newestFirst`（默认 `false`，行为与旧版一致）：挑选口径（`keepHead` / `keepTail` / 打分 / 剔除顺序 / `omitted` 计数）完全不变，只把 `render()` 拼好的输出行倒序（省略标记一起翻转，标记数字仍等于被跳过总数）；整份装得下时同样倒序（最常见的「文件没超预算」路径），此时首个条目前的用户手写非条目行（引用 / `##` 章节）留在最前。`buildDigest()` 的 `memory`、`progress` 两段传 `newestFirst: true`；`onDemand` 的匹配条目仍按相关度排序、不参与倒序。磁盘上的 `MEMORY.md` / `PROGRESS.md` 顺序不变（`memory_note` 仍追加到末尾、同名覆盖仍移到末尾），`lastEntryTimestamp()` / `memory_search` / `memory_compact` 等依赖文件顺序的逻辑不受影响。自检新增：`pickEntries` 倒序只反转渲染（含装得下路径与前置非条目行）、`buildDigest` 两段新→旧且磁盘文件保持正序、`onDemand` 仍按相关度排序。
+
 ## [1.4.0] - 2026-12-20
 
 新增按需注入模式（`injectMode: 'onDemand'`）：每轮用本轮用户输入做纯本地关键词匹配，只注入命中的记忆；常驻小抄（提示行 + 待办一行 + 钉住条目）无命中时整块 ≤300 字符；无命中但有最新会话摘要时整块 ≤1000 字符。`relevance` / `recent` 默认行为不变。
