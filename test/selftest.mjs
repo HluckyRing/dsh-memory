@@ -2288,6 +2288,55 @@ try {
     assert.ok(riskyRecapBlock.length <= t.ONDEMAND_FALLBACK_CAP)
   })
 
+  await test('onDemand reserve keeps the newest pinned entries when the 300 cap overflows', () => {
+    // 8 条钉住条目（文件顺序 = 追加式时间正序，钉住7 最新）远超 300 字常驻上限：
+    // 旧口径按文件顺序填、从尾部裁 → 只留下最旧的钉住0；新口径要从最新往回填、先裁最旧的。
+    const pinnedEntries = Array.from(
+      { length: 8 },
+      (_, i) => `- 2026-12-${String(i + 1).padStart(2, '0')} 10:00:00 [偏好] ★ 钉住${i}：${'内容'.repeat(10)}`,
+    )
+    const reserve = t.buildOnDemandReserve({
+      memoryEntries: pinnedEntries,
+      progressEntries: [],
+      pinnedTitles: [],
+      todoLine: '',
+      totalMemories: 8,
+      noMatchHint: true,
+    })
+    const block = t.ondemandFrameHtml(reserve.text)
+    assert.ok(block.length <= t.ONDEMAND_NO_MATCH_CAP, `overflow reserve must stay <= 300, got ${block.length}`)
+    assert.equal(reserve.used, reserve.text.length)
+    const shownIds = [...reserve.text.matchAll(/★ 钉住(\d+)：/gu)].map((match) => Number(match[1]))
+    assert.ok(shownIds.length > 0, 'at least the newest pinned entry must fit')
+    assert.ok(shownIds.length < pinnedEntries.length, 'fixture must overflow so the drop order is observable')
+    assert.deepEqual(
+      shownIds,
+      Array.from({ length: shownIds.length }, (_, k) => pinnedEntries.length - 1 - k),
+      'kept pinned entries must be the newest contiguous suffix, rendered newest → oldest',
+    )
+    assert.ok(!reserve.text.includes('★ 钉住0：'), 'the oldest pinned entry must be the first one dropped')
+    assert.match(
+      reserve.text,
+      new RegExp(`另有 ${pinnedEntries.length - shownIds.length} 条钉住记忆未展示`, 'u'),
+      'the overflow marker must count every dropped pinned entry',
+    )
+
+    // 分组优先级不变：MEMORY 组的钉住条目整体仍排在 PROGRESS 组前面
+    const groups = t.buildOnDemandReserve({
+      memoryEntries: ['- 2026-12-01 [偏好] ★ 记忆侧钉住：甲'],
+      progressEntries: ['- 2026-12-02 [偏好] ★ 进度侧钉住：乙'],
+      pinnedTitles: [],
+      todoLine: '',
+      totalMemories: 2,
+      noMatchHint: true,
+    })
+    assert.ok(groups.text.includes('★ 记忆侧钉住') && groups.text.includes('★ 进度侧钉住'))
+    assert.ok(
+      groups.text.indexOf('★ 记忆侧钉住') < groups.text.indexOf('★ 进度侧钉住'),
+      'MEMORY pinned entries must stay ahead of PROGRESS ones',
+    )
+  })
+
   await test('onDemand no-match emits only the tiny reserve and respects the 300 cap', async () => {
     const cwd = join(root, 'ondemand-nomatch-workspace')
     const dir = await t.ensureRoot({ cwd, dir: '' }, t.resolveConfig({}))

@@ -879,11 +879,17 @@ function buildOnDemandReserve({
   totalMemories = 0,
   noMatchHint = false,
 } = {}) {
+  // 钉住条目按「新→旧」收集（与注入块其余条目一致）：文件是追加式时间正序，同名覆盖会把
+  // 刚确认的条目挪到末尾；下面预算不够时从尾部裁，若按旧→新收，先丢的恰好是最新那条。
+  // 分组顺序仍是 MEMORY → PROGRESS，只把每组内部倒过来。
   const pinned = []
-  for (const entry of [...memoryEntries, ...progressEntries]) {
-    if (!entryIsPinned(entry, pinnedTitles)) continue
-    const line = `- ${escapeMemoryTags(collapse(String(entry).replace(/^- /u, '')))}`
-    if (line !== '- ' && !pinned.includes(line)) pinned.push(line)
+  for (const group of [memoryEntries, progressEntries]) {
+    for (let i = group.length - 1; i >= 0; i -= 1) {
+      const entry = group[i]
+      if (!entryIsPinned(entry, pinnedTitles)) continue
+      const line = `- ${escapeMemoryTags(collapse(String(entry).replace(/^- /u, '')))}`
+      if (line !== '- ' && !pinned.includes(line)) pinned.push(line)
+    }
   }
   const hint = `记忆提示：本工作区有 ${Math.max(0, Number(totalMemories) || 0)} 条记忆；需要时调 memory_search。`
   const frameCost = ondemandFrameHtml('').length

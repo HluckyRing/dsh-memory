@@ -95,7 +95,7 @@
 
 ## onDemand 模式
 
-- **常驻小抄**：每轮必带，由一句记忆提示、待办一行摘要、钉住条目（`★` 标题 / `[偏好]` / `pinnedTitles`）组成；无命中且无摘要兜底时整块 `<dsh_memory>` ≤ 300 字符（常量 `ONDEMAND_NO_MATCH_CAP`，不可配）。
+- **常驻小抄**：每轮必带，由一句记忆提示、待办一行摘要、钉住条目（`★` 标题 / `[偏好]` / `pinnedTitles`）组成；无命中且无摘要兜底时整块 `<dsh_memory>` ≤ 300 字符（常量 `ONDEMAND_NO_MATCH_CAP`，不可配）。钉住条目按**新→旧**收集（`memoryEntries` 整组先于 `progressEntries`，组内倒序）：预算不够时从最旧的开始裁，被略过的条数写进 `…另有 N 条钉住记忆未展示`。
 - **兜底摘要**：本轮所有匹配段都为空且存在最新一份 `recaps/` 摘要时，注入该摘要；整块 ≤ 1000 字符（常量 `ONDEMAND_FALLBACK_CAP`）。有任意匹配段时不额外塞兜底摘要；摘要自己过门槛时作为普通匹配段出现一次。
 - **门槛**：所有来源按原始命中词数判断；`effectiveMinHits = max(relevanceMinScore, terms.length >= 2 ? 2 : 1)`。查询拆出 ≥2 个不同词时至少命中 2 个不同词才入选，只有 1 个词时命中 1 个即可。时间衰减 `relevanceHalfLifeDays` 与派发简报降权只影响排序。
 - **挑选粒度**：`MEMORY.md`/`PROGRESS.md` 按条目（排除已在常驻小抄里的钉住条目）；根 `MEMORY.md` 按 `##` 小节并只留命中词数 ≥1 的行（仅标题命中、正文没有命中行的小节整节跳过，不输出裸标题）；`index.md`/归档只对 `- ` 行打分（索引过门槛的行按「命中词数降序、较新优先」选入并恢复原时间顺序渲染，归档保持新→旧）；历史轮次复用 `historyCandidates()` + `selectHistoryBlocks()` 但 `keepRecent: 0` 且不走 `anchor` 分支。
